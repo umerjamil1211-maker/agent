@@ -189,3 +189,54 @@ export async function resumeLeadRun(
 export async function prepareAgentRuntime(): Promise<void> {
   await ensureCheckpointerReady();
 }
+
+/**
+ * Records a run that threw before it could reach a terminal status.
+ *
+ * Without this the row stays 'running' forever: no operator surfaces it, no
+ * sweep picks it up, and it is indistinguishable from a job still in flight.
+ * It is the same class of hole as a rejected run left at 'awaiting_approval'.
+ */
+export async function failRun(eventId: string, reason: string): Promise<void> {
+  const note = `failed: ${reason}`.slice(0, 500);
+  await pool.query(
+    `
+    UPDATE runs
+       SET status      = 'failed',
+           notes       = CASE
+                           WHEN notes @> ARRAY[$2::text] THEN notes
+                           ELSE COALESCE(notes, '{}'::text[]) || $2::text
+                         END,
+           finished_at = COALESCE(finished_at, now()),
+           updated_at  = now()
+     WHERE event_id = $1
+       -- A parked or already-finished run is not a dead one. Only the leak
+       -- we are trying to close, a row stuck at 'running', gets flipped.
+       AND status = 'running'
+    `,
+    [eventId, note],
+  );
+}
+
+/**
+ * A send whose fate is unknown is neither failed nor sent, and must not be
+ * retried. It is parked in a named state so the reconciliation sweep has a
+ * queue to work from; 'failed' would be a lie and 'running' would hide it.
+ */
+export async function markDeliveryUnknown(eventId: string, idempotencyKey: string): Promise<void> {
+  const note = `delivery unknown for claim ${idempotencyKey}; awaiting lookup`;
+  await pool.query(
+    `
+    UPDATE runs
+       SET status     = 'delivery_unknown',
+           notes      = CASE
+                          WHEN notes @> ARRAY[$2::text] THEN notes
+                          ELSE COALESCE(notes, '{}'::text[]) || $2::text
+                        END,
+           updated_at = now()
+     WHERE event_id = $1
+       AND status NOT IN ('sent', 'rejected', 'failed')
+    `,
+    [eventId, note],
+  );
+}

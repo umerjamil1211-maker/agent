@@ -3,7 +3,7 @@ import { LEAD_QUEUE_NAME, type LeadJobData } from './queues.js';
 import { redisConnection } from './redis.js';
 import { pool } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
-import { prepareAgentRuntime, startLeadRun } from '../agents/runtime.js';
+import { failRun, markDeliveryUnknown, prepareAgentRuntime, startLeadRun } from '../agents/runtime.js';
 import { DeliveryUnknownError } from '../crm/client.js';
 
 /**
@@ -50,17 +50,36 @@ worker.on('completed', (job, status) => {
 });
 
 worker.on('failed', (job, error) => {
+  if (job === undefined) return;
+  const { eventId } = job.data;
+
   // A send whose outcome is unknown must not be hammered by BullMQ retries.
-  // It is recorded for the reconciliation sweep instead.
+  // It is recorded for the reconciliation sweep instead, and the sweep needs a
+  // row in a state it can query for — logging alone leaves it invisible.
   if (error instanceof DeliveryUnknownError) {
     logger.error(
-      { jobId: job?.id, leadId: error.leadId, idempotencyKey: error.idempotencyKey },
+      { jobId: job.id, leadId: error.leadId, idempotencyKey: error.idempotencyKey },
       'delivery unknown — parked for reconciliation, not retried',
     );
-    void job?.updateProgress(100).catch(() => undefined);
+    void markDeliveryUnknown(eventId, error.idempotencyKey).catch((dbError: unknown) => {
+      logger.error({ err: dbError, eventId }, 'could not record delivery_unknown');
+    });
     return;
   }
-  logger.error({ jobId: job?.id, err: error }, 'lead job failed');
+
+  logger.error({ jobId: job.id, err: error }, 'lead job failed');
+
+  /*
+   * Only the last attempt is a real failure. Marking the run dead while retries
+   * remain would report a failed job that is about to succeed a second later,
+   * and a transient CRM blip would look like a lost lead.
+   */
+  const attempts = job.opts.attempts ?? 1;
+  if (job.attemptsMade >= attempts) {
+    void failRun(eventId, error instanceof Error ? error.message : String(error)).catch((dbError: unknown) => {
+      logger.error({ err: dbError, eventId }, 'could not record run failure');
+    });
+  }
 });
 
 const boot = async (): Promise<void> => {
