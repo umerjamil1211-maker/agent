@@ -14,7 +14,13 @@ import { z } from 'zod';
 /** `varchar NULL` columns: null, "" and missing are equivalent. */
 const optionalText = z
   .preprocess(
-    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    (value) =>
+      // A nullable column that no one filled in arrives as JSON null, and Laravel
+      // hands that straight back from the database. Dropping the null here is what
+      // makes the comment above true; leaving it rejects almost every real lead.
+      value === null || (typeof value === 'string' && value.trim() === '')
+        ? undefined
+        : value,
     z.string().trim().min(1).optional(),
   );
 

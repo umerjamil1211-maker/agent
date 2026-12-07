@@ -1,10 +1,11 @@
 <?php
 
-namespace App\Http\Controllers\Api;
+namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Swift_TransportException;
 
@@ -185,7 +186,7 @@ class AgentController extends Controller
             Mail::raw($data['body'], function ($message) use ($data, $lead, $config) {
                 $message->to($lead->email, $lead->name)
                     ->subject($data['subject'])
-                    ->from($config->sender_email, $config->display_name ?: config('app.name'));
+                    ->from($config->sender_email, $config->user_name ?: config('app.name'));
             });
         } catch (Swift_TransportException $e) {
             // Nothing left the building, so a later retry is safe.
@@ -197,7 +198,37 @@ class AgentController extends Controller
             return response()->json(['error' => 'send_failed', 'detail' => $e->getMessage()], 502);
         }
 
-        $statusId = DB::transaction(function () use ($id, $lead, $data, $config) {
+        // Resolved outside the transaction so the claim update and the HTTP response
+        // can both see it; kept inside the closure it would have been a different,
+        // undefined variable at the point of use.
+        $recordId = $this->recordEmailSent($config, (int) $id, $lead, $data);
+
+        $statusId = DB::transaction(function () use ($id, $lead, $data, $config, $recordId) {
+            // Matches CreatermailController: the email_sents id is what
+            // lead_statuses.mail_sent_record_id must hold. Storing the lead_statuses
+            // id instead makes reconciliation compare two different numbers.
+
+            // Same controller: if the lead's live record is a 'Follow up', the send is
+            // logged to lead_status_histories and no new lead_statuses row is made.
+            // Skipping that branch hides agent sends from the timeline the CRM renders.
+            $last = DB::table('lead_statuses')->where('lead_id', (int) $id)
+                ->where('last_record', 1)->orderBy('id', 'desc')->first();
+
+            if ($last !== null && $last->lead_status === 'Follow up') {
+                DB::table('lead_status_histories')->insert([
+                    'lead_id' => (int) $id,
+                    'lead_status' => 'Email Sent',
+                    'chat_comments' => 'View Sent Email agent:' . $data['idempotencyKey'],
+                    'user_id' => 0,
+                    'user_name' => 'macwill-agent',
+                    'mail_sent_config_id' => $config->id,
+                    'mail_sent_record_id' => $recordId,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+                return null;
+            }
+
             DB::table('lead_statuses')->where('lead_id', (int) $id)->where('last_record', 1)
                 ->update(['last_record' => 0, 'updated_at' => now()]);
 
@@ -211,9 +242,8 @@ class AgentController extends Controller
                 'last_record' => 1,
                 'created_at' => now(),
                 'updated_at' => now(),
-                // Mirrors CreatermailController; confirm the exact semantics there.
                 'mail_sent_config_id' => $config->id,
-                'mail_sent_record_id' => null,
+                'mail_sent_record_id' => $recordId,
             ]);
 
             DB::table('leads')->where('id', (int) $id)->update([
@@ -230,13 +260,13 @@ class AgentController extends Controller
             'state' => 'sent',
             'lead_status_id' => $statusId,
             'mail_sent_config_id' => $config->id,
-            'mail_sent_record_id' => $statusId,
+            'mail_sent_record_id' => $recordId,
             'updated_at' => now(),
         ]);
 
         return response()->json([
             'mail_sent_config_id' => $config->id,
-            'mail_sent_record_id' => $statusId,
+            'mail_sent_record_id' => $recordId,
             'already_sent' => false,
         ]);
     }
@@ -265,6 +295,43 @@ class AgentController extends Controller
         return DB::table('lead_statuses')->where('status_comments', 'like', '%' . $marker . '%')->exists();
     }
 
+    /**
+     * Writes the email_sents row the CRM's own send path writes, on the connection
+     * named by the config, and returns its id.
+     *
+     * Guarded, not assumed: those connections point at rmail_* schemas that do not
+     * exist on every machine, and one config row carries the typo'd name
+     * 'ramil_walespublicationsltd', which has no entry in config/database.php at
+     * all. Letting that throw would lose a send that already left the building, so
+     * the failure is logged and the claim stays authoritative instead.
+     */
+    private function recordEmailSent($config, int $leadId, $lead, array $data)
+    {
+        if (empty($config->db_name)) {
+            return null;
+        }
+
+        try {
+            return DB::connection($config->db_name)->table('email_sents')->insertGetId([
+                'subject' => $data['subject'],
+                'from_email_config_id' => $config->id,
+                'from_email' => $config->sender_email,
+                'to_email' => $lead->email,
+                'sender' => explode('@', (string) $config->sender_email)[0],
+                'lead_id' => $leadId,
+                'uniqid_php' => uniqid(),
+                'created_by_id' => 0,
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning('agent send could not be recorded in email_sents', [
+                'connection' => $config->db_name,
+                'lead_id' => $leadId,
+                'error' => $e->getMessage(),
+            ]);
+            return null;
+        }
+    }
+
     private function pickSenderConfig($configId)
     {
         $query = DB::table('sending_mail_configs');
@@ -277,6 +344,13 @@ class AgentController extends Controller
     /**
      * Applies a sending_mail_configs row to the mailer for this request only.
      * The password is never logged and never leaves this process.
+     *
+     * Mirrors change_mail_config_before_sending_email() in CreatermailController:
+     * plain Config::set, no transport teardown. Laravel builds the SwiftMailer
+     * transport lazily on the first send, and with QUEUE_CONNECTION=sync every
+     * request gets a fresh container, so setting config before the first Mail call
+     * is enough. app('swift.transport')->purgeInstances() does not exist in this
+     * version and threw a 500 from inside the send path.
      */
     private function configureTransport($config): void
     {
@@ -287,9 +361,8 @@ class AgentController extends Controller
         config(['mail.password' => $config->sender_password]);
         config(['mail.encryption' => $config->sender_encryption ?: 'tls']);
         config(['mail.from.address' => $config->sender_email]);
-        config(['mail.from.name' => $config->display_name ?: config('app.name')]);
-
-        // Rebuild the SwiftMailer instance so the new settings take effect.
-        app('swift.transport')->purgeInstances();
+        // user_name, the column the CRM itself uses for the From name; using a
+        // different one would make agent mail look distinct from human mail.
+        config(['mail.from.name' => $config->user_name ?: config('app.name')]);
     }
 }

@@ -11,7 +11,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { Queue } from 'bullmq';
 import { env } from '../src/config/env.js';
 import { redisConnection } from '../src/queues/redis.js';
-import { LEAD_QUEUE_NAME } from '../src/queues/queues.js';
+import { LEAD_QUEUE_NAME, leadQueue } from '../src/queues/queues.js';
 import { pool } from '../src/db/pool.js';
 
 const BASE = `http://${env.HOST}:${env.PORT}`;
@@ -92,6 +92,13 @@ check('duplicate did not enqueue', afterSecond === afterFirst, `queue ${afterFir
 const rows = await pool.query('SELECT event_id FROM processed_events WHERE event_id = $1', [eventId]);
 check('processed_events holds one row', rows.rowCount === 1, `rowCount ${rows.rowCount}`);
 
+// Importing the queue name also constructs the module-level `leadQueue`, whose
+// Redis connection would otherwise hold the event loop open forever now that we
+// let it drain instead of calling exit(). Nothing here adds jobs through it.
+await leadQueue.close();
 await pool.end();
 console.log(failures === 0 ? '\nALL DAY-ONE CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
-process.exit(failures === 0 ? 0 : 1);
+// exit() here abandoned fetch's still-open keep-alive sockets, which on Windows
+// aborts with 0xC0000409 and reports failure even when every check passed.
+// The pool is already closed above, so letting the loop drain exits cleanly.
+process.exitCode = failures === 0 ? 0 : 1;

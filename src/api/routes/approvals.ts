@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { pool } from '../../db/pool.js';
@@ -22,8 +23,14 @@ const decisionSchema = z.object({
 function authorized(header: string | string[] | undefined): boolean {
   const expected = env.APPROVAL_API_TOKEN;
   if (!expected) return false;
-  const got = Array.isArray(header) ? header[0] : header;
-  return got === expected;
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (raw === undefined) return false;
+  // "Bearer <token>" is what almost every client sends, so accept it as well as
+  // the bare value; rejecting it would look like a wrong token, not a format miss.
+  const got = raw.replace(/^Bearer\s+/i, '');
+  // Hashing first keeps the comparison constant time even when the lengths differ,
+  // which plain === would leak one byte at a time.
+  return timingSafeEqual(createHash('sha256').update(got).digest(), createHash('sha256').update(expected).digest());
 }
 
 export async function approvalRoutes(app: FastifyInstance): Promise<void> {

@@ -1,9 +1,12 @@
 # CRM-side contract for the Macwill automation service
 
-Files in this folder are **staged, not installed**. They belong in
-`C:\wamp64\www\projects\publication-crm\crm\` and I cannot write there — the tool
-refuses edits outside this workspace. Copy them in, or open that folder as a
-workspace and I can do it directly.
+**Status: installed on this machine.** The four files below were copied into
+`C:\wamp64\www\projects\publication-crm\crm\`, the middleware alias and routes were
+registered, and the migration ran. `tools\install-crm-contract.ps1` performs the
+edits and is idempotent — re-running it reports "already added" instead of
+duplicating. Originals are in
+`C:\wamp64\www\projects\publication-crm\_macwill_backup\`, which matters because
+that project is not under git.
 
 Target: Laravel **6.20.9**, database **`publication_crm`**.
 
@@ -12,9 +15,14 @@ Target: Laravel **6.20.9**, database **`publication_crm`**.
 | This file | Install to |
 | --- | --- |
 | `app/Http/Middleware/VerifyMacwillSignature.php` | `crm/app/Http/Middleware/` |
-| `app/Http/Controllers/Api/AgentController.php` | `crm/app/Http/Controllers/Api/` |
+| `app/Http/Controllers/Api/AgentController.php` | `crm/app/Http/Controllers/API/` |
 | `app/Services/MacwillEventPublisher.php` | `crm/app/Services/` (create the folder) |
 | `database/migrations/2026_12_07_000001_create_agent_claims_table.php` | `crm/database/migrations/` |
+
+The controller goes in the existing **`API`** folder, not a new `Api` one. Windows
+filesystems ignore case, so creating `Api` silently lands inside `API` and the
+namespace stops matching the path — it works here and breaks on Linux. The
+namespace in the file is `App\Http\Controllers\API` to match.
 
 ## 1. Register the middleware alias
 
@@ -30,11 +38,11 @@ Append to `crm/routes/api.php`:
 
 ```php
 Route::middleware('macwill.signature')->prefix('agent')->group(function () {
-    Route::get('leads/{id}', 'Api\AgentController@show');
-    Route::post('leads/{id}/status', 'Api\AgentController@updateStatus');
-    Route::post('leads/{id}/flag', 'Api\AgentController@flag');
-    Route::post('leads/{id}/outbox/send', 'Api\AgentController@send');
-    Route::post('outbox/lookup', 'Api\AgentController@lookup');
+    Route::get('leads/{id}', 'API\AgentController@show');
+    Route::post('leads/{id}/status', 'API\AgentController@updateStatus');
+    Route::post('leads/{id}/flag', 'API\AgentController@flag');
+    Route::post('leads/{id}/outbox/send', 'API\AgentController@send');
+    Route::post('outbox/lookup', 'API\AgentController@lookup');
 });
 ```
 
@@ -104,13 +112,40 @@ sending again. A replayed claim in state `sent` or `unknown` never re-sends.
 **`configureTransport` mutates mail config per request.** `QUEUE_CONNECTION=sync`,
 so this is safe, but it means one request can only send on one account.
 
-**Open question — `mail_sent_record_id`.** `CreatermailController` sets
-`mail_sent_config_id` and `mail_sent_record_id` from an id it obtains elsewhere
-(the `sending_mail_configs.db_name` column hints the record may live on another
-connection). This controller currently sets `mail_sent_record_id` to the new
-`lead_statuses.id`. Before going live, read `CreatermailController` lines ~150-210
-and match whatever it actually stores, or reconciliation will be comparing the
-wrong numbers.
+**Open question — `mail_sent_record_id`. RESOLVED.** `CreatermailController`
+line 142 gets it from
+`DB::connection($config->db_name)->table('email_sents')->insertGetId([...])` —
+the id of an `email_sents` row on the per-brand connection named by the config.
+It is **not** the `lead_statuses` id. `AgentController::recordEmailSent` now
+writes that row and stores its id.
 
-**Not handled here:** `SECOND_DB_DATABASE=writer_crm` points at a schema that does
-not exist on this machine, so any code path using the second connection will throw.
+That also exposed two things about this machine, both verified against the live
+server:
+
+- **No `rmail_*` schema exists, and no `email_sents` table exists anywhere on this
+  MySQL instance.** `config/database.php` defines seven `rmail_*` connections that
+  point at absent databases, so the CRM's own send logging cannot work here. The
+  agent's send therefore records nothing in `email_sents` and
+  `mail_sent_record_id` stays null. `recordEmailSent` catches and logs rather than
+  throwing, because losing an email that already left the building over a missing
+  logging table would be the worse failure.
+- **One `sending_mail_configs.db_name` value is misspelled** —
+  `ramil_walespublicationsltd` on 9 rows, where the connection is
+  `rmail_walespublicationsltd`. Those rows throw `Database
+  [ramil_walespublicationsltd] not configured` the moment anything tries to log a
+  send for them.
+
+**`lead_status_histories` branch.** When the lead's live `lead_statuses` row is
+`Follow up`, `CreatermailController` writes the send to `lead_status_histories`
+instead of creating a new `lead_statuses` row. `AgentController::send` reproduces
+that; without it agent sends disappear from the timeline the CRM renders.
+
+**Transport configuration.** `configureTransport` is plain `config([...])`, the way
+`change_mail_config_before_sending_email()` does it. An earlier draft called
+`app('swift.transport')->purgeInstances()`, which does not exist in this Laravel
+version and returned a 500 from inside the send path.
+
+**Not handled here:** every `sending_mail_configs` row is `driver=smtp` against a
+real production host, so there is no safe non-network way to complete a live send
+from this machine. The send path is verified up to the SMTP boundary and left
+there deliberately.
