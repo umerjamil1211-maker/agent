@@ -35,6 +35,10 @@ const envSchema = z.object({
   CRM_BASE_URL: z.string().min(1).optional(),
   CRM_API_TOKEN: z.string().min(1).optional(),
 
+  // Bearer token for the human approval endpoint. Left unset, that endpoint
+  // refuses every request rather than defaulting to something guessable.
+  APPROVAL_API_TOKEN: z.string().min(16).optional(),
+
   // Phase 2
   OPENALEX_API_KEY: z.string().min(1).optional(),
   ANTHROPIC_API_KEY: z.string().min(1).optional(),

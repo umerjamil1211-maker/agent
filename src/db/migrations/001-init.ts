@@ -2,7 +2,7 @@
  * SQL lives in TypeScript rather than .sql files so the compiled `dist/` needs no
  * asset copying and the build stays a plain `tsc`.
  */
-export const migration001Init = {
+export default {
   id: '001-init',
   sql: `
     -- Inbound CRM event de-duplication. A repeated event must never reach the queue twice.

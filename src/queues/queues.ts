@@ -1,17 +1,15 @@
 import { Queue } from 'bullmq';
 import { redisConnection } from './redis.js';
+import type { CrmLead } from '../schemas/lead-event.js';
 
 export const LEAD_QUEUE_NAME = 'lead-processing';
 
 export interface LeadJobData {
   eventId: string;
-  lead: {
-    id: string;
-    name?: string;
-    institution?: string;
-    country?: string;
-    email?: string;
-  };
+  /** When the CRM committed the lead, preserved for the audit trail. */
+  occurredAt: string;
+  /** The full normalised lead; the graph qualifies from these columns. */
+  lead: CrmLead;
 }
 
 // NameType is widened to string so jobs can carry readable names such as 'lead.eligible'.

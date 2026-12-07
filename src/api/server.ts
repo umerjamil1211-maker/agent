@@ -1,6 +1,8 @@
 import Fastify from 'fastify';
 import { env } from '../config/env.js';
 import { logger } from '../lib/logger.js';
+import { prepareAgentRuntime } from '../agents/runtime.js';
+import { approvalRoutes } from './routes/approvals.js';
 import { eventsRoutes } from './routes/events.js';
 import { healthRoutes } from './routes/health.js';
 
@@ -30,8 +32,11 @@ app.addContentTypeParser('application/json', { parseAs: 'string' }, (request, bo
   }
 });
 
+await prepareAgentRuntime();
+
 await app.register(healthRoutes);
 await app.register(eventsRoutes);
+await app.register(approvalRoutes);
 
 const shutdown = async (signal: string): Promise<void> => {
   app.log.info({ signal }, 'api shutting down');

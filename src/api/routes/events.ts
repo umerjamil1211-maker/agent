@@ -45,7 +45,7 @@ export async function eventsRoutes(app: FastifyInstance): Promise<void> {
     // 4. jobId doubles as a second guard inside BullMQ.
     await leadQueue.add(
       'lead.eligible',
-      { eventId: event.eventId, lead: event.lead },
+      { eventId: event.eventId, occurredAt: event.occurredAt, lead: event.lead },
       { jobId: event.eventId },
     );
 
