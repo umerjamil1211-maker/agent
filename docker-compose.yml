@@ -1,0 +1,41 @@
+# Local development infrastructure for the automation service.
+# The Laravel CRM keeps its own MySQL (WAMP) and is NOT part of this file.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: macwill-postgres
+    environment:
+      POSTGRES_USER: macwill
+      POSTGRES_PASSWORD: macwill_dev
+      POSTGRES_DB: automation
+    ports:
+      # Host port 5433, because a PostgreSQL already listens on 5432 on this machine
+      # (WAMP). The container itself still uses 5432.
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U macwill -d automation"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: macwill-redis
+    # Append-only persistence: a lost queue must be recoverable from durable records.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgdata:
+  redisdata:

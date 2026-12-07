@@ -1,0 +1,10 @@
+# pnpm 12 blocks dependency build scripts until they are approved.
+# `pnpm approve-builds --all` wrote the allowBuilds map below.
+#
+#  - esbuild: validates/links its platform binary; tsx and vitest depend on it
+#  - msgpackr-extract: optional native msgpack path used by BullMQ
+#
+# Note: the older `onlyBuiltDependencies` list is silently ignored by pnpm 12.
+allowBuilds:
+  esbuild: true
+  msgpackr-extract: true
