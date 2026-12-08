@@ -42,12 +42,23 @@ const envSchema = z.object({
   // Phase 2
   OPENALEX_API_KEY: z.string().min(1).optional(),
   ANTHROPIC_API_KEY: z.string().min(1).optional(),
+  ANTHROPIC_MODEL: z.string().min(1).optional(),
+  OPENAI_API_KEY: z.string().min(1).optional(),
+  OPENAI_MODEL: z.string().min(1).optional(),
+  // Unset means Anthropic. resolveAiProvider owns the fail-closed rules.
+  AI_PROVIDER: z.string().min(1).optional(),
+  COMPANY_POLICY_JSON: z.string().max(30000).optional(),
+  AI_DAILY_TOKEN_CAP: z.coerce.number().int().min(1000).max(10000000).default(100000),
+  PROVIDER_DAILY_REQUEST_CAP: z.coerce.number().int().min(1).max(100000).default(5000),
 
   // Phase 3
   SMTP_HOST: z.string().min(1).optional(),
   SMTP_PORT: z.coerce.number().int().optional(),
+  MAILBOX_ENABLED: z.enum(['true', 'false']).default('false'),
+  MAILBOX_FOLDER: z.string().min(1).default('INBOX'),
+  MAILBOX_START_UID: z.coerce.number().int().min(1).max(4294967295).optional(),
   IMAP_HOST: z.string().min(1).optional(),
-  IMAP_PORT: z.coerce.number().int().optional(),
+  IMAP_PORT: z.coerce.number().int().min(1).max(65535).optional(),
   MAILBOX_USER: z.string().min(1).optional(),
   MAILBOX_PASS: z.string().min(1).optional(),
 });

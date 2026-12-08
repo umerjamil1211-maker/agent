@@ -16,7 +16,7 @@ function check(name: string, ok: boolean, detail: string): void {
   if (!ok) failures += 1;
   results.push(`${ok ? 'PASS' : 'FAIL'}  ${name} — ${detail}`);
 }
-
+pp
 const baseUrl = env.CRM_BASE_URL;
 if (!baseUrl) {
   console.error('CRM_BASE_URL is not set in .env');

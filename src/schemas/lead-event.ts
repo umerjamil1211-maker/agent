@@ -68,7 +68,6 @@ export function isKnownLeadStatus(value: string | undefined): boolean {
 
 export const crmLeadSchema = z.object({
   id: leadId,
-
   name: optionalText,
   email: optionalEmail,
   phone: optionalText,
@@ -103,7 +102,6 @@ export const crmLeadSchema = z.object({
 });
 
 export type CrmLead = z.infer<typeof crmLeadSchema>;
-
 export const leadEventSchema = z.object({
   eventId: z.string().min(1),
   eventType: z.literal('lead.eligible'),
@@ -111,4 +109,14 @@ export const leadEventSchema = z.object({
   lead: crmLeadSchema,
 });
 
+
 export type LeadEvent = z.infer<typeof leadEventSchema>;
+
+export const followupEventSchema = z.object({
+  eventId: z.string().regex(/^followup-[a-f0-9]{64}$/), eventType: z.literal('followup.requested'),
+  occurredAt: z.string().datetime({ offset: true }), leadId: z.string().regex(/^[1-9]\d*$/),
+  parentKey: z.string().min(1).max(150), dueAt: z.string().datetime({ offset: true }),
+});
+
+
+export type FollowupEvent = z.infer<typeof followupEventSchema>;

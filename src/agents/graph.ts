@@ -123,6 +123,13 @@ export function buildLeadAgent(deps: AgentDeps) {
           approvedBy: decision.by,
         });
 
+        if (result.state !== undefined && result.state !== 'sent') {
+          return { status: 'delivery_unknown' as const, sendClaim: { idempotencyKey, result },
+            notes: [`send: CRM claim is ${result.state}; not proof of delivery`] };
+        }
+        if (result.state === undefined && result.mail_sent_record_id === null) {
+          return { status: 'delivery_unknown' as const, sendClaim: { idempotencyKey, result }, notes: ['send: no acceptance evidence'] };
+        }
         return {
           status: 'sent' as const,
           sendClaim: { idempotencyKey, result },
@@ -136,7 +143,7 @@ export function buildLeadAgent(deps: AgentDeps) {
         if (error instanceof DeliveryUnknownError) {
           // The request may have succeeded. Ask the CRM before touching SMTP again.
           const found = await crm.findSendByClaim(idempotencyKey).catch(() => null);
-          if (found !== null) {
+          if (found !== null && (found.state === 'sent' || (found.state === undefined && found.mail_sent_record_id !== null))) {
             return {
               status: 'sent' as const,
               sendClaim: { idempotencyKey, result: found },
@@ -154,20 +161,8 @@ export function buildLeadAgent(deps: AgentDeps) {
     })
 
     .addNode('finalize', async (state) => {
-      const outcome = state.qualification;
-      if (state.status !== 'sent' || outcome === null) {
-        return { notes: [`finalize: status ${state.status}`] };
-      }
-
-      // Record the working status for leads the agent touched but did not email.
-      await crm
-        .updateStatus(state.leadId, {
-          status: outcome.proposedStatus,
-          comments: `Agent run ${state.eventId}: ${outcome.reasons.join('; ')}`,
-          idempotencyKey: `${state.eventId}:status`,
-        })
-        .catch(() => undefined);
-
+      // Laravel owns the business status written by the send. Finalization must
+      // not replace it with the earlier qualification suggestion.
       return { notes: [`finalize: status ${state.status}`] };
     })
 

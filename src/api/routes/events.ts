@@ -2,10 +2,20 @@ import type { FastifyInstance } from 'fastify';
 import { env } from '../../config/env.js';
 import { pool } from '../../db/pool.js';
 import { verifySignature } from '../../lib/signature.js';
-import { leadQueue } from '../../queues/queues.js';
-import { leadEventSchema } from '../../schemas/lead-event.js';
+import { WorkflowStore } from '../../workflow/store.js';
+import { leadEventSchema, followupEventSchema } from '../../schemas/lead-event.js';
 
-export async function eventsRoutes(app: FastifyInstance): Promise<void> {
+export async function eventsRoutes(app: FastifyInstance, options: { store?: WorkflowStore } = {}): Promise<void> {
+  const store = options.store ?? new WorkflowStore(pool);
+  app.post('/events/followup', async (request, reply) => {
+    const verdict = verifySignature({ rawBody: request.rawBody ?? '',
+      timestamp: headerValue(request.headers['x-macwill-timestamp']), signature: headerValue(request.headers['x-macwill-signature']), secret: env.CRM_EVENT_SECRET });
+    if (!verdict.ok) return reply.code(401).send({ error: 'unauthorized' });
+    const parsed = followupEventSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_followup_event' });
+    const result = await store.acceptFollowup(parsed.data);
+    return reply.code(result.accepted ? 202 : 200).send({ status: result.accepted ? 'accepted' : 'duplicate', runId: result.eventId });
+  });
   app.post('/events/lead', async (request, reply) => {
     // 1. Authenticate over the exact bytes that were signed.
     const verdict = verifySignature({
@@ -29,28 +39,16 @@ export async function eventsRoutes(app: FastifyInstance): Promise<void> {
 
     const event = parsed.data;
 
-    // 3. Deduplicate in Postgres, so a repeated event can never open a second run.
-    const inserted = await pool.query(
-      `INSERT INTO processed_events (event_id) VALUES ($1)
-       ON CONFLICT (event_id) DO NOTHING
-       RETURNING event_id`,
-      [event.eventId],
-    );
+    // Inbox, task, and run commit atomically. Redis outages cannot lose accepted work.
+    const result = await store.acceptLead(event);
 
-    if (inserted.rowCount === 0) {
+    if (!result.accepted) {
       request.log.info({ eventId: event.eventId }, 'duplicate event ignored');
       return reply.code(200).send({ status: 'duplicate', eventId: event.eventId });
     }
 
-    // 4. jobId doubles as a second guard inside BullMQ.
-    await leadQueue.add(
-      'lead.eligible',
-      { eventId: event.eventId, occurredAt: event.occurredAt, lead: event.lead },
-      { jobId: event.eventId },
-    );
-
     request.log.info({ eventId: event.eventId, leadId: event.lead.id }, 'event accepted');
-    return reply.code(202).send({ status: 'accepted', eventId: event.eventId });
+    return reply.code(202).send({ status: 'accepted', eventId: event.eventId, runId: result.eventId });
   });
 }
 

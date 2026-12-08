@@ -72,6 +72,26 @@ function thread(eventId: string) {
 }
 
 describe('lead agent graph', () => {
+  it('never interprets an unknown claim as proof of a sent email', async () => {
+    const recorded: Recorded = { sends: [], statuses: [], flags: [] };
+    const crm = fakeCrm(recorded);
+    crm.claimSend = async () => ({ mail_sent_config_id: 7, mail_sent_record_id: null, state: 'unknown', already_sent: true });
+    const agent = buildLeadAgent({ crm, checkpointer: new MemorySaver() });
+    const config = thread('evt-unknown');
+    await agent.invoke({ eventId: 'evt-unknown', leadId: qualifiedLead.id, lead: qualifiedLead }, config);
+    const result = await agent.invoke(new Command({ resume: { decision: 'approved', by: 'reviewer', at: new Date().toISOString() } }), config);
+    expect(result.status).toBe('delivery_unknown');
+    expect(recorded.statuses).toEqual([]);
+  });
+
+  it('does not prepare email outreach for a phone-only lead', async () => {
+    const recorded: Recorded = { sends: [], statuses: [], flags: [] };
+    const agent = buildLeadAgent({ crm: fakeCrm(recorded), checkpointer: new MemorySaver() });
+    const result = await agent.invoke({ eventId: 'phone-only', leadId: '1001', lead: { ...qualifiedLead, email: undefined, phone: '+123456789' } }, thread('phone-only'));
+    expect(result.status).toBe('escalated');
+    expect(result.draft).toBeNull();
+  });
+
   it('parks a qualified lead at the approval gate without sending', async () => {
     const recorded: Recorded = { sends: [], statuses: [], flags: [] };
     const agent = buildLeadAgent({ crm: fakeCrm(recorded), checkpointer: new MemorySaver() });
@@ -107,8 +127,8 @@ describe('lead agent graph', () => {
     expect(resumed.status).toBe('sent');
     expect(recorded.sends).toEqual(['evt-approve:send']);
     expect(resumed.sendClaim?.result?.mail_sent_record_id).toBe(4211);
-    // The proof of send is the CRM's record id, which is what reconciliation trusts.
-    expect(recorded.statuses).toContain('Follow up');
+    // Sending must not overwrite the CRM's Email Sent status with Follow up.
+    expect(recorded.statuses).toEqual([]);
   });
 
   it('sends nothing when the reviewer rejects', async () => {

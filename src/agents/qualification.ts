@@ -92,6 +92,11 @@ export function qualifyLead(lead: CrmLead): QualificationOutcome {
     };
   }
 
+  if (!hasEmail) {
+    return { verdict: 'needs_review', score, reasons: ['email missing; a phone number is not WhatsApp consent'],
+      missingSignals: [...missingSignals, 'verified professional email'], proposedStatus: 'General Comments' };
+  }
+
   if (score >= QUALIFY_THRESHOLD) {
     reasons.push(`${score}/${RESEARCH_SIGNALS.length} research signals present`);
     if (hasEmail) reasons.push('email reachable');

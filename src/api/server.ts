@@ -1,7 +1,9 @@
 import Fastify from 'fastify';
+import { dashboardRoutes } from './routes/dashboard.js';
 import { env } from '../config/env.js';
 import { logger } from '../lib/logger.js';
-import { prepareAgentRuntime } from '../agents/runtime.js';
+import { pool } from '../db/pool.js';
+import { workflowRoutes } from './routes/workflow.js';
 import { approvalRoutes } from './routes/approvals.js';
 import { eventsRoutes } from './routes/events.js';
 import { healthRoutes } from './routes/health.js';
@@ -32,16 +34,18 @@ app.addContentTypeParser('application/json', { parseAs: 'string' }, (request, bo
   }
 });
 
-await prepareAgentRuntime();
+await pool.query('SELECT 1 FROM workflow_tasks LIMIT 1');
 
 await app.register(healthRoutes);
+await app.register(dashboardRoutes);
 await app.register(eventsRoutes);
 await app.register(approvalRoutes);
+await app.register(workflowRoutes);
 
 const shutdown = async (signal: string): Promise<void> => {
   app.log.info({ signal }, 'api shutting down');
   await app.close();
-  process.exit(0);
+  await pool.end();
 };
 
 process.on('SIGINT', () => void shutdown('SIGINT'));

@@ -131,6 +131,13 @@ class AgentController extends Controller
      */
     public function send(Request $request, $id)
     {
+        // The old body/approvedBy contract cannot prove a human reviewed this version.
+        // It is intentionally retired; all send callers must use the versioned workflow.
+        return response()->json(['error' => 'versioned_draft_required', 'endpoint' => '/api/agent/workflow/send'], 410);
+    }
+
+    private function retiredSend(Request $request, $id)
+    {
         $data = $request->validate([
             'idempotencyKey' => 'required|string|max:190',
             'subject' => 'required|string|max:500',

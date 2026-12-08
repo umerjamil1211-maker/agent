@@ -42,7 +42,8 @@ export class CrmError extends Error {
 
 export interface SendClaimResult {
   mail_sent_config_id: number;
-  mail_sent_record_id: number;
+  mail_sent_record_id: number | null;
+  state?: 'pending' | 'unknown' | 'sent' | 'failed' | 'test_sent';
   already_sent?: boolean;
 }
 
@@ -138,7 +139,9 @@ export function createCrmClient(options: CrmClientOptions = {}) {
           input,
         );
       } catch (error) {
-        if (error instanceof CrmError) {
+        // A server error can occur after SMTP accepted the message. Only explicit
+        // client-side refusals prove that no send attempt occurred.
+        if (error instanceof CrmError && error.status < 500) {
           throw error;
         }
         // Timeout or connection drop: the request may have been handled already.
