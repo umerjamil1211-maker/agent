@@ -1,0 +1,196 @@
+// MacWill Lead Agents data model.
+// Apply with: pnpm --filter @macwill/lead-server db:migrate
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum LeadStatus {
+  NEW
+  NEEDS_CONTACT
+  QUALIFIED
+  REJECTED
+  CONTACTED
+}
+
+enum ContactSourceType {
+  ARTICLE
+  PUBMED
+  ORCID
+  FACULTY_PAGE
+  DEPT_DIRECTORY
+  LAB_PAGE
+  CLINICAL_TRIAL
+  WEB_PAGE
+}
+
+enum RunStatus {
+  RUNNING
+  PAUSED
+  STOPPED
+  COMPLETED
+  FAILED
+}
+
+enum RunMode {
+  LIVE
+  DEMO
+}
+
+enum DraftStatus {
+  GENERATING
+  PENDING_REVIEW
+  SENT
+  REJECTED
+  FAILED
+}
+
+model Run {
+  id         String    @id @default(cuid())
+  mode       RunMode
+  status     RunStatus @default(RUNNING)
+  // What the run was asked to do: topics, countries, maxLeads, sinceDays, or a re-enrich target.
+  params     Json
+  // Counters filled in as the run progresses (discovered, duplicates, qualified ...).
+  stats      Json      @default("{}")
+  error      String?
+  startedAt  DateTime  @default(now())
+  endedAt    DateTime?
+  leads      Lead[]
+  events     AgentEvent[]
+
+  @@map("runs")
+}
+
+model Lead {
+  id                String             @id @default(cuid())
+  runId             String?
+  run               Run?               @relation(fields: [runId], references: [id], onDelete: SetNull)
+  isDemo            Boolean            @default(false)
+
+  // Author
+  name              String
+  nameNormalized    String
+  institution       String?
+  institutionDomain String?
+  country           String?            // ISO 3166-1 alpha-2
+  orcid             String?
+  openalexId        String?
+
+  // Paper that surfaced the author
+  paperTitle        String
+  doi               String?
+  journal           String?
+  publishedAt       DateTime?
+  pmid              String?
+  discoverySource   String             // openalex | crossref | pubmed
+  isBookAuthor      Boolean            @default(false)
+
+  // Contact: every value carries the page it was read from
+  email             String?
+  emailSourceUrl    String?
+  emailSourceType   ContactSourceType?
+  emailVerified     Boolean            @default(false)  // syntax valid and the domain has MX records
+  emailObfuscated   Boolean            @default(false)  // decoded from "name [at] uni [dot] edu" etc.
+  phone             String?                              // E.164
+  phoneRaw          String?                              // exactly as printed on the source page
+  phoneSourceUrl    String?
+  phoneSourceType   ContactSourceType?
+  isGeneric         Boolean            @default(false)
+  domainMismatch    Boolean            @default(false)
+  missingFields     String[]           @default([])
+
+  // Phone / WhatsApp outreach needs explicit consent; a listed number is not consent.
+  phoneOptIn        Boolean            @default(false)
+  repliedAt         DateTime?
+
+  // Analyst output
+  relevantServices  String[]           @default([])
+  fitScore          Int?
+  reasoning         String?
+  evidence          Json               @default("[]")  // [{claim, sourceUrl}]
+  sources           Json               @default("[]")  // [{url, type, title}] every page/record fetched
+
+  status            LeadStatus         @default(NEW)
+  statusReason      String?
+  enrichAttempts    Int                @default(1)
+  contactedAt       DateTime?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  drafts            Draft[]
+
+  @@index([email])
+  @@index([phone])
+  @@index([orcid])
+  @@index([openalexId])
+  @@index([doi])
+  @@index([status])
+  @@index([nameNormalized])
+  @@map("leads")
+}
+
+model Draft {
+  id          String      @id @default(cuid())
+  leadId      String
+  lead        Lead        @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  subject     String      @default("")
+  body        String      @default("")
+  services    String[]    @default([])
+  flags       String[]    @default([])  // rule problems a reviewer must fix before sending
+  status      DraftStatus @default(GENERATING)
+  reviewNote  String?
+  error       String?
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+  sentAt      DateTime?
+
+  @@index([status])
+  @@map("drafts")
+}
+
+model AgentEvent {
+  id        BigInt   @id @default(autoincrement())
+  runId     String?
+  run       Run?     @relation(fields: [runId], references: [id], onDelete: SetNull)
+  agent     String   // researcher | analyst | qualifier | outreach | system
+  type      String
+  level     String   @default("info")  // info | success | warn | error
+  message   String
+  leadId    String?
+  data      Json?
+  createdAt DateTime @default(now())
+
+  @@index([runId])
+  @@index([agent])
+  @@index([createdAt])
+  @@map("agent_events")
+}
+
+model PageCache {
+  key         String   @id  // "<rendered|plain|api>:<url>"
+  url         String
+  finalUrl    String
+  status      Int
+  contentType String?
+  body        String
+  fetchedAt   DateTime @default(now())
+
+  @@index([fetchedAt])
+  @@map("page_cache")
+}
+
+model Suppression {
+  id        String   @id @default(cuid())
+  email     String?  @unique
+  domain    String?  @unique
+  reason    String
+  createdAt DateTime @default(now())
+
+  @@map("suppressions")
+}

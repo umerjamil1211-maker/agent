@@ -1,0 +1,266 @@
+import robotsParser from 'robots-parser';
+import { fetch } from 'undici';
+import { config } from '../config.js';
+import { prisma } from './db.js';
+import { logger } from './logger.js';
+import { daysAgo, errorMessage, sleep } from './util.js';
+
+/** PDF bytes to plain text (unpdf, pure JS). Empty string when the PDF has no text layer. */
+async function pdfToText(bytes: Buffer): Promise<string> {
+  const { extractText, getDocumentProxy } = await import('unpdf');
+  const pdf = await getDocumentProxy(new Uint8Array(bytes));
+  const { text } = await extractText(pdf, { mergePages: true });
+  return text;
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/**
+ * The only way the agents touch the network.
+ * - descriptive User-Agent carrying the MacWill contact address
+ * - robots.txt honoured for every page (APIs are exempt: they are built for programmatic use)
+ * - at most one request per second per host
+ * - never Google Scholar or LinkedIn, never login / SSO pages
+ * - 7-day cache in page_cache
+ */
+
+export const BLOCKED_HOSTS = [/(^|\.)scholar\.google\.[a-z.]+$/i, /(^|\.)linkedin\.com$/i, /(^|\.)lnkd\.in$/i];
+const LOGIN_URL =
+  /\/(login|log-in|signin|sign-in|sso|cas\/login|idp\/|shibboleth|saml|oauth|auth\/|account\/login|wp-login\.php)|[?&](returnurl|redirect_uri|service)=/i;
+const LOGIN_PAGE = /<input[^>]+type=["']password["']/i;
+
+const MAX_BYTES = 3 * 1024 * 1024;
+const TIMEOUT_MS = 20_000;
+
+export type FetchKind = 'plain' | 'rendered' | 'api';
+
+export interface FetchedPage {
+  ok: boolean;
+  url: string;
+  finalUrl: string;
+  status: number;
+  contentType: string | null;
+  body: string;
+  fromCache: boolean;
+  /** Why the page was not fetched or not usable. */
+  reason?: string;
+}
+
+export class BlockedError extends Error {}
+
+export function isBlockedHost(url: string): boolean {
+  try {
+    const host = new URL(url).hostname;
+    return BLOCKED_HOSTS.some((re) => re.test(host));
+  } catch {
+    return true;
+  }
+}
+
+export function looksLikeLogin(url: string): boolean {
+  return LOGIN_URL.test(url);
+}
+
+class PoliteFetcher {
+  private nextSlot = new Map<string, number>();
+  private robots = new Map<string, Promise<ReturnType<typeof robotsParser> | 'deny-all' | 'allow-all' | 'unreachable'>>();
+
+  /** Reserve the next 1-second slot for this host and wait for it. */
+  async throttle(host: string): Promise<void> {
+    const now = Date.now();
+    const slot = Math.max(now, this.nextSlot.get(host) ?? 0);
+    this.nextSlot.set(host, slot + 1000);
+    if (slot > now) await sleep(slot - now);
+  }
+
+  private async rawGet(url: string, accept: string, extraHeaders: Record<string, string> = {}) {
+    const host = new URL(url).hostname;
+    await this.throttle(host);
+    const response = await fetch(url, {
+      headers: { 'user-agent': config.userAgent, accept, 'accept-language': 'en', ...extraHeaders },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    const reader = response.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_BYTES) {
+          await reader.cancel();
+          break;
+        }
+        chunks.push(value);
+      }
+    }
+    const bytes = Buffer.concat(chunks);
+    return { response, body: bytes.toString('utf8'), bytes };
+  }
+
+  private robotsFor(origin: string) {
+    let entry = this.robots.get(origin);
+    if (!entry) {
+      entry = (async () => {
+        const robotsUrl = `${origin}/robots.txt`;
+        try {
+          const { response, body } = await this.rawGet(robotsUrl, 'text/plain');
+          if (response.status >= 500) return 'deny-all' as const; // server trouble: treat as disallowed
+          if (response.status >= 400) return 'allow-all' as const; // no robots.txt
+          return robotsParser(robotsUrl, body);
+        } catch (error) {
+          logger.debug({ origin, err: errorMessage(error) }, 'host unreachable; skipping it');
+          return 'unreachable' as const;
+        }
+      })();
+      this.robots.set(origin, entry);
+    }
+    return entry;
+  }
+
+  async robotsAllowed(url: string): Promise<boolean> {
+    return (await this.robotsCheck(url)) === null;
+  }
+
+  /** null when the URL may be fetched, otherwise the reason it may not. */
+  private async robotsCheck(url: string): Promise<string | null> {
+    const robots = await this.robotsFor(new URL(url).origin);
+    if (robots === 'unreachable') return 'site unreachable from this server (network error / timeout)';
+    if (robots === 'deny-all') return 'robots.txt could not be read (server error), treated as disallowed';
+    if (robots === 'allow-all') return null;
+    return robots.isAllowed(url, 'MacWillLeadAgents') === false ? 'disallowed by robots.txt' : null;
+  }
+
+  private async fromCache(kind: FetchKind, url: string): Promise<FetchedPage | null> {
+    const row = await prisma.pageCache.findUnique({ where: { key: `${kind}:${url}` } });
+    if (!row || row.fetchedAt < daysAgo(config.PAGE_CACHE_DAYS)) return null;
+    return {
+      ok: row.status >= 200 && row.status < 300,
+      url,
+      finalUrl: row.finalUrl,
+      status: row.status,
+      contentType: row.contentType,
+      body: row.body,
+      fromCache: true,
+    };
+  }
+
+  private async store(kind: FetchKind, page: FetchedPage): Promise<void> {
+    const key = `${kind}:${page.url}`;
+    const data = { url: page.url, finalUrl: page.finalUrl, status: page.status, contentType: page.contentType, body: page.body, fetchedAt: new Date() };
+    await prisma.pageCache.upsert({ where: { key }, create: { key, ...data }, update: data }).catch((error) => {
+      logger.warn({ err: errorMessage(error), url: page.url }, 'page cache write failed');
+    });
+  }
+
+  private refuse(url: string, reason: string): FetchedPage {
+    return { ok: false, url, finalUrl: url, status: 0, contentType: null, body: '', fromCache: false, reason };
+  }
+
+  /** Fetch an HTML page (no JavaScript). */
+  async page(url: string): Promise<FetchedPage> {
+    if (!/^https?:\/\//i.test(url)) return this.refuse(url, 'not an http(s) URL');
+    if (isBlockedHost(url)) return this.refuse(url, 'host is on the never-fetch list (Google Scholar / LinkedIn)');
+    if (looksLikeLogin(url)) return this.refuse(url, 'login-protected page');
+
+    const cached = await this.fromCache('plain', url);
+    if (cached) return cached;
+    const denied = await this.robotsCheck(url);
+    if (denied) return this.refuse(url, denied);
+
+    try {
+      const raw = await this.rawGet(url, 'text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.5');
+      const { response } = raw;
+      let { body } = raw;
+      const finalUrl = response.url || url;
+      const contentType = response.headers.get('content-type');
+      if (isBlockedHost(finalUrl)) return this.refuse(url, 'redirected to a never-fetch host');
+      if (looksLikeLogin(finalUrl) || response.status === 401 || LOGIN_PAGE.test(body)) {
+        return this.refuse(url, 'login-protected page');
+      }
+      let storedType = contentType;
+      if (/application\/pdf/i.test(contentType ?? '') || raw.bytes.subarray(0, 5).toString('latin1') === '%PDF-') {
+        // PDFs (CVs, staff lists, article PDFs) become a plain <pre> page so the normal extractor reads them.
+        const text = await pdfToText(raw.bytes).catch(() => '');
+        if (!text.trim()) return this.refuse(url, 'PDF has no extractable text');
+        body = `<html><head><title>PDF ${escapeHtml(finalUrl)}</title></head><body><pre>${escapeHtml(text)}</pre></body></html>`;
+        storedType = 'text/html; source=pdf';
+      } else if (contentType && !/html|xml|text\/plain/i.test(contentType)) {
+        return this.refuse(url, `unsupported content type ${contentType}`);
+      }
+      const page: FetchedPage = {
+        ok: response.ok,
+        url,
+        finalUrl,
+        status: response.status,
+        contentType: storedType,
+        body,
+        fromCache: false,
+        reason: response.ok ? undefined : `HTTP ${response.status}`,
+      };
+      if (response.ok || response.status === 404) await this.store('plain', page);
+      return page;
+    } catch (error) {
+      return this.refuse(url, `fetch failed: ${errorMessage(error)}`);
+    }
+  }
+
+  /** JSON from a public API (OpenAlex, Crossref, ORCID, ROR...). Cached, throttled, no robots check. */
+  async json<T = unknown>(url: string, headers: Record<string, string> = {}): Promise<T> {
+    const cached = await this.fromCache('api', url);
+    if (cached?.ok) return JSON.parse(cached.body) as T;
+    const { response, body } = await this.rawGet(url, 'application/json', headers);
+    if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).hostname}`);
+    await this.store('api', { ok: true, url, finalUrl: response.url || url, status: response.status, contentType: 'application/json', body, fromCache: false });
+    return JSON.parse(body) as T;
+  }
+
+  /** Text (XML) from a public API such as NCBI E-utilities. */
+  async text(url: string): Promise<string> {
+    const cached = await this.fromCache('api', url);
+    if (cached?.ok) return cached.body;
+    const { response, body } = await this.rawGet(url, 'application/xml,text/xml,text/plain');
+    if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).hostname}`);
+    await this.store('api', { ok: true, url, finalUrl: response.url || url, status: response.status, contentType: response.headers.get('content-type'), body, fromCache: false });
+    return body;
+  }
+
+  /** JavaScript-rendered page via Playwright. Same robots / politeness / cache rules. */
+  async rendered(url: string): Promise<FetchedPage> {
+    if (!/^https?:\/\//i.test(url)) return this.refuse(url, 'not an http(s) URL');
+    if (isBlockedHost(url)) return this.refuse(url, 'host is on the never-fetch list (Google Scholar / LinkedIn)');
+    if (looksLikeLogin(url)) return this.refuse(url, 'login-protected page');
+    const cached = await this.fromCache('rendered', url);
+    if (cached) return cached;
+    const denied = await this.robotsCheck(url);
+    if (denied) return this.refuse(url, denied);
+
+    await this.throttle(new URL(url).hostname);
+    const { renderPage } = await import('./browser.js');
+    try {
+      const result = await renderPage(url);
+      if (isBlockedHost(result.finalUrl)) return this.refuse(url, 'redirected to a never-fetch host');
+      if (looksLikeLogin(result.finalUrl) || LOGIN_PAGE.test(result.html)) return this.refuse(url, 'login-protected page');
+      const page: FetchedPage = {
+        ok: result.status >= 200 && result.status < 300,
+        url,
+        finalUrl: result.finalUrl,
+        status: result.status,
+        contentType: 'text/html',
+        body: result.html,
+        fromCache: false,
+        reason: result.status >= 400 ? `HTTP ${result.status}` : undefined,
+      };
+      if (page.ok) await this.store('rendered', page);
+      return page;
+    } catch (error) {
+      return this.refuse(url, `render failed: ${errorMessage(error)}`);
+    }
+  }
+}
+
+export const fetcher = new PoliteFetcher();

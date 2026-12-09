@@ -1,0 +1,154 @@
+import type { Lead, Prisma } from '@prisma/client';
+import { config } from '../config.js';
+import { bus } from '../events/bus.js';
+import { prisma } from '../lib/db.js';
+import { serializeLead } from '../lib/serialize.js';
+import { daysAgo, normalizeDoi, normalizeName, surnameOf } from '../lib/util.js';
+import type { Prospect, RunContext } from '../orchestrator/types.js';
+import { decideQualification, FUZZY_DUPLICATE_THRESHOLD, nameInstitutionSimilarity, type QualificationResult } from './qualification-rules.js';
+
+export interface DuplicateMatch {
+  lead: Pick<Lead, 'id' | 'name' | 'institution' | 'status'>;
+  reason: string;
+}
+
+/**
+ * Dedupe on: lowercase email, normalized phone, ORCID, OpenAlex author ID, DOI + author,
+ * and fuzzy name + institution (Levenshtein similarity >= 0.92).
+ */
+export async function findDuplicate(p: Prospect, excludeId?: string): Promise<DuplicateMatch | null> {
+  const notSelf: Prisma.LeadWhereInput = excludeId ? { id: { not: excludeId } } : {};
+  const select = { id: true, name: true, institution: true, status: true } as const;
+  const checks: { where: Prisma.LeadWhereInput; reason: string }[] = [];
+  if (p.email) checks.push({ where: { email: p.email.value.toLowerCase() }, reason: `same email ${p.email.value}` });
+  if (p.phone) checks.push({ where: { phone: p.phone.value }, reason: `same phone ${p.phone.value}` });
+  if (p.author.orcid) checks.push({ where: { orcid: p.author.orcid }, reason: `same ORCID ${p.author.orcid}` });
+  if (p.author.openalexId) checks.push({ where: { openalexId: p.author.openalexId }, reason: `same OpenAlex author ${p.author.openalexId}` });
+  const doi = normalizeDoi(p.paper.doi);
+  if (doi) checks.push({ where: { doi, nameNormalized: normalizeName(p.author.name) }, reason: `same DOI + author (${doi})` });
+
+  for (const check of checks) {
+    const lead = await prisma.lead.findFirst({ where: { ...check.where, ...notSelf }, select });
+    if (lead) return { lead, reason: check.reason };
+  }
+
+  const surname = surnameOf(p.author.name);
+  if (surname.length >= 2) {
+    const candidates = await prisma.lead.findMany({ where: { nameNormalized: { contains: surname }, ...notSelf }, select, take: 300 });
+    for (const lead of candidates) {
+      const similarity = nameInstitutionSimilarity({ name: p.author.name, institution: p.author.institution }, lead);
+      if (similarity >= FUZZY_DUPLICATE_THRESHOLD) {
+        return { lead, reason: `same name + institution (similarity ${similarity.toFixed(2)})` };
+      }
+    }
+  }
+  return null;
+}
+
+async function isSuppressed(p: Prospect): Promise<boolean> {
+  const or: Prisma.SuppressionWhereInput[] = [];
+  if (p.email) {
+    or.push({ email: p.email.value.toLowerCase() });
+    const domain = p.email.value.split('@')[1];
+    if (domain) or.push({ domain });
+  }
+  if (!or.length) return false;
+  return (await prisma.suppression.count({ where: { OR: or } })) > 0;
+}
+
+async function contactedRecently(p: Prospect): Promise<boolean> {
+  const or: Prisma.LeadWhereInput[] = [];
+  if (p.existingLeadId) or.push({ id: p.existingLeadId });
+  if (p.email) or.push({ email: p.email.value.toLowerCase() });
+  if (p.author.orcid) or.push({ orcid: p.author.orcid });
+  if (!or.length) return false;
+  return (await prisma.lead.count({ where: { OR: or, contactedAt: { gte: daysAgo(config.RECONTACT_DAYS) } } })) > 0;
+}
+
+function leadData(p: Prospect, decision: QualificationResult, ctx: RunContext): Prisma.LeadUncheckedCreateInput {
+  const analysis = p.analysis;
+  return {
+    runId: ctx.runId,
+    isDemo: ctx.demo,
+    name: p.author.name,
+    nameNormalized: normalizeName(p.author.name),
+    institution: p.author.institution ?? null,
+    institutionDomain: p.author.institutionDomain ?? null,
+    country: p.author.country ?? null,
+    orcid: p.author.orcid ?? null,
+    openalexId: p.author.openalexId ?? null,
+    paperTitle: p.paper.title,
+    doi: normalizeDoi(p.paper.doi) ?? null,
+    journal: p.paper.journal ?? null,
+    publishedAt: p.paper.publishedAt ? new Date(p.paper.publishedAt) : null,
+    pmid: p.paper.pmid ?? null,
+    discoverySource: p.paper.source,
+    isBookAuthor: p.isBookAuthor,
+    email: p.email?.value.toLowerCase() ?? null,
+    emailSourceUrl: p.email?.sourceUrl ?? null,
+    emailSourceType: p.email?.sourceType ?? null,
+    emailVerified: p.email?.verified ?? false,
+    emailObfuscated: p.email ? ['obfuscated', 'reversed', 'script'].includes(p.email.method) : false,
+    phone: p.phone?.value ?? null,
+    phoneRaw: p.phone?.raw ?? null,
+    phoneSourceUrl: p.phone?.sourceUrl ?? null,
+    phoneSourceType: p.phone?.sourceType ?? null,
+    isGeneric: Boolean(p.email?.isGeneric || p.phone?.isGeneric),
+    domainMismatch: p.email?.domainMismatch ?? false,
+    missingFields: decision.missingFields,
+    relevantServices: analysis?.relevantServices ?? [],
+    fitScore: analysis?.fitScore ?? null,
+    reasoning: analysis?.reasoning ?? null,
+    evidence: (analysis?.evidence ?? []) as unknown as Prisma.InputJsonValue,
+    sources: p.sources as unknown as Prisma.InputJsonValue,
+    status: decision.status,
+    statusReason: decision.reason,
+    enrichAttempts: p.enrichAttempts,
+  };
+}
+
+/**
+ * Agent 3. Returns the stored lead, or null when the prospect was a duplicate
+ * (duplicates are logged and never inserted).
+ */
+export async function qualifyProspect(p: Prospect, ctx: RunContext): Promise<Lead | null> {
+  const duplicate = await findDuplicate(p, p.existingLeadId);
+  if (duplicate) {
+    ctx.stats.duplicates += 1;
+    await ctx.emit('qualifier', 'duplicate_skipped', `Duplicate skipped: ${p.author.name} matches existing lead ${duplicate.lead.name} (${duplicate.reason})`, {
+      level: 'warn',
+      leadId: duplicate.lead.id,
+      data: { author: p.author.name, matchedLeadId: duplicate.lead.id, reason: duplicate.reason },
+    });
+    return null;
+  }
+
+  const decision = decideQualification({
+    email: p.email,
+    phone: p.phone,
+    fitScore: p.analysis?.fitScore ?? 0,
+    suppressed: await isSuppressed(p),
+    contactedRecently: await contactedRecently(p),
+    fitThreshold: config.FIT_THRESHOLD,
+    recontactDays: config.RECONTACT_DAYS,
+  });
+
+  const data = leadData(p, decision, ctx);
+  const lead = p.existingLeadId
+    ? await prisma.lead.update({ where: { id: p.existingLeadId }, data: { ...data, enrichAttempts: { increment: 1 } } })
+    : await prisma.lead.create({ data });
+
+  bus.publish({ kind: 'lead', payload: serializeLead(lead) });
+
+  if (decision.status === 'QUALIFIED') ctx.stats.qualified += 1;
+  else if (decision.status === 'NEEDS_CONTACT') ctx.stats.needsContact += 1;
+  else ctx.stats.rejected += 1;
+
+  const verb = { QUALIFIED: 'Lead qualified', NEEDS_CONTACT: 'Needs contact', REJECTED: 'Lead rejected' }[decision.status];
+  await ctx.emit('qualifier', `lead_${decision.status.toLowerCase()}`, `${verb}: ${lead.name} — ${decision.reason}`, {
+    level: decision.status === 'QUALIFIED' ? 'success' : decision.status === 'NEEDS_CONTACT' ? 'warn' : 'info',
+    leadId: lead.id,
+    data: { status: decision.status, missingFields: decision.missingFields, fitScore: lead.fitScore, reason: decision.reason },
+  });
+  return lead;
+}

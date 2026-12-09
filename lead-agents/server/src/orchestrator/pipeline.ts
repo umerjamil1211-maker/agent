@@ -1,0 +1,161 @@
+import type { Lead } from '@prisma/client';
+import { qualifyProspect } from '../agents/qualifier.js';
+import { updateAgent, type Assignment } from '../events/agents.js';
+import type { AgentKey } from '../events/bus.js';
+import { errorMessage, truncate } from '../lib/util.js';
+import { StopSignal } from './control.js';
+import { AsyncQueue } from './queue.js';
+import { isFatalError, prospectLabel, type Analysis, type Prospect, type RunContext } from './types.js';
+
+/** End the run at once on a fatal error (bad API key): every later step would fail the same way. */
+export function failRun(ctx: RunContext, error: unknown): void {
+  if (ctx.fatalError) return;
+  ctx.fatalError = errorMessage(error);
+  ctx.control.stop();
+}
+
+/**
+ * What differs between a live run and a demo run. Qualification (dedupe + rules + DB write)
+ * is always the real implementation.
+ */
+export interface PipelineHandlers {
+  /** Agent 1: discover authors (or take seeds) and enrich each; call `handOff` per prospect. */
+  research(ctx: RunContext, handOff: (p: Prospect) => void): Promise<void>;
+  /** Agent 2 */
+  analyze(p: Prospect, ctx: RunContext): Promise<Analysis>;
+  /** Agent 4 */
+  draft(lead: Lead, ctx: RunContext): Promise<void>;
+}
+
+function assignments<T>(items: readonly T[], label: (item: T) => string, id: (item: T) => string): Assignment[] {
+  return items.slice(0, 12).map((item) => ({ id: id(item), label: truncate(label(item), 80) }));
+}
+
+/** Drain a queue with one agent, keeping its card (status, task, assignments) current. */
+async function consume<T>(
+  agent: AgentKey,
+  queue: AsyncQueue<T>,
+  ctx: RunContext,
+  describe: (item: T) => { id: string; label: string; task: string },
+  handle: (item: T) => Promise<void>,
+): Promise<void> {
+  let processed = 0;
+  let errors = 0;
+  updateAgent(agent, { status: 'waiting', currentTask: 'Waiting for work from the previous agent' });
+  for await (const item of queue) {
+    await ctx.control.checkpoint();
+    const d = describe(item);
+    updateAgent(agent, { status: 'running', currentTask: d.task, active: { id: d.id, label: d.label } });
+    try {
+      await handle(item);
+      processed += 1;
+      updateAgent(agent, {
+        status: queue.pending.length ? 'running' : 'waiting',
+        currentTask: queue.pending.length ? 'Picking up the next item' : 'Waiting for work from the previous agent',
+        active: null,
+        processed,
+      });
+    } catch (error) {
+      if (error instanceof StopSignal) throw error;
+      if (isFatalError(error)) {
+        updateAgent(agent, { status: 'error', currentTask: 'Stopped: OpenAI key rejected or out of credits', active: null, lastError: errorMessage(error) });
+        failRun(ctx, error);
+        throw new StopSignal();
+      }
+      errors += 1;
+      ctx.stats.errors += 1;
+      updateAgent(agent, { status: 'error', currentTask: `Failed on ${d.label}`, active: null, errors, lastError: errorMessage(error) });
+      await ctx.emit(agent, 'agent_error', `${d.label}: ${errorMessage(error)}`, { level: 'error', data: { item: d.label } });
+    }
+  }
+  updateAgent(agent, { status: 'waiting', currentTask: 'Done for this run', active: null, queued: [] });
+}
+
+export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): Promise<void> {
+  const prospectInfo = (p: Prospect) => ({ id: p.key, label: prospectLabel(p) });
+  const toAnalyst = new AsyncQueue<Prospect>((items) => updateAgent('analyst', { queued: assignments(items, prospectLabel, (p) => p.key) }));
+  const toQualifier = new AsyncQueue<Prospect>((items) => updateAgent('qualifier', { queued: assignments(items, prospectLabel, (p) => p.key) }));
+  const toOutreach = new AsyncQueue<Lead>((items) => updateAgent('outreach', { queued: assignments(items, (l) => l.name, (l) => l.id) }));
+  const queues = [toAnalyst, toQualifier, toOutreach];
+  ctx.control.onStop(() => queues.forEach((q) => q.close()));
+
+  const research = (async () => {
+    updateAgent('researcher', { status: 'running', currentTask: 'Starting discovery' });
+    try {
+      await handlers.research(ctx, (p) => {
+        toAnalyst.push(p);
+      });
+      updateAgent('researcher', { status: 'waiting', currentTask: 'Done for this run', active: null, queued: [] });
+    } catch (error) {
+      if (isFatalError(error)) failRun(ctx, error);
+      else if (!(error instanceof StopSignal)) {
+        ctx.stats.errors += 1;
+        updateAgent('researcher', { status: 'error', currentTask: 'Discovery failed', lastError: errorMessage(error) });
+        await ctx.emit('researcher', 'agent_error', `Research failed: ${errorMessage(error)}`, { level: 'error' });
+      }
+      throw error;
+    } finally {
+      toAnalyst.close();
+    }
+  })();
+
+  const analyst = consume(
+    'analyst',
+    toAnalyst,
+    ctx,
+    (p) => ({ ...prospectInfo(p), task: `Matching services for ${p.author.name}` }),
+    async (p) => {
+      await ctx.emit('analyst', 'analysis_started', `Analysing fit for ${p.author.name}`, { data: { author: p.author.name, paper: p.paper.title } });
+      try {
+        p.analysis = await handlers.analyze(p, ctx);
+      } catch (error) {
+        ctx.target?.settle(p.key, false);
+        throw error;
+      }
+      await ctx.emit(
+        'analyst',
+        'analysis_done',
+        `${p.author.name}: fit ${p.analysis.fitScore} · ${p.analysis.relevantServices.join(', ') || 'no service fits'}`,
+        { level: 'success', data: { author: p.author.name, ...p.analysis } },
+      );
+      toQualifier.push(p);
+    },
+  ).finally(() => toQualifier.close());
+
+  const qualifier = consume(
+    'qualifier',
+    toQualifier,
+    ctx,
+    (p) => ({ ...prospectInfo(p), task: `Dedupe and qualify ${p.author.name}` }),
+    async (p) => {
+      let lead: Lead | null = null;
+      try {
+        lead = await qualifyProspect(p, ctx);
+      } finally {
+        ctx.target?.settle(p.key, lead?.status === 'QUALIFIED');
+      }
+      if (lead?.status !== 'QUALIFIED') return;
+      // Draft only to a personal, MX-valid email: a lead qualified on its phone may still carry an info@ address.
+      const draftable = Boolean(lead.email && lead.emailVerified && !lead.missingFields.includes('personal_email'));
+      if (draftable) toOutreach.push(lead);
+      else {
+        await ctx.emit('outreach', 'draft_skipped', `No personal email for ${lead.name}: no draft written (phone outreach needs an opt-in first)`, {
+          leadId: lead.id,
+          data: { phone: lead.phone },
+        });
+      }
+    },
+  ).finally(() => toOutreach.close());
+
+  const outreach = consume(
+    'outreach',
+    toOutreach,
+    ctx,
+    (lead) => ({ id: lead.id, label: lead.name, task: `Writing a draft for ${lead.name}` }),
+    (lead) => handlers.draft(lead, ctx),
+  );
+
+  const results = await Promise.allSettled([research, analyst, qualifier, outreach]);
+  const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failure) throw failure.reason;
+}

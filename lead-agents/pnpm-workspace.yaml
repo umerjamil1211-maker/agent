@@ -1,0 +1,12 @@
+# Standalone workspace: this folder has its own pnpm-workspace.yaml so pnpm does not
+# treat it as part of the parent repository's workspace.
+packages:
+  - server
+  - web
+
+# pnpm blocks dependency build scripts until they are approved.
+allowBuilds:
+  prisma: true
+  '@prisma/engines': true
+  '@prisma/client': true
+  esbuild: true

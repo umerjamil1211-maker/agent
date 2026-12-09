@@ -1,0 +1,19 @@
+{
+  "name": "macwill-lead-agents",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.12"
+  },
+  "scripts": {
+    "db:up": "docker compose up -d postgres",
+    "db:migrate": "pnpm --filter @macwill/lead-server db:migrate",
+    "dev": "pnpm --parallel --filter @macwill/lead-server --filter @macwill/lead-web dev",
+    "dev:server": "pnpm --filter @macwill/lead-server dev",
+    "dev:web": "pnpm --filter @macwill/lead-web dev",
+    "build": "pnpm --filter @macwill/lead-server build && pnpm --filter @macwill/lead-web build",
+    "typecheck": "pnpm --filter @macwill/lead-server typecheck && pnpm --filter @macwill/lead-web typecheck",
+    "test": "pnpm --filter @macwill/lead-server test"
+  }
+}

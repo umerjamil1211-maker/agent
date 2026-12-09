@@ -1,0 +1,282 @@
+import type { Prisma } from '@prisma/client';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { z } from 'zod';
+import { checkDraft } from '../agents/draft-rules.js';
+import { publishDraft } from '../agents/outreach.js';
+import { config, liveReadiness } from '../config.js';
+import { agentStates } from '../events/agents.js';
+import { bus, serializeEvent } from '../events/bus.js';
+import { prisma } from '../lib/db.js';
+import { mailerConfigured, sendEmail } from '../lib/mailer.js';
+import { serializeLead, serializeRun } from '../lib/serialize.js';
+import { DEFAULT_TOPICS, SERVICES } from '../lib/services.js';
+import { errorMessage } from '../lib/util.js';
+import { RunConfigError, RunConflictError, runManager } from '../orchestrator/run-manager.js';
+
+const startBody = z.object({
+  mode: z.enum(['live', 'demo']).optional(),
+  topics: z.array(z.string().min(2).max(80)).max(10).optional(),
+  countries: z.array(z.string().length(2)).max(30).optional(),
+  maxLeads: z.number().int().min(1).max(100).optional(),
+  sinceDays: z.number().int().min(7).max(365).optional(),
+});
+
+const leadsQuery = z.object({
+  status: z.enum(['NEW', 'NEEDS_CONTACT', 'QUALIFIED', 'REJECTED', 'CONTACTED']).optional(),
+  limit: z.coerce.number().int().min(1).max(1000).default(500),
+});
+
+const eventsQuery = z.object({
+  agent: z.enum(['researcher', 'analyst', 'qualifier', 'outreach', 'system']).optional(),
+  limit: z.coerce.number().int().min(1).max(1000).default(300),
+  before: z.string().regex(/^\d+$/).optional(),
+});
+
+const draftEdit = z.object({ subject: z.string().min(1).max(200), body: z.string().min(1).max(5000) });
+const rejectBody = z.object({ note: z.string().max(500).optional() });
+const suppressBody = z.object({ reason: z.string().max(300).default('Do not contact'), scope: z.enum(['email', 'domain']).default('email') });
+
+function fail(reply: FastifyReply, error: unknown) {
+  if (error instanceof z.ZodError) return reply.code(400).send({ error: error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') });
+  if (error instanceof RunConflictError) return reply.code(409).send({ error: error.message });
+  if (error instanceof RunConfigError) return reply.code(400).send({ error: error.message });
+  return reply.code(500).send({ error: errorMessage(error) });
+}
+
+async function stats() {
+  const [byStatus, total, withEmail, withPhone, withBoth, verified, drafts] = await Promise.all([
+    prisma.lead.groupBy({ by: ['status'], _count: { _all: true } }),
+    prisma.lead.count(),
+    prisma.lead.count({ where: { email: { not: null } } }),
+    prisma.lead.count({ where: { phone: { not: null } } }),
+    prisma.lead.count({ where: { email: { not: null }, phone: { not: null } } }),
+    prisma.lead.count({ where: { emailVerified: true } }),
+    prisma.draft.groupBy({ by: ['status'], _count: { _all: true } }),
+  ]);
+  const pct = (n: number) => (total ? Math.round((n / total) * 1000) / 10 : 0);
+  return {
+    total,
+    byStatus: Object.fromEntries(byStatus.map((s) => [s.status, s._count._all])),
+    drafts: Object.fromEntries(drafts.map((d) => [d.status, d._count._all])),
+    enrichment: { withEmail, withPhone, withBoth, verified, pctEmail: pct(withEmail), pctPhone: pct(withPhone), pctBoth: pct(withBoth) },
+  };
+}
+
+export async function apiRoutes(app: FastifyInstance) {
+  app.get('/api/health', async () => ({ ok: true }));
+
+  app.get('/api/state', async () => {
+    const readiness = liveReadiness();
+    const lastRun = await prisma.run.findFirst({ orderBy: { startedAt: 'desc' } });
+    return {
+      agents: agentStates(),
+      run: runManager.current(),
+      lastRun: lastRun ? serializeRun(lastRun) : null,
+      live: readiness,
+      mailer: mailerConfigured(),
+      defaultMode: readiness.ready ? 'live' : 'demo',
+      defaults: { topics: DEFAULT_TOPICS, maxLeads: 20, sinceDays: 60, fitThreshold: config.FIT_THRESHOLD },
+      services: SERVICES,
+    };
+  });
+
+  // ---------------------------------------------------------------- runs
+  app.post('/api/runs/start', async (request, reply) => {
+    try {
+      return await runManager.start(startBody.parse(request.body ?? {}));
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+  app.post('/api/runs/pause', async (_request, reply) => {
+    try {
+      return await runManager.pause();
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+  app.post('/api/runs/resume', async (_request, reply) => {
+    try {
+      return await runManager.resume();
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+  app.post('/api/runs/stop', async (_request, reply) => {
+    try {
+      return await runManager.stop();
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+  app.get('/api/runs', async () => (await prisma.run.findMany({ orderBy: { startedAt: 'desc' }, take: 20 })).map(serializeRun));
+
+  // ---------------------------------------------------------------- events
+  app.get('/api/events', async (request, reply) => {
+    try {
+      const q = eventsQuery.parse(request.query);
+      const rows = await prisma.agentEvent.findMany({
+        where: { ...(q.agent ? { agent: q.agent } : {}), ...(q.before ? { id: { lt: BigInt(q.before) } } : {}) },
+        orderBy: { id: 'desc' },
+        take: q.limit,
+      });
+      return rows.map(serializeEvent);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  // ---------------------------------------------------------------- leads
+  app.get('/api/leads', async (request, reply) => {
+    try {
+      const q = leadsQuery.parse(request.query);
+      const rows = await prisma.lead.findMany({ where: q.status ? { status: q.status } : {}, orderBy: { updatedAt: 'desc' }, take: q.limit });
+      return rows.map(serializeLead);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  app.get<{ Params: { id: string } }>('/api/leads/:id', async (request, reply) => {
+    const lead = await prisma.lead.findUnique({ where: { id: request.params.id }, include: { drafts: { orderBy: { createdAt: 'desc' } } } });
+    if (!lead) return reply.code(404).send({ error: 'Lead not found' });
+    const events = await prisma.agentEvent.findMany({ where: { leadId: lead.id }, orderBy: { id: 'desc' }, take: 50 });
+    return { ...serializeLead(lead), drafts: lead.drafts, events: events.map(serializeEvent) };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/leads/:id/reenrich', async (request, reply) => {
+    try {
+      return await runManager.reenrich(request.params.id);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/leads/:id/suppress', async (request, reply) => {
+    try {
+      const body = suppressBody.parse(request.body ?? {});
+      const lead = await prisma.lead.findUnique({ where: { id: request.params.id } });
+      if (!lead) return reply.code(404).send({ error: 'Lead not found' });
+      if (!lead.email) return reply.code(400).send({ error: 'Lead has no email to suppress' });
+      const domain = lead.email.split('@')[1]!;
+      if (body.scope === 'domain') {
+        await prisma.suppression.upsert({ where: { domain }, create: { domain, reason: body.reason }, update: { reason: body.reason } });
+      } else {
+        await prisma.suppression.upsert({ where: { email: lead.email }, create: { email: lead.email, reason: body.reason }, update: { reason: body.reason } });
+      }
+      const updated = await prisma.lead.update({
+        where: { id: lead.id },
+        data: { status: 'REJECTED', statusReason: `Suppressed: ${body.reason}` },
+      });
+      await prisma.draft.updateMany({ where: { leadId: lead.id, status: 'PENDING_REVIEW' }, data: { status: 'REJECTED', reviewNote: 'Lead suppressed' } });
+      bus.publish({ kind: 'lead', payload: serializeLead(updated) });
+      await bus.event({ agent: 'qualifier', type: 'lead_suppressed', level: 'warn', leadId: lead.id, message: `${lead.name} added to the suppression list (${body.scope})`, data: { reason: body.reason } });
+      return serializeLead(updated);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  app.get('/api/stats', async () => stats());
+
+  // ---------------------------------------------------------------- drafts (review queue)
+  app.get('/api/drafts', async (request) => {
+    const status = z.enum(['GENERATING', 'PENDING_REVIEW', 'SENT', 'REJECTED', 'FAILED']).optional().parse((request.query as { status?: string }).status);
+    const drafts = await prisma.draft.findMany({
+      where: status ? { status } : {},
+      orderBy: { createdAt: 'desc' },
+      take: 200,
+      include: { lead: { select: { id: true, name: true, institution: true, email: true, paperTitle: true, isDemo: true } } },
+    });
+    return drafts;
+  });
+
+  app.patch<{ Params: { id: string } }>('/api/drafts/:id', async (request, reply) => {
+    try {
+      const body = draftEdit.parse(request.body);
+      const draft = await prisma.draft.findUnique({ where: { id: request.params.id }, include: { lead: true } });
+      if (!draft) return reply.code(404).send({ error: 'Draft not found' });
+      if (draft.status !== 'PENDING_REVIEW') return reply.code(409).send({ error: `Draft is ${draft.status}, not pending review` });
+      const flags = checkDraft({ ...body, paperTitle: draft.lead.paperTitle, address: config.macwillAddress, bannedNames: config.bannedNames });
+      await prisma.draft.update({ where: { id: draft.id }, data: { ...body, flags } });
+      await bus.event({ agent: 'outreach', type: 'draft_edited', leadId: draft.leadId, message: `Draft for ${draft.lead.name} edited by reviewer`, data: { draftId: draft.id, flags } });
+      return await publishDraft(draft.id);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/drafts/:id/approve', async (request, reply) => {
+    try {
+      const draft = await prisma.draft.findUnique({ where: { id: request.params.id }, include: { lead: true } });
+      if (!draft) return reply.code(404).send({ error: 'Draft not found' });
+      if (draft.status !== 'PENDING_REVIEW') return reply.code(409).send({ error: `Draft is ${draft.status}, not pending review` });
+      const lead = draft.lead;
+      if (lead.status !== 'QUALIFIED') return reply.code(409).send({ error: `Lead is ${lead.status}; only QUALIFIED leads can be emailed` });
+      if (!lead.email) return reply.code(409).send({ error: 'Lead has no email' });
+      const flags = checkDraft({ subject: draft.subject, body: draft.body, paperTitle: lead.paperTitle, address: config.macwillAddress, bannedNames: config.bannedNames });
+      if (flags.length) {
+        await prisma.draft.update({ where: { id: draft.id }, data: { flags } });
+        await publishDraft(draft.id);
+        return reply.code(422).send({ error: `Fix before sending: ${flags.join('; ')}`, flags });
+      }
+      const domain = lead.email.split('@')[1];
+      const suppressed = await prisma.suppression.count({ where: { OR: [{ email: lead.email }, ...(domain ? [{ domain }] : [])] } });
+      if (suppressed) return reply.code(409).send({ error: 'This address is on the suppression list' });
+
+      let messageId: string;
+      if (lead.isDemo) {
+        messageId = 'demo-not-sent';
+      } else {
+        if (!mailerConfigured()) return reply.code(503).send({ error: 'SMTP is not configured (SMTP_HOST, SMTP_FROM). The draft stays pending.' });
+        messageId = await sendEmail(lead.email, draft.subject, draft.body);
+      }
+      const now = new Date();
+      await prisma.$transaction([
+        prisma.draft.update({ where: { id: draft.id }, data: { status: 'SENT', sentAt: now, flags: [], error: null } }),
+        prisma.lead.update({ where: { id: lead.id }, data: { status: 'CONTACTED', contactedAt: now, statusReason: 'Email approved and sent by a reviewer' } }),
+      ]);
+      const updatedLead = await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } });
+      bus.publish({ kind: 'lead', payload: serializeLead(updatedLead) });
+      await bus.event({
+        agent: 'outreach',
+        type: 'draft_sent',
+        level: 'success',
+        leadId: lead.id,
+        message: lead.isDemo ? `Demo: draft to ${lead.name} approved (no email sent)` : `Email to ${lead.name} approved and sent`,
+        data: { draftId: draft.id, messageId, demo: lead.isDemo },
+      });
+      return await publishDraft(draft.id);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/drafts/:id/reject', async (request, reply) => {
+    try {
+      const body = rejectBody.parse(request.body ?? {});
+      const draft = await prisma.draft.findUnique({ where: { id: request.params.id }, include: { lead: { select: { name: true } } } });
+      if (!draft) return reply.code(404).send({ error: 'Draft not found' });
+      if (draft.status !== 'PENDING_REVIEW') return reply.code(409).send({ error: `Draft is ${draft.status}, not pending review` });
+      await prisma.draft.update({ where: { id: draft.id }, data: { status: 'REJECTED', reviewNote: body.note ?? null } });
+      await bus.event({ agent: 'outreach', type: 'draft_rejected', level: 'warn', leadId: draft.leadId, message: `Draft for ${draft.lead.name} rejected by reviewer`, data: { draftId: draft.id, note: body.note } });
+      return await publishDraft(draft.id);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  // ---------------------------------------------------------------- demo data
+  app.post('/api/demo/reset', async (_request, reply) => {
+    if (runManager.current()) return reply.code(409).send({ error: 'Stop the current run first' });
+    const demoRuns = await prisma.run.findMany({ where: { mode: 'DEMO' }, select: { id: true } });
+    const ids = demoRuns.map((r) => r.id);
+    const where: Prisma.AgentEventWhereInput = { runId: { in: ids } };
+    const [events, leads] = await prisma.$transaction([
+      prisma.agentEvent.deleteMany({ where }),
+      prisma.lead.deleteMany({ where: { isDemo: true } }),
+      prisma.run.deleteMany({ where: { id: { in: ids } } }),
+    ]);
+    return { deletedEvents: events.count, deletedLeads: leads.count, deletedRuns: ids.length };
+  });
+}

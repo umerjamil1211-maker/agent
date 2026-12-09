@@ -1,10 +1,7 @@
 node_modules/
-dist/
 .env
-.env.*
-!.env.example
-coverage/
+.env.local
 *.log
-tools/*.log
-.DS_Store
-Thumbs.db
+artifacts/
+tools/
+frontend/

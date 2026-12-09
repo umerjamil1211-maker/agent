@@ -1,0 +1,23 @@
+# PostgreSQL for MacWill Lead Agents.
+# Host port 5434 so it does not clash with the parent project's Postgres (5433)
+# or a local PostgreSQL on 5432.
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: macwill-lead-agents-postgres
+    environment:
+      POSTGRES_USER: leadagents
+      POSTGRES_PASSWORD: leadagents_dev
+      POSTGRES_DB: lead_agents
+    ports:
+      - "5434:5432"
+    volumes:
+      - leadagents_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U leadagents -d lead_agents"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  leadagents_pgdata:
