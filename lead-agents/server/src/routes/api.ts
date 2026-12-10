@@ -7,11 +7,21 @@ import { config, liveReadiness } from '../config.js';
 import { agentStates } from '../events/agents.js';
 import { bus, serializeEvent } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
-import { mailerConfigured, sendEmail } from '../lib/mailer.js';
+import { MailerError, mailerConfigured, sendEmail } from '../lib/mailer.js';
 import { serializeLead, serializeRun } from '../lib/serialize.js';
 import { DEFAULT_TOPICS, SERVICES } from '../lib/services.js';
 import { errorMessage } from '../lib/util.js';
+import { TARGET_COUNTRIES } from '../lib/regions.js';
 import { RunConfigError, RunConflictError, runManager } from '../orchestrator/run-manager.js';
+import {
+  LinkedInJobConflict,
+  LinkedInNotConfigured,
+  linkedinJobState,
+  lookupLeadLinkedIn,
+  startLinkedInBackfill,
+  stopLinkedInBackfill,
+} from '../agents/researcher/linkedin.js';
+import { linkedinEnabled } from '../lib/linkedin.js';
 
 const startBody = z.object({
   mode: z.enum(['live', 'demo']).optional(),
@@ -19,6 +29,7 @@ const startBody = z.object({
   countries: z.array(z.string().length(2)).max(30).optional(),
   maxLeads: z.number().int().min(1).max(100).optional(),
   sinceDays: z.number().int().min(7).max(365).optional(),
+  source: z.enum(['papers', 'linkedin']).optional(),
 });
 
 const leadsQuery = z.object({
@@ -27,24 +38,27 @@ const leadsQuery = z.object({
 });
 
 const eventsQuery = z.object({
-  agent: z.enum(['researcher', 'analyst', 'qualifier', 'outreach', 'system']).optional(),
+  agent: z.enum(['linkedin', 'researcher', 'analyst', 'qualifier', 'outreach', 'system']).optional(),
   limit: z.coerce.number().int().min(1).max(1000).default(300),
   before: z.string().regex(/^\d+$/).optional(),
 });
 
 const draftEdit = z.object({ subject: z.string().min(1).max(200), body: z.string().min(1).max(5000) });
 const rejectBody = z.object({ note: z.string().max(500).optional() });
+const linkedinBackfillBody = z.object({ recheck: z.boolean().default(false), limit: z.number().int().min(1).max(1000).default(200) });
 const suppressBody = z.object({ reason: z.string().max(300).default('Do not contact'), scope: z.enum(['email', 'domain']).default('email') });
 
 function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof z.ZodError) return reply.code(400).send({ error: error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   if (error instanceof RunConflictError) return reply.code(409).send({ error: error.message });
   if (error instanceof RunConfigError) return reply.code(400).send({ error: error.message });
+  if (error instanceof LinkedInJobConflict) return reply.code(409).send({ error: error.message });
+  if (error instanceof LinkedInNotConfigured) return reply.code(400).send({ error: error.message });
   return reply.code(500).send({ error: errorMessage(error) });
 }
 
 async function stats() {
-  const [byStatus, total, withEmail, withPhone, withBoth, verified, drafts] = await Promise.all([
+  const [byStatus, total, withEmail, withPhone, withBoth, verified, drafts, withLinkedIn, linkedinChecked] = await Promise.all([
     prisma.lead.groupBy({ by: ['status'], _count: { _all: true } }),
     prisma.lead.count(),
     prisma.lead.count({ where: { email: { not: null } } }),
@@ -52,6 +66,8 @@ async function stats() {
     prisma.lead.count({ where: { email: { not: null }, phone: { not: null } } }),
     prisma.lead.count({ where: { emailVerified: true } }),
     prisma.draft.groupBy({ by: ['status'], _count: { _all: true } }),
+    prisma.lead.count({ where: { linkedinUrl: { not: null } } }),
+    prisma.lead.count({ where: { linkedinCheckedAt: { not: null } } }),
   ]);
   const pct = (n: number) => (total ? Math.round((n / total) * 1000) / 10 : 0);
   return {
@@ -59,6 +75,7 @@ async function stats() {
     byStatus: Object.fromEntries(byStatus.map((s) => [s.status, s._count._all])),
     drafts: Object.fromEntries(drafts.map((d) => [d.status, d._count._all])),
     enrichment: { withEmail, withPhone, withBoth, verified, pctEmail: pct(withEmail), pctPhone: pct(withPhone), pctBoth: pct(withBoth) },
+    linkedin: { withProfile: withLinkedIn, checked: linkedinChecked, pct: pct(withLinkedIn) },
   };
 }
 
@@ -73,9 +90,10 @@ export async function apiRoutes(app: FastifyInstance) {
       run: runManager.current(),
       lastRun: lastRun ? serializeRun(lastRun) : null,
       live: readiness,
-      mailer: mailerConfigured(),
+      mailer: await mailerConfigured(),
+      linkedin: { enabled: linkedinEnabled(), job: linkedinJobState() },
       defaultMode: readiness.ready ? 'live' : 'demo',
-      defaults: { topics: DEFAULT_TOPICS, maxLeads: 20, sinceDays: 60, fitThreshold: config.FIT_THRESHOLD },
+      defaults: { topics: DEFAULT_TOPICS, countries: TARGET_COUNTRIES, maxLeads: 20, sinceDays: 60, fitThreshold: config.FIT_THRESHOLD },
       services: SERVICES,
     };
   });
@@ -179,6 +197,27 @@ export async function apiRoutes(app: FastifyInstance) {
 
   app.get('/api/stats', async () => stats());
 
+  // ---------------------------------------------------------------- LinkedIn connector
+  app.post<{ Params: { id: string } }>('/api/leads/:id/linkedin', async (request, reply) => {
+    try {
+      const lead = await prisma.lead.findUnique({ where: { id: request.params.id } });
+      if (!lead) return reply.code(404).send({ error: 'Lead not found' });
+      const { lead: updated, match } = await lookupLeadLinkedIn(lead);
+      return { lead: serializeLead(updated), found: Boolean(match) };
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+  app.get('/api/linkedin', async () => ({ enabled: linkedinEnabled(), job: linkedinJobState() }));
+  app.post('/api/linkedin/backfill', async (request, reply) => {
+    try {
+      return await startLinkedInBackfill(linkedinBackfillBody.parse(request.body ?? {}));
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+  app.post('/api/linkedin/stop', async () => stopLinkedInBackfill());
+
   // ---------------------------------------------------------------- drafts (review queue)
   app.get('/api/drafts', async (request) => {
     const status = z.enum(['GENERATING', 'PENDING_REVIEW', 'SENT', 'REJECTED', 'FAILED']).optional().parse((request.query as { status?: string }).status);
@@ -225,11 +264,18 @@ export async function apiRoutes(app: FastifyInstance) {
       if (suppressed) return reply.code(409).send({ error: 'This address is on the suppression list' });
 
       let messageId: string;
+      let sentWith: string | null = null;
       if (lead.isDemo) {
         messageId = 'demo-not-sent';
       } else {
-        if (!mailerConfigured()) return reply.code(503).send({ error: 'SMTP is not configured (SMTP_HOST, SMTP_FROM). The draft stays pending.' });
-        messageId = await sendEmail(lead.email, draft.subject, draft.body);
+        try {
+          const sent = await sendEmail(lead.email, draft.subject, draft.body, draft.id);
+          messageId = sent.messageId;
+          sentWith = sent.accountLabel;
+        } catch (error) {
+          if (error instanceof MailerError) return reply.code(503).send({ error: error.message });
+          throw error;
+        }
       }
       const now = new Date();
       await prisma.$transaction([
@@ -243,8 +289,8 @@ export async function apiRoutes(app: FastifyInstance) {
         type: 'draft_sent',
         level: 'success',
         leadId: lead.id,
-        message: lead.isDemo ? `Demo: draft to ${lead.name} approved (no email sent)` : `Email to ${lead.name} approved and sent`,
-        data: { draftId: draft.id, messageId, demo: lead.isDemo },
+        message: lead.isDemo ? `Demo: draft to ${lead.name} approved (no email sent)` : `Email to ${lead.name} approved and sent via ${sentWith}`,
+        data: { draftId: draft.id, messageId, demo: lead.isDemo, smtpAccount: sentWith },
       });
       return await publishDraft(draft.id);
     } catch (error) {

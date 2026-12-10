@@ -1,7 +1,11 @@
 import type { ButtonHTMLAttributes, ReactNode } from 'react';
 import { SOURCE_LABEL } from '@/lib/format';
 import type { AgentStatus, LeadStatus, SourceType } from '@/lib/types';
+import { cn } from '@/lib/utils';
 import { IconExternal } from './icons';
+import { Badge } from './ui/badge';
+import { Button as UiButton } from './ui/button';
+import { Card as UiCard } from './ui/card';
 
 export function cx(...classes: (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(' ');
@@ -9,34 +13,16 @@ export function cx(...classes: (string | false | null | undefined)[]): string {
 
 type Variant = 'primary' | 'secondary' | 'ghost' | 'danger';
 
+const VARIANT_MAP = { primary: 'default', secondary: 'outline', ghost: 'ghost', danger: 'destructive-outline' } as const;
+
+/** App button on top of the shadcn/ui Button. */
 export function Button({
   variant = 'secondary',
   size = 'md',
   className,
-  children,
   ...props
 }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: Variant; size?: 'sm' | 'md' }) {
-  const variants: Record<Variant, string> = {
-    primary: 'bg-brand-600 text-white hover:bg-brand-700 active:bg-brand-800 shadow-card disabled:bg-brand-300',
-    secondary: 'bg-white text-ink ring-1 ring-inset ring-line hover:bg-canvas hover:ring-slate-300 disabled:text-ink-muted',
-    ghost: 'text-ink-soft hover:bg-black/[0.04] hover:text-ink disabled:text-ink-muted',
-    danger: 'bg-white text-red-700 ring-1 ring-inset ring-red-200 hover:bg-red-50 disabled:text-red-300',
-  };
-  const sizes = { sm: 'h-8 px-2.5 text-[13px] gap-1.5', md: 'h-9 px-3.5 text-sm gap-2' };
-  return (
-    <button
-      type="button"
-      className={cx(
-        'inline-flex select-none items-center justify-center rounded-lg font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 focus-visible:ring-offset-1 disabled:cursor-not-allowed',
-        variants[variant],
-        sizes[size],
-        className,
-      )}
-      {...props}
-    >
-      {children}
-    </button>
-  );
+  return <UiButton variant={VARIANT_MAP[variant]} size={size === 'sm' ? 'sm' : 'default'} className={cn(size === 'md' && 'h-9 px-3.5', className)} {...props} />;
 }
 
 const AGENT_STATUS_STYLE: Record<AgentStatus, { label: string; pill: string; dot: string }> = {
@@ -59,12 +45,12 @@ export function AgentStatusPill({ status }: { status: AgentStatus }) {
   );
 }
 
-const LEAD_STATUS_STYLE: Record<LeadStatus, string> = {
-  NEW: 'bg-slate-100 text-slate-700',
-  NEEDS_CONTACT: 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-200',
-  QUALIFIED: 'bg-brand-50 text-brand-700 ring-1 ring-inset ring-brand-200',
-  REJECTED: 'bg-slate-100 text-slate-600',
-  CONTACTED: 'bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-200',
+const LEAD_STATUS_STYLE: Record<LeadStatus, 'muted' | 'warning' | 'success' | 'info'> = {
+  NEW: 'muted',
+  NEEDS_CONTACT: 'warning',
+  QUALIFIED: 'success',
+  REJECTED: 'muted',
+  CONTACTED: 'info',
 };
 
 const LEAD_STATUS_LABEL: Record<LeadStatus, string> = {
@@ -77,9 +63,7 @@ const LEAD_STATUS_LABEL: Record<LeadStatus, string> = {
 
 export function LeadStatusBadge({ status }: { status: LeadStatus }) {
   return (
-    <span className={cx('inline-flex whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium', LEAD_STATUS_STYLE[status])}>
-      {LEAD_STATUS_LABEL[status]}
-    </span>
+    <Badge variant={LEAD_STATUS_STYLE[status]}>{LEAD_STATUS_LABEL[status]}</Badge>
   );
 }
 
@@ -118,7 +102,7 @@ export function Flag({ children, tone = 'amber', title }: { children: ReactNode;
 }
 
 export function Card({ className, children }: { className?: string; children: ReactNode }) {
-  return <section className={cx('rounded-xl bg-white shadow-card ring-1 ring-line', className)}>{children}</section>;
+  return <UiCard className={className}>{children}</UiCard>;
 }
 
 export function SectionTitle({ title, hint, right }: { title: string; hint?: ReactNode; right?: ReactNode }) {

@@ -5,7 +5,7 @@ import { patch, post } from '@/lib/api';
 import { relative, serviceLabel } from '@/lib/format';
 import type { Draft } from '@/lib/types';
 import { IconAlert, IconPencil, IconSend, IconX } from './icons';
-import { Button, Card, cx, Flag, SectionTitle } from './ui';
+import { Button, Card, cx, Flag, SectionTitle } from './shared';
 
 function wordsAboveFooter(body: string): number {
   const index = body.lastIndexOf('\n—\n');
@@ -171,7 +171,7 @@ export function ReviewQueue({ drafts, streaming, services, mailer, onError }: Pr
         hint={
           <>
             Nothing is sent automatically. Each draft waits here for a person to approve it.
-            {!mailer && ' SMTP is not configured, so only demo drafts can be approved.'}
+            {!mailer && ' No SMTP account is set up yet (SMTP accounts page), so only demo drafts can be approved.'}
           </>
         }
         right={

@@ -1,29 +1,93 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Activity, CircleAlert, Inbox, LayoutDashboard, Mail, MailCheck, Target, Users, type LucideIcon } from 'lucide-react';
+import { toast } from 'sonner';
 import { API_URL, post } from '@/lib/api';
 import { useLive, type Connection } from '@/lib/useLive';
+import type { Stats } from '@/lib/types';
+import { cn } from '@/lib/utils';
 import { ActivityFeed } from './ActivityFeed';
 import { AgentTeam } from './AgentTeam';
 import { EvidenceDrawer } from './EvidenceDrawer';
-import { IconX } from './icons';
 import { LeadsPanel } from './LeadsPanel';
 import { ReviewQueue } from './ReviewQueue';
 import { RunControls } from './RunControls';
-import { cx, SectionTitle } from './ui';
+import { SmtpSettings } from './SmtpSettings';
+import { Badge } from './ui/badge';
+import { Card, CardContent } from './ui/card';
+import { Progress } from './ui/progress';
+
+type View = 'overview' | 'leads' | 'review' | 'activity' | 'smtp';
+
+const VIEWS: { key: View; label: string; title: string; hint: string; icon: LucideIcon }[] = [
+  { key: 'overview', label: 'Overview', title: 'Overview', hint: 'Your agent team and how the current run is going.', icon: LayoutDashboard },
+  { key: 'leads', label: 'Leads', title: 'Leads', hint: 'Every email and phone links to the page it was read from.', icon: Users },
+  { key: 'review', label: 'Review queue', title: 'Review queue', hint: 'Nothing is sent until you approve it.', icon: Inbox },
+  { key: 'activity', label: 'Activity', title: 'Activity', hint: 'Every step the agents take, as it happens.', icon: Activity },
+  { key: 'smtp', label: 'SMTP accounts', title: 'Settings', hint: 'Mailboxes used to send approved emails.', icon: Mail },
+];
 
 const CONNECTION: Record<Connection, { label: string; dot: string }> = {
   connecting: { label: 'Connecting', dot: 'bg-slate-400' },
-  open: { label: 'Live', dot: 'bg-brand-500' },
-  reconnecting: { label: 'Reconnecting', dot: 'bg-amber-500' },
+  open: { label: 'Live', dot: 'bg-brand-400' },
+  reconnecting: { label: 'Reconnecting', dot: 'bg-amber-400' },
   offline: { label: 'Offline', dot: 'bg-red-500' },
 };
 
+function readView(): View {
+  if (typeof window === 'undefined') return 'overview';
+  const hash = window.location.hash.replace('#', '') as View;
+  return VIEWS.some((v) => v.key === hash) ? hash : 'overview';
+}
+
+function Kpi({ label, value, sub, icon: Icon, children }: { label: string; value: number | string; sub?: string; icon: LucideIcon; children?: React.ReactNode }) {
+  return (
+    <Card>
+      <CardContent className="p-5">
+        <div className="flex items-start justify-between gap-3">
+          <div className="text-[13px] text-muted-foreground">{label}</div>
+          <Icon className="h-4 w-4 text-muted-foreground" />
+        </div>
+        <div className="mt-2 text-2xl font-semibold tabular-nums tracking-[-0.02em]">{value}</div>
+        {children && <div className="mt-3">{children}</div>}
+        {sub && <div className="mt-1.5 text-xs text-muted-foreground">{sub}</div>}
+      </CardContent>
+    </Card>
+  );
+}
+
+function KpiRow({ stats }: { stats: Stats | null }) {
+  const total = stats?.total ?? 0;
+  const qualified = stats?.byStatus.QUALIFIED ?? 0;
+  const contacted = stats?.byStatus.CONTACTED ?? 0;
+  const pending = stats?.drafts.PENDING_REVIEW ?? 0;
+  const sent = stats?.drafts.SENT ?? 0;
+  const pctBoth = stats?.enrichment.pctBoth ?? 0;
+  return (
+    <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <Kpi label="Leads found" value={total} icon={Users} sub={`${stats?.byStatus.NEEDS_CONTACT ?? 0} still need a contact`} />
+      <Kpi label="Qualified" value={qualified + contacted} icon={Target} sub={`${contacted} already contacted`} />
+      <Kpi label="Awaiting your review" value={pending} icon={Inbox} sub={`${sent} emails sent so far`} />
+      <Kpi label="Email and phone found" value={`${pctBoth}%`} icon={MailCheck}>
+        <Progress value={pctBoth} />
+      </Kpi>
+    </div>
+  );
+}
+
 export function Dashboard() {
   const { state } = useLive();
+  const [view, setView] = useState<View>('overview');
   const [openLead, setOpenLead] = useState<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
   const [, setTick] = useState(0);
+
+  useEffect(() => {
+    setView(readView());
+    const onHash = () => setView(readView());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
 
   // Re-render relative timestamps.
   useEffect(() => {
@@ -31,108 +95,195 @@ export function Dashboard() {
     return () => clearInterval(t);
   }, []);
 
-  useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), 6000);
-    return () => clearTimeout(t);
-  }, [toast]);
+  const go = (next: View) => {
+    window.location.hash = next;
+    setView(next);
+  };
 
-  const onError = useCallback((message: string) => setToast(message), []);
+  const onError = useCallback((message: string) => toast.error(message), []);
   const reenrich = useCallback(async (id: string) => {
     try {
       await post(`/api/leads/${id}/reenrich`);
     } catch (e) {
-      setToast(e instanceof Error ? e.message : String(e));
+      toast.error(e instanceof Error ? e.message : String(e));
     }
   }, []);
 
   const leads = useMemo(() => Object.values(state.leads), [state.leads]);
   const drafts = useMemo(() => Object.values(state.drafts), [state.drafts]);
+  const pendingReview = drafts.filter((d) => d.status === 'PENDING_REVIEW').length;
   const services = state.server?.services;
   const conn = CONNECTION[state.connection];
   const mode = state.run?.mode ?? (state.server ? (state.server.live.ready ? 'LIVE' : 'DEMO') : null);
+  const current = VIEWS.find((v) => v.key === view)!;
+  const counts: Partial<Record<View, number>> = { leads: leads.length, review: pendingReview };
+
+  const linkedinBackfill = useCallback(async () => {
+    try {
+      const job = await post<{ total: number }>('/api/linkedin/backfill', {});
+      if (job.total === 0) toast.success('Every lead has already been checked on LinkedIn');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  const leadsPanel = (
+    <LeadsPanel
+      leads={leads}
+      stats={state.stats}
+      services={services}
+      runActive={Boolean(state.run)}
+      linkedinEnabled={state.server?.linkedin?.enabled ?? false}
+      linkedinJob={state.linkedinJob}
+      onOpen={setOpenLead}
+      onReenrich={reenrich}
+      onLinkedInBackfill={linkedinBackfill}
+    />
+  );
+  const reviewQueue = <ReviewQueue drafts={drafts} streaming={state.streaming} services={services} mailer={state.server?.mailer ?? false} onError={onError} />;
 
   return (
-    <div className="min-h-screen">
-      <header className="sticky top-0 z-30 border-b border-line bg-white/90 backdrop-blur supports-[backdrop-filter]:bg-white/75">
-        <div className="mx-auto flex h-[60px] max-w-[1600px] items-center justify-between gap-4 px-4 sm:px-6">
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-brand-700 text-[13px] font-bold text-white">M</span>
+    <div className="flex min-h-screen">
+      {/* Sidebar */}
+      <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col bg-sidebar text-sidebar-foreground lg:flex">
+        <div className="flex h-[60px] items-center gap-2.5 border-b border-sidebar-border px-5">
+          <span className="grid h-8 w-8 place-items-center rounded-lg bg-brand-500 text-[13px] font-bold text-white">M</span>
+          <div className="min-w-0">
+            <div className="truncate text-sm font-semibold">MacWill</div>
+            <div className="truncate text-[11px] text-sidebar-muted">Lead Agents</div>
+          </div>
+        </div>
+        <nav className="flex-1 space-y-0.5 p-3" aria-label="Main">
+          {VIEWS.map((v) => {
+            const active = v.key === view;
+            const count = counts[v.key];
+            return (
+              <button
+                key={v.key}
+                type="button"
+                onClick={() => go(v.key)}
+                aria-current={active ? 'page' : undefined}
+                className={cn(
+                  'flex h-9 w-full items-center gap-2.5 rounded-md px-3 text-[13px] font-medium transition-colors',
+                  active ? 'bg-sidebar-accent text-white' : 'text-sidebar-muted hover:bg-sidebar-accent/60 hover:text-sidebar-foreground',
+                )}
+              >
+                <v.icon className="h-4 w-4" />
+                <span className="flex-1 text-left">{v.label}</span>
+                {count ? (
+                  <span className={cn('rounded px-1.5 text-[11px] tabular-nums', v.key === 'review' ? 'bg-amber-400/90 text-amber-950' : 'bg-white/10 text-sidebar-foreground')}>
+                    {count}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </nav>
+        <div className="space-y-2 border-t border-sidebar-border p-4 text-xs">
+          <div className="flex items-center gap-2 text-sidebar-muted" title={`Event stream: ${API_URL}/api/stream`}>
+            <span className={cn('h-2 w-2 rounded-full', conn.dot)} />
+            {conn.label}
+          </div>
+          {mode && <div className="text-sidebar-muted">{mode === 'DEMO' ? 'Demo mode: fictional authors' : 'Live mode'}</div>}
+        </div>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="sticky top-0 z-30 border-b bg-card/90 backdrop-blur supports-[backdrop-filter]:bg-card/75">
+          <div className="flex h-[60px] items-center justify-between gap-4 px-4 sm:px-6">
             <div className="min-w-0">
-              <h1 className="truncate text-[15px] font-semibold tracking-[-0.01em] text-ink">MacWill Lead Agents</h1>
-              <p className="hidden truncate text-xs text-ink-muted sm:block">Authors who need editing, publishing and promotion support</p>
+              <h1 className="truncate text-[15px] font-semibold tracking-[-0.01em]">{current.title}</h1>
+              <p className="hidden truncate text-xs text-muted-foreground sm:block">{current.hint}</p>
+            </div>
+            <div className="flex items-center gap-3">
+              {mode && (
+                <Badge variant={mode === 'DEMO' ? 'warning' : 'success'} className="hidden md:inline-flex">
+                  {mode === 'DEMO' ? 'Demo mode' : 'Live mode'}
+                </Badge>
+              )}
+              <RunControls server={state.server} run={state.run} connection={state.connection} onError={onError} />
             </div>
           </div>
-          <div className="flex items-center gap-3">
-            <span className="hidden items-center gap-1.5 text-xs font-medium text-ink-soft md:inline-flex" title={`Event stream: ${API_URL}/api/stream`}>
-              <span className={cx('h-1.5 w-1.5 rounded-full', conn.dot)} />
-              {conn.label}
-            </span>
-            {mode && (
-              <span
-                className={cx(
-                  'hidden rounded-md px-2 py-1 text-xs font-medium ring-1 ring-inset md:inline-flex',
-                  mode === 'DEMO' ? 'bg-amber-50 text-amber-800 ring-amber-200' : 'bg-brand-50 text-brand-700 ring-brand-200',
+          {/* Navigation on small screens */}
+          <nav className="flex gap-1 overflow-x-auto border-t px-3 py-1.5 lg:hidden" aria-label="Main">
+            {VIEWS.map((v) => (
+              <button
+                key={v.key}
+                type="button"
+                onClick={() => go(v.key)}
+                className={cn(
+                  'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium',
+                  v.key === view ? 'bg-accent text-foreground' : 'text-muted-foreground',
                 )}
-                title={mode === 'DEMO' ? 'Fictional authors replayed through the real pipeline' : 'Live sources and models'}
               >
-                {mode === 'DEMO' ? 'Demo mode' : 'Live mode'}
-              </span>
-            )}
-            <RunControls server={state.server} run={state.run} connection={state.connection} onError={onError} />
-          </div>
-        </div>
-      </header>
+                <v.icon className="h-3.5 w-3.5" />
+                {v.label}
+              </button>
+            ))}
+          </nav>
+        </header>
 
-      {state.loadError && !state.loaded && (
-        <div className="mx-auto mt-6 max-w-[1600px] px-4 sm:px-6">
-          <div className="rounded-xl bg-white px-5 py-4 text-sm text-ink-soft shadow-card ring-1 ring-red-200">
-            <div className="font-medium text-red-700">Cannot reach the API at {API_URL}</div>
-            <p className="mt-1">
-              Start the server with <code className="rounded bg-canvas px-1.5 py-0.5 text-[12px]">pnpm dev:server</code> (and Postgres with{' '}
-              <code className="rounded bg-canvas px-1.5 py-0.5 text-[12px]">pnpm db:up</code>). The page reconnects on its own. ({state.loadError})
-            </p>
-          </div>
-        </div>
-      )}
+        <main className="mx-auto w-full max-w-[1600px] flex-1 space-y-6 px-4 py-6 sm:px-6">
+          {state.loadError && !state.loaded && (
+            <Card className="border-red-200">
+              <CardContent className="flex gap-3 p-4">
+                <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                <div className="text-[13px]">
+                  <div className="font-medium text-red-700">Cannot reach the API at {API_URL}</div>
+                  <p className="mt-1 text-muted-foreground">
+                    Run <code className="rounded bg-muted px-1.5 py-0.5 text-[12px]">start-lead-agents.cmd</code> in the lead-agents folder. The page reconnects on
+                    its own. ({state.loadError})
+                  </p>
+                </div>
+              </CardContent>
+            </Card>
+          )}
 
-      <main className="mx-auto max-w-[1600px] space-y-6 px-4 py-6 sm:px-6">
-        {!state.run && state.lastRun?.status === 'FAILED' && state.lastRun.error && (
-          <div role="alert" className="rounded-xl bg-white px-5 py-4 shadow-card ring-1 ring-red-200">
-            <div className="text-sm font-medium text-red-700">The last run failed</div>
-            <p className="mt-1 text-[13px] leading-relaxed text-ink-soft">{state.lastRun.error}</p>
-          </div>
-        )}
-        <section aria-labelledby="team">
-          <div id="team">
-            <SectionTitle
-              title="Your agent team"
-              hint="Each author moves left to right: researched, analysed, qualified, then drafted for your review."
-              right={
-                state.lastRun && !state.run ? (
-                  <span className="text-xs text-ink-muted">
-                    Last run {state.lastRun.status.toLowerCase()} ·{' '}
-                    <span className="tabular-nums">
-                      {state.lastRun.stats?.qualified ?? 0} qualified, {state.lastRun.stats?.needsContact ?? 0} need contact, {state.lastRun.stats?.duplicates ?? 0} duplicates
+          {!state.run && state.lastRun?.status === 'FAILED' && state.lastRun.error && view === 'overview' && (
+            <Card role="alert" className="border-red-200">
+              <CardContent className="p-4">
+                <div className="text-sm font-medium text-red-700">The last run failed</div>
+                <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">{state.lastRun.error}</p>
+              </CardContent>
+            </Card>
+          )}
+
+          {view === 'overview' && (
+            <>
+              <KpiRow stats={state.stats} />
+              <section aria-labelledby="team" className="space-y-3">
+                <div className="flex flex-wrap items-end justify-between gap-3">
+                  <div>
+                    <h2 id="team" className="text-[15px] font-semibold tracking-[-0.01em]">
+                      Agent team
+                    </h2>
+                    <p className="mt-0.5 text-[13px] text-muted-foreground">Each author moves left to right: researched, analysed, qualified, then drafted for your review.</p>
+                  </div>
+                  {state.lastRun && !state.run && (
+                    <span className="text-xs text-muted-foreground">
+                      Last run {state.lastRun.status.toLowerCase()} ·{' '}
+                      <span className="tabular-nums">
+                        {state.lastRun.stats?.qualified ?? 0} qualified, {state.lastRun.stats?.needsContact ?? 0} need contact, {state.lastRun.stats?.duplicates ?? 0}{' '}
+                        duplicates
+                      </span>
                     </span>
-                  </span>
-                ) : undefined
-              }
-            />
-          </div>
-          <div className="mt-3">
-            <AgentTeam agents={state.agents} />
-          </div>
-        </section>
+                  )}
+                </div>
+                <AgentTeam agents={state.agents} />
+              </section>
+              <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_380px]">
+                <div className="min-w-0">{leadsPanel}</div>
+                <ActivityFeed events={state.events} />
+              </div>
+            </>
+          )}
 
-        <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_360px] 2xl:grid-cols-[minmax(0,1fr)_420px]">
-          <div className="min-w-0 space-y-6">
-            <LeadsPanel leads={leads} stats={state.stats} services={services} runActive={Boolean(state.run)} onOpen={setOpenLead} onReenrich={reenrich} />
-            <ReviewQueue drafts={drafts} streaming={state.streaming} services={services} mailer={state.server?.mailer ?? false} onError={onError} />
-          </div>
-          <ActivityFeed events={state.events} />
-        </div>
-      </main>
+          {view === 'leads' && leadsPanel}
+          {view === 'review' && reviewQueue}
+          {view === 'activity' && <ActivityFeed events={state.events} />}
+          {view === 'smtp' && <SmtpSettings />}
+        </main>
+      </div>
 
       <EvidenceDrawer
         leadId={openLead}
@@ -143,15 +294,6 @@ export function Dashboard() {
         onReenrich={reenrich}
         onError={onError}
       />
-
-      {toast && (
-        <div role="alert" className="fixed bottom-5 left-1/2 z-50 flex max-w-[92vw] -translate-x-1/2 animate-fadein items-start gap-3 rounded-xl bg-ink px-4 py-3 text-[13px] text-white shadow-pop">
-          <span className="leading-snug">{toast}</span>
-          <button type="button" aria-label="Dismiss" onClick={() => setToast(null)} className="text-white/60 hover:text-white">
-            <IconX size={15} />
-          </button>
-        </div>
-      )}
     </div>
   );
 }

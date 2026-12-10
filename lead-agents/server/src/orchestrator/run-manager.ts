@@ -10,9 +10,11 @@ import { logger } from '../lib/logger.js';
 import { serializeRun } from '../lib/serialize.js';
 import { DEFAULT_TOPICS } from '../lib/services.js';
 import { errorMessage } from '../lib/util.js';
+import { normalizeTargetCountries } from '../lib/regions.js';
 import { RunControl, StopSignal } from './control.js';
 import { LeadTarget } from './target.js';
-import { liveHandlers } from './live.js';
+import { linkedinHandlers, liveHandlers } from './live.js';
+import { linkedinEnabled } from '../lib/linkedin.js';
 import { runPipeline, type PipelineHandlers } from './pipeline.js';
 import { emptyStats, type Prospect, type RunContext, type SourceRecord } from './types.js';
 
@@ -22,9 +24,24 @@ export interface StartParams {
   countries?: string[];
   maxLeads?: number;
   sinceDays?: number;
+  /** papers = OpenAlex / Crossref / PubMed (default); linkedin = the LinkedIn agent finds the authors. */
+  source?: 'papers' | 'linkedin';
 }
 
 export class RunConflictError extends Error {}
+
+/**
+ * Write a run's status. A database outage (disk full, Postgres down) must never leave a run stuck
+ * in memory or make Pause / Stop fail: on error the change is kept in memory and logged.
+ */
+async function saveRun(run: Run, data: Prisma.RunUpdateInput): Promise<Run> {
+  try {
+    return await prisma.run.update({ where: { id: run.id }, data });
+  } catch (error) {
+    logger.error({ err: errorMessage(error), runId: run.id }, 'could not save run status: database unavailable');
+    return { ...run, ...(data as Partial<Run>) };
+  }
+}
 export class RunConfigError extends Error {}
 
 interface ActiveRun {
@@ -75,6 +92,19 @@ function prospectFromLead(lead: Lead): Prospect {
   if (lead.phone && lead.phoneSourceUrl && lead.phoneSourceType && !lead.missingFields.includes('personal_phone')) {
     p.phone = { value: lead.phone, raw: lead.phoneRaw ?? lead.phone, sourceUrl: lead.phoneSourceUrl, sourceType: lead.phoneSourceType, isGeneric: false };
   }
+  // A LinkedIn profile already matched is kept; a lead with none is looked up again.
+  if (lead.linkedinUrl) {
+    p.linkedinChecked = true;
+    p.linkedin = {
+      url: lead.linkedinUrl,
+      name: lead.name,
+      headline: lead.linkedinHeadline ?? undefined,
+      location: lead.linkedinLocation ?? undefined,
+      confidence: lead.linkedinConfidence === 'high' ? 'high' : 'medium',
+      reasons: lead.linkedinReasons,
+      query: '',
+    };
+  }
   return p;
 }
 
@@ -105,12 +135,17 @@ class RunManager {
     const mode = this.resolveMode(params.mode);
     const normalized = {
       topics: (params.topics?.length ? params.topics : DEFAULT_TOPICS).map((t) => t.trim()).filter(Boolean).slice(0, 10),
-      countries: (params.countries ?? []).map((c) => c.trim().toUpperCase()).filter((c) => /^[A-Z]{2}$/.test(c)),
+      countries: normalizeTargetCountries(params.countries),
       maxLeads: Math.max(1, Math.min(100, params.maxLeads ?? 20)),
       sinceDays: Math.max(7, Math.min(365, params.sinceDays ?? 60)),
     };
-    const handlers = mode === 'DEMO' ? demoHandlers(normalized.maxLeads) : liveHandlers(normalized);
-    return this.launch(mode, { kind: 'discovery', ...normalized }, handlers, mode === 'LIVE' ? normalized.maxLeads : 0);
+    const source = params.source ?? 'papers';
+    if (source === 'linkedin') {
+      if (mode !== 'LIVE') throw new RunConfigError('The LinkedIn agent needs live mode: it searches real profiles');
+      if (!linkedinEnabled()) throw new RunConfigError('The LinkedIn agent needs web search (OPENAI_API_KEY with SEARCH_PROVIDER=openai, or SEARCH_API_KEY) and LINKEDIN_LOOKUP not false');
+    }
+    const handlers = mode === 'DEMO' ? demoHandlers(normalized.maxLeads) : source === 'linkedin' ? linkedinHandlers(normalized) : liveHandlers(normalized);
+    return this.launch(mode, { kind: 'discovery', source, ...normalized }, handlers, mode === 'LIVE' ? normalized.maxLeads : 0);
   }
 
   async reenrich(leadId: string): Promise<ReturnType<RunManager['current']>> {
@@ -173,7 +208,9 @@ class RunManager {
       'run_started',
       params.kind === 'reenrich'
         ? `Re-enrich run started for ${String(params.name)} (${mode === 'DEMO' ? 'demo' : 'live'})`
-        : mode === 'LIVE'
+        : params.source === 'linkedin'
+          ? `LinkedIn run started · the LinkedIn agent searches “${(params.topics as string[]).join('”, “')}” · target ${String(params.maxLeads)} qualified leads`
+          : mode === 'LIVE'
           ? `Live run started · target ${String(params.maxLeads)} leads with an email or phone · last ${String(params.sinceDays)} days`
           : `Demo run started · up to ${String(params.maxLeads)} leads`,
       { level: 'info', data: params },
@@ -207,10 +244,8 @@ class RunManager {
         ? `OpenAI rejected the API key (${ctx.fatalError}). Update OPENAI_API_KEY in server/.env and restart the server.`
         : ctx.fatalError;
     }
-    const run = await prisma.run.update({
-      where: { id: ctx.runId },
-      data: { status, error, endedAt: new Date(), stats: ctx.stats as unknown as Prisma.InputJsonValue },
-    });
+    const base = this.active?.run ?? ({ id: ctx.runId } as Run);
+    const run = await saveRun(base, { status, error, endedAt: new Date(), stats: ctx.stats as unknown as Prisma.InputJsonValue });
     if (this.active) this.active.run = run;
     const s = ctx.stats;
     if (ctx.target && status === 'COMPLETED' && !ctx.target.reached) {
@@ -229,7 +264,7 @@ class RunManager {
     );
     this.active = null;
     setAllAgents('idle');
-    for (const key of ['researcher', 'analyst', 'qualifier', 'outreach'] as const) updateAgent(key, { active: null, queued: [] });
+    for (const key of ['linkedin', 'researcher', 'analyst', 'qualifier', 'outreach'] as const) updateAgent(key, { active: null, queued: [] });
     bus.publish({ kind: 'run', payload: { ...serializeRun(run), active: false } });
   }
 
@@ -253,7 +288,7 @@ class RunManager {
     if (!this.active) throw new RunConflictError('No run in progress');
     if (this.active.control.paused) return this.current();
     this.active.control.pause();
-    this.active.run = await prisma.run.update({ where: { id: this.active.run.id }, data: { status: 'PAUSED' } });
+    this.active.run = await saveRun(this.active.run, { status: 'PAUSED' });
     setAllAgents('waiting', 'Paused by operator');
     await this.active.ctx.emit('system', 'run_paused', 'Run paused: agents finish their current step and wait', { level: 'warn' });
     this.publishRun();
@@ -263,7 +298,7 @@ class RunManager {
   async resume() {
     if (!this.active) throw new RunConflictError('No run in progress');
     this.active.control.resume();
-    this.active.run = await prisma.run.update({ where: { id: this.active.run.id }, data: { status: 'RUNNING' } });
+    this.active.run = await saveRun(this.active.run, { status: 'RUNNING' });
     await this.active.ctx.emit('system', 'run_resumed', 'Run resumed', {});
     this.publishRun();
     return this.current();
@@ -280,12 +315,17 @@ class RunManager {
 
   /** Mark runs left RUNNING by a crashed process as FAILED. */
   async recover() {
-    const stale = await prisma.run.updateMany({
-      where: { status: { in: ['RUNNING', 'PAUSED'] } },
-      data: { status: 'FAILED', error: 'Server restarted while the run was in progress', endedAt: new Date() },
-    });
-    await prisma.draft.updateMany({ where: { status: 'GENERATING' }, data: { status: 'FAILED', error: 'Server restarted while drafting' } });
-    if (stale.count) logger.warn({ count: stale.count }, 'marked interrupted runs as FAILED');
+    try {
+      const stale = await prisma.run.updateMany({
+        where: { status: { in: ['RUNNING', 'PAUSED'] } },
+        data: { status: 'FAILED', error: 'Server restarted while the run was in progress', endedAt: new Date() },
+      });
+      await prisma.draft.updateMany({ where: { status: 'GENERATING' }, data: { status: 'FAILED', error: 'Server restarted while drafting' } });
+      if (stale.count) logger.warn({ count: stale.count }, 'marked interrupted runs as FAILED');
+    } catch (error) {
+      // Start anyway: the dashboard then shows the database error instead of the API being unreachable.
+      logger.error({ err: errorMessage(error) }, 'database unavailable at startup (is Postgres running and is the disk full?)');
+    }
   }
 
   shutdown() {

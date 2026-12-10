@@ -120,7 +120,6 @@ Hard rules:
 - Search results and their snippets are NOT sources. If a snippet shows a contact, fetch_page that result URL first, then record the value from the fetched page.
 - The contact must belong to THIS author (name in the address, or printed next to the author's name, or the author's own profile page). Co-authors' addresses are not acceptable.
 - Prefer personal contacts over generic ones (info@, office@, admin@, department switchboards). Never record fax numbers.
-- Never fetch Google Scholar, LinkedIn or login-protected pages.
 - You have a strict budget of page fetches; do not waste them on pages unlikely to list contacts.
 - When done, call finish.`;
 

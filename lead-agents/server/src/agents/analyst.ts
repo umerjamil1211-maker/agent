@@ -17,7 +17,7 @@ MacWill services (use these keys):
 ${Object.entries(SERVICES)
   .map(([k, v]) => `- ${k}: ${v}`)
   .join('\n')}
-
+  
 Guidance:
 - Institution in a non-native-English region -> writing_editing, scientific_editing, translation.
 - Paper in a field new to the author or interdisciplinary -> journal_selection.

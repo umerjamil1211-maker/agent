@@ -27,15 +27,17 @@ export function searchConfigured(): boolean {
  * OpenAI built-in web search. Only URLs the search tool itself cited are returned, so every
  * result is a real page the search found (the model cannot add URLs of its own).
  */
-async function searchOpenAI(query: string, domain: string | undefined, max: number): Promise<SearchResult[]> {
+const OPENAI_SEARCH_INSTRUCTIONS =
+  'You run a web search and list the most relevant result pages, one per line, as "- <title>: <one-line description>" with a citation for each. Never list Google Scholar or LinkedIn pages.';
+
+async function searchOpenAI(query: string, domain: string | undefined, max: number, instructions = OPENAI_SEARCH_INSTRUCTIONS): Promise<SearchResult[]> {
   const { client, model } = llm();
   const response = await client.responses.create({
     model,
     tools: [{ type: 'web_search', ...(domain ? { filters: { allowed_domains: [domain] } } : {}) }],
     tool_choice: 'required',
     max_output_tokens: 1200,
-    instructions:
-      'You run a web search and list the most relevant result pages, one per line, as "- <title>: <one-line description>" with a citation for each. Never list Google Scholar or LinkedIn pages.',
+    instructions,
     input: domain ? `${query} (only pages on ${domain})` : query,
   });
   const results: SearchResult[] = [];
@@ -96,6 +98,46 @@ export async function searchWeb(query: string, options: { domain?: string; max?:
   }
 
   return results.filter((r) => !isBlockedHost(r.url) && !looksLikeLogin(r.url)).slice(0, max);
+}
+
+/**
+ * Search the search engine's index of public LinkedIn profiles. Only the result URL, title and
+ * snippet the search provider returns are used: linkedin.com itself is never fetched (its terms
+ * forbid automated access, and the fetcher blocks the host).
+ */
+export async function searchLinkedInIndex(query: string, max = 6): Promise<SearchResult[]> {
+  let results: SearchResult[];
+  if (config.SEARCH_PROVIDER === 'openai') {
+    results = await searchOpenAI(
+      query,
+      'linkedin.com',
+      max,
+      'You run a web search for public LinkedIn profile pages (linkedin.com/in/...) and list each result, one per line, as "- <page title>: <headline, current position and location as the search result shows them>" with a citation for each. Copy what the result shows; never add details of your own.',
+    );
+  } else if (!config.SEARCH_API_KEY) {
+    throw new Error('web search is not configured (set SEARCH_API_KEY)');
+  } else if (config.SEARCH_PROVIDER === 'tavily') {
+    const response = await fetch('https://api.tavily.com/search', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${config.SEARCH_API_KEY}` },
+      body: JSON.stringify({ query, max_results: max, search_depth: 'basic', include_domains: ['linkedin.com'] }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!response.ok) throw new Error(`Tavily search failed: HTTP ${response.status}`);
+    const data = tavilyResponse.parse(await response.json());
+    results = data.results.map((r) => ({ title: r.title, url: r.url, snippet: r.content.slice(0, 400) }));
+  } else {
+    const response = await fetch('https://google.serper.dev/search', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': config.SEARCH_API_KEY! },
+      body: JSON.stringify({ q: `${query} site:linkedin.com/in`, num: max }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!response.ok) throw new Error(`Serper search failed: HTTP ${response.status}`);
+    const data = serperResponse.parse(await response.json());
+    results = data.organic.map((r) => ({ title: r.title, url: r.link, snippet: r.snippet.slice(0, 400) }));
+  }
+  return results.slice(0, max);
 }
 
 /** Drop the utm_source=openai tracking parameter and #page= fragments that web search adds to citations. */

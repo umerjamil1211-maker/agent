@@ -3,7 +3,7 @@
 import { AGENT_ORDER, AGENT_TONE, relative } from '@/lib/format';
 import type { AgentState } from '@/lib/types';
 import { IconChevron } from './icons';
-import { AgentStatusPill, cx } from './ui';
+import { AgentStatusPill, cx } from './shared';
 
 function AgentCard({ agent, step, last }: { agent: AgentState; step: number; last: boolean }) {
   const tone = AGENT_TONE[agent.key];
@@ -76,7 +76,7 @@ export function AgentTeam({ agents }: { agents: AgentState[] }) {
   const ordered = AGENT_ORDER.map((key) => agents.find((a) => a.key === key)).filter((a): a is AgentState => Boolean(a));
   if (!ordered.length) {
     return (
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
         {AGENT_ORDER.map((k) => (
           <div key={k} className="h-[236px] animate-pulse rounded-xl bg-white ring-1 ring-line" />
         ))}
@@ -84,7 +84,7 @@ export function AgentTeam({ agents }: { agents: AgentState[] }) {
     );
   }
   return (
-    <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+    <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
       {ordered.map((agent, i) => (
         <AgentCard key={agent.key} agent={agent} step={i + 1} last={i === ordered.length - 1} />
       ))}

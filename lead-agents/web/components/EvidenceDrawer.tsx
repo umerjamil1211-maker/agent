@@ -2,10 +2,10 @@
 
 import { useEffect, useState } from 'react';
 import { api, post } from '@/lib/api';
-import { clockTime, hostPath, MISSING_LABEL, serviceLabel, shortDate, SOURCE_LABEL } from '@/lib/format';
+import { clockTime, DISCOVERY_LABEL, hostPath, MISSING_LABEL, serviceLabel, shortDate, SOURCE_LABEL } from '@/lib/format';
 import type { Lead, LeadDetail } from '@/lib/types';
-import { IconCheck, IconExternal, IconMail, IconPhone, IconRefresh, IconShield, IconX } from './icons';
-import { Button, cx, FitScore, Flag, LeadStatusBadge } from './ui';
+import { IconCheck, IconExternal, IconLinkedIn, IconMail, IconPhone, IconRefresh, IconShield, IconX } from './icons';
+import { Button, cx, FitScore, Flag, LeadStatusBadge } from './shared';
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -13,6 +13,55 @@ function Section({ title, children }: { title: string; children: React.ReactNode
       <h3 className="text-xs font-semibold text-ink-soft">{title}</h3>
       <div className="mt-3">{children}</div>
     </section>
+  );
+}
+
+function LinkedInSection({ lead, onError }: { lead: Lead; onError: (message: string) => void }) {
+  const [busy, setBusy] = useState(false);
+  const lookup = async () => {
+    setBusy(true);
+    try {
+      const res = await post<{ found: boolean }>(`/api/leads/${lead.id}/linkedin`);
+      if (!res.found && !lead.linkedinUrl) onError(`No LinkedIn profile could be matched to ${lead.name} with confidence`);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const action = (
+    <Button size="sm" disabled={busy || lead.isDemo} onClick={lookup} title={lead.isDemo ? 'Not available for demo leads' : undefined}>
+      <IconRefresh size={13} className={busy ? 'animate-spin' : undefined} /> {lead.linkedinCheckedAt ? 'Search again' : 'Find on LinkedIn'}
+    </Button>
+  );
+
+  return (
+    <Section title="LinkedIn">
+      {lead.linkedinUrl ? (
+        <div className="flex gap-3">
+          <IconLinkedIn size={16} className="mt-0.5 shrink-0 text-[#0a66c2]" />
+          <div className="min-w-0 flex-1 text-[13px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <Ext href={lead.linkedinUrl}>{lead.linkedinUrl.replace(/^https:\/\/www\./, '')}</Ext>
+              <Flag tone={lead.linkedinConfidence === 'high' ? 'brand' : 'amber'} title="How strongly the search result ties this profile to the author">
+                {lead.linkedinConfidence === 'high' ? 'strong match' : 'likely match'}
+              </Flag>
+            </div>
+            {lead.linkedinHeadline && <p className="mt-1.5 leading-snug text-ink">{lead.linkedinHeadline}</p>}
+            {lead.linkedinLocation && <p className="mt-0.5 text-ink-muted">{lead.linkedinLocation}</p>}
+            {lead.linkedinReasons.length > 0 && <p className="mt-1.5 text-[12px] text-ink-muted">Matched on: {lead.linkedinReasons.join(' · ')}</p>}
+          </div>
+        </div>
+      ) : (
+        <p className="text-[13px] text-ink-muted">
+          {lead.linkedinCheckedAt ? `No profile matched with confidence (checked ${shortDate(lead.linkedinCheckedAt)}).` : 'Not looked up yet.'}
+        </p>
+      )}
+      <div className="mt-3 flex items-center justify-between gap-3">
+        <p className="text-[12px] leading-relaxed text-ink-muted">Read from public search results; LinkedIn itself is never opened by the agents. Check the profile before relying on it.</p>
+        <div className="shrink-0">{action}</div>
+      </div>
+    </Section>
   );
 }
 
@@ -159,6 +208,8 @@ export function EvidenceDrawer({ leadId, live, services, runActive, onClose, onR
               </div>
             </Section>
 
+            <LinkedInSection lead={lead} onError={onError} />
+
             <Section title="Paper">
               <p className="text-[14px] font-medium leading-snug text-ink">{lead.paperTitle}</p>
               <dl className="mt-2 grid grid-cols-[88px_1fr] gap-x-3 gap-y-1 text-[13px]">
@@ -172,7 +223,7 @@ export function EvidenceDrawer({ leadId, live, services, runActive, onClose, onR
                 <dd>{lead.orcid ? <Ext href={`https://orcid.org/${lead.orcid}`}>{lead.orcid}</Ext> : '—'}</dd>
                 <dt className="text-ink-muted">Found via</dt>
                 <dd className="text-ink-soft">
-                  {({ openalex: 'OpenAlex', crossref: 'Crossref', pubmed: 'PubMed' } as Record<string, string>)[lead.discoverySource] ?? lead.discoverySource}
+                  {DISCOVERY_LABEL[lead.discoverySource] ?? lead.discoverySource}
                   {lead.isBookAuthor ? ' · book author' : ''}
                 </dd>
               </dl>
@@ -207,7 +258,7 @@ export function EvidenceDrawer({ leadId, live, services, runActive, onClose, onR
               <ul className="space-y-1.5 text-[12.5px]">
                 {(lead.sources ?? []).map((s) => (
                   <li key={s.url} className="flex items-start gap-2">
-                    <span className="mt-px w-[92px] shrink-0 text-ink-muted">{SOURCE_LABEL[s.type as keyof typeof SOURCE_LABEL] ?? s.type}</span>
+                    <span className="mt-px w-[92px] shrink-0 text-ink-muted">{s.type === 'LINKEDIN' ? 'LinkedIn' : SOURCE_LABEL[s.type as keyof typeof SOURCE_LABEL] ?? s.type}</span>
                     <Ext href={s.url}>{hostPath(s.url)}</Ext>
                   </li>
                 ))}

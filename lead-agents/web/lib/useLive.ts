@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useReducer, useRef } from 'react';
 import { api, API_URL } from './api';
-import type { AgentEvent, AgentState, Draft, Lead, RunInfo, ServerState, Stats } from './types';
+import type { AgentEvent, AgentState, Draft, Lead, LinkedInJob, RunInfo, ServerState, Stats } from './types';
 
 const MAX_EVENTS = 800;
 
@@ -21,6 +21,7 @@ export interface LiveState {
   drafts: Record<string, Draft>;
   streaming: Record<string, string>;
   stats: Stats | null;
+  linkedinJob: LinkedInJob | null;
 }
 
 type Action =
@@ -35,7 +36,8 @@ type Action =
   | { type: 'draft'; draft: Draft }
   | { type: 'token'; draftId: string; token: string; reset?: boolean }
   | { type: 'stats'; stats: Stats }
-  | { type: 'server'; server: ServerState };
+  | { type: 'server'; server: ServerState }
+  | { type: 'linkedin'; job: LinkedInJob };
 
 const initial: LiveState = {
   connection: 'connecting',
@@ -50,6 +52,7 @@ const initial: LiveState = {
   drafts: {},
   streaming: {},
   stats: null,
+  linkedinJob: null,
 };
 
 function reducer(state: LiveState, action: Action): LiveState {
@@ -70,6 +73,7 @@ function reducer(state: LiveState, action: Action): LiveState {
         leads: { ...Object.fromEntries(action.leads.map((l) => [l.id, l])), ...state.leads },
         drafts: { ...Object.fromEntries(action.drafts.map((d) => [d.id, d])), ...state.drafts },
         stats: action.stats,
+        linkedinJob: state.linkedinJob ?? action.server.linkedin?.job ?? null,
       };
     }
     case 'loadError':
@@ -109,6 +113,8 @@ function reducer(state: LiveState, action: Action): LiveState {
       return { ...state, stats: action.stats };
     case 'server':
       return { ...state, server: action.server };
+    case 'linkedin':
+      return { ...state, linkedinJob: action.job };
   }
 }
 
@@ -172,6 +178,10 @@ export function useLive() {
     on<Lead>('lead', (lead) => {
       dispatch({ type: 'lead', lead });
       refreshStats();
+    });
+    on<LinkedInJob>('linkedin', (job) => {
+      dispatch({ type: 'linkedin', job });
+      if (!job.running) refreshStats();
     });
     on<Draft>('draft', (draft) => dispatch({ type: 'draft', draft }));
     on<{ draftId: string; token: string; reset?: boolean }>('token', (t) => dispatch({ type: 'token', draftId: t.draftId, token: t.token, reset: t.reset }));

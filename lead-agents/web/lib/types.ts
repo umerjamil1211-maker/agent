@@ -1,4 +1,4 @@
-export type AgentKey = 'researcher' | 'analyst' | 'qualifier' | 'outreach';
+export type AgentKey = 'linkedin' | 'researcher' | 'analyst' | 'qualifier' | 'outreach';
 export type EventAgent = AgentKey | 'system';
 export type AgentStatus = 'idle' | 'running' | 'waiting' | 'error';
 export type LeadStatus = 'NEW' | 'NEEDS_CONTACT' | 'QUALIFIED' | 'REJECTED' | 'CONTACTED';
@@ -105,6 +105,12 @@ export interface Lead {
   isGeneric: boolean;
   domainMismatch: boolean;
   missingFields: string[];
+  linkedinUrl: string | null;
+  linkedinHeadline: string | null;
+  linkedinLocation: string | null;
+  linkedinConfidence: 'high' | 'medium' | null;
+  linkedinReasons: string[];
+  linkedinCheckedAt: string | null;
   phoneOptIn: boolean;
   repliedAt: string | null;
   relevantServices: string[];
@@ -141,6 +147,18 @@ export interface Stats {
   byStatus: Partial<Record<LeadStatus, number>>;
   drafts: Partial<Record<DraftStatus, number>>;
   enrichment: { withEmail: number; withPhone: number; withBoth: number; verified: number; pctEmail: number; pctPhone: number; pctBoth: number };
+  linkedin?: { withProfile: number; checked: number; pct: number };
+}
+
+export interface LinkedInJob {
+  running: boolean;
+  total: number;
+  done: number;
+  found: number;
+  failed: number;
+  startedAt: string | null;
+  endedAt: string | null;
+  error: string | null;
 }
 
 export interface ServerState {
@@ -149,12 +167,41 @@ export interface ServerState {
   lastRun: RunInfo | null;
   live: { ready: boolean; missing: string[]; warnings: string[] };
   mailer: boolean;
+  linkedin?: { enabled: boolean; job: LinkedInJob };
   defaultMode: 'live' | 'demo';
-  defaults: { topics: string[]; maxLeads: number; sinceDays: number; fitThreshold: number };
+  defaults: { topics: string[]; countries?: { code: string; name: string }[]; maxLeads: number; sinceDays: number; fitThreshold: number };
   services: Record<string, string>;
 }
 
 export interface LeadDetail extends Lead {
   drafts: Draft[];
   events: AgentEvent[];
+}
+
+export interface SmtpAccount {
+  id: string;
+  label: string;
+  host: string;
+  port: number;
+  secure: boolean;
+  username: string | null;
+  hasPassword: boolean;
+  fromEmail: string;
+  fromName: string | null;
+  dailyLimit: number;
+  enabled: boolean;
+  position: number;
+  pausedUntil: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  lastUsedAt: string | null;
+  sentLast24h: number;
+  remaining: number;
+  state: 'ready' | 'limit' | 'paused' | 'disabled';
+}
+
+export interface SmtpList {
+  max: number;
+  accounts: SmtpAccount[];
+  totals: { accounts: number; ready: number; sentLast24h: number; capacity: number; remaining: number };
 }

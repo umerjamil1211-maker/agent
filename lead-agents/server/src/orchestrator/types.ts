@@ -1,6 +1,7 @@
 import type { ContactSourceType } from '@prisma/client';
 import type { AgentKey, EventLevel } from '../events/bus.js';
 import type { EmailMethod } from '../lib/extract.js';
+import type { LinkedInMatch } from '../lib/linkedin.js';
 import type { RunControl } from './control.js';
 import type { LeadTarget } from './target.js';
 
@@ -62,6 +63,11 @@ export interface Prospect {
   sources: SourceRecord[];
   analysis?: Analysis;
   enrichAttempts: number;
+  /** Public LinkedIn profile from the search index; `linkedinChecked` is set once a lookup ran. */
+  linkedin?: LinkedInMatch;
+  linkedinChecked?: boolean;
+  /** Set when the LinkedIn agent found this author (the paper still comes from OpenAlex). */
+  discoveredVia?: 'linkedin';
 }
 
 export interface RunStats {

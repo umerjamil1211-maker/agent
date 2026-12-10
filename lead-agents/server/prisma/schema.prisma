@@ -105,6 +105,14 @@ model Lead {
   domainMismatch    Boolean            @default(false)
   missingFields     String[]           @default([])
 
+  // LinkedIn: public profile found through the search engine's index (linkedin.com is never fetched)
+  linkedinUrl        String?
+  linkedinHeadline   String?
+  linkedinLocation   String?
+  linkedinConfidence String?           // high | medium
+  linkedinReasons    String[]          @default([])
+  linkedinCheckedAt  DateTime?
+
   // Phone / WhatsApp outreach needs explicit consent; a listed number is not consent.
   phoneOptIn        Boolean            @default(false)
   repliedAt         DateTime?
@@ -132,6 +140,7 @@ model Lead {
   @@index([doi])
   @@index([status])
   @@index([nameNormalized])
+  @@index([linkedinCheckedAt])
   @@map("leads")
 }
 
@@ -193,4 +202,44 @@ model Suppression {
   createdAt DateTime @default(now())
 
   @@map("suppressions")
+}
+
+// Outgoing mailboxes. Sending rotates through enabled accounts in `position` order and moves to
+// the next one when an account reaches its daily limit or its server reports a quota error.
+model SmtpAccount {
+  id            String      @id @default(cuid())
+  label         String
+  host          String
+  port          Int         @default(587)
+  secure        Boolean     @default(false)
+  username      String?
+  passwordEnc   String?     // AES-256-GCM, see src/lib/secret.ts
+  fromEmail     String
+  fromName      String?
+  dailyLimit    Int         @default(200)
+  enabled       Boolean     @default(true)
+  position      Int         @default(0)
+  pausedUntil   DateTime?   // set when the server reports a sending limit
+  lastError     String?
+  lastErrorAt   DateTime?
+  lastUsedAt    DateTime?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+  sends         EmailSend[]
+
+  @@index([position])
+  @@map("smtp_accounts")
+}
+
+model EmailSend {
+  id         String      @id @default(cuid())
+  accountId  String
+  account    SmtpAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  draftId    String?
+  to         String
+  messageId  String?
+  sentAt     DateTime    @default(now())
+
+  @@index([accountId, sentAt])
+  @@map("email_sends")
 }

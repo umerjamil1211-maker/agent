@@ -32,6 +32,12 @@ const schema = z.object({
   SEARCH_PROVIDER: z.enum(['tavily', 'serper', 'openai']).default('tavily'),
   SEARCH_API_KEY: optionalString,
   NCBI_API_KEY: optionalString,
+  // LinkedIn connector: find each author's public profile through the search provider's index
+  // (linkedin.com itself is never fetched). On by default; set LINKEDIN_LOOKUP=false to turn it off.
+  LINKEDIN_LOOKUP: z
+    .enum(['true', 'false', '1', '0', ''])
+    .optional()
+    .transform((v) => v === undefined || v === '' || v === 'true' || v === '1'),
 
   // Contact address published in the crawler User-Agent and sent to OpenAlex/Crossref.
   CONTACT_EMAIL: optionalString.pipe(z.email().optional()),
@@ -85,7 +91,6 @@ export function liveReadiness(): { ready: boolean; missing: string[]; warnings: 
   if (config.SEARCH_PROVIDER !== 'openai' && !config.SEARCH_API_KEY) {
     warnings.push('SEARCH_API_KEY not set: faculty/department page search is disabled');
   }
-  if (!config.SMTP_HOST || !config.SMTP_FROM) warnings.push('SMTP not configured: approved drafts cannot be sent');
   if (config.DEMO_MODE) missing.push('DEMO_MODE=true forces demo mode');
   return { ready: missing.length === 0, missing, warnings };
 }

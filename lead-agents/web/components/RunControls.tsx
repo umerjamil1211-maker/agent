@@ -4,8 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 import { post } from '@/lib/api';
 import type { Connection } from '@/lib/useLive';
 import type { RunInfo, ServerState } from '@/lib/types';
-import { IconChevronDown, IconPause, IconPlay, IconStop } from './icons';
-import { Button, cx } from './ui';
+import { IconChevronDown, IconLinkedIn, IconPause, IconPlay, IconStop } from './icons';
+import { Button, cx } from './shared';
 
 interface Props {
   server: ServerState | null;
@@ -16,14 +16,26 @@ interface Props {
 
 const SINCE_OPTIONS = [30, 60, 90, 180];
 
+// The search is limited to the Gulf states; the server enforces the same list.
+const GULF_COUNTRIES = [
+  { code: 'SA', name: 'Saudi Arabia' },
+  { code: 'AE', name: 'UAE' },
+  { code: 'QA', name: 'Qatar' },
+  { code: 'BH', name: 'Bahrain' },
+  { code: 'OM', name: 'Oman' },
+  { code: 'KW', name: 'Kuwait' },
+];
+
 export function RunControls({ server, run, connection, onError }: Props) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<'live' | 'demo'>('demo');
   const [topics, setTopics] = useState('');
-  const [countries, setCountries] = useState('');
+  const [countries, setCountries] = useState<string[]>(GULF_COUNTRIES.map((c) => c.code));
   const [maxLeads, setMaxLeads] = useState(10);
   const [sinceDays, setSinceDays] = useState(60);
+  const [source, setSource] = useState<'papers' | 'linkedin'>('papers');
+  const linkedinReady = Boolean(server?.linkedin?.enabled);
   const panel = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -64,9 +76,10 @@ export function RunControls({ server, run, connection, onError }: Props) {
     act('/api/runs/start', {
       mode,
       topics: topics.split(',').map((t) => t.trim()).filter((t) => t.length >= 2).slice(0, 10),
-      countries: countries.split(/[,\s]+/).map((c) => c.trim().toUpperCase()).filter((c) => /^[A-Z]{2}$/.test(c)),
+      countries,
       maxLeads,
       sinceDays,
+      ...(mode === 'live' ? { source } : {}),
     });
 
   const offline = connection === 'offline' || !server;
@@ -88,7 +101,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
       <div className="flex items-center gap-2">
         <div className="hidden text-right text-xs leading-tight text-ink-muted sm:block">
           <div className="font-medium text-ink">
-            {paused ? 'Paused' : 'Running'} · {run.mode === 'DEMO' ? 'demo' : 'live'}
+            {paused ? 'Paused' : 'Running'} · {run.mode === 'DEMO' ? 'demo' : run.params?.source === 'linkedin' ? 'LinkedIn' : 'live'}
           </div>
           <div className="tabular-nums">
             {run.stats?.target ? (
@@ -171,8 +184,44 @@ export function RunControls({ server, run, connection, onError }: Props) {
             </p>
           )}
 
+          {mode === 'live' && (
+            <>
+              <span className="mt-4 block text-xs font-medium text-ink-soft" id="source-label">
+                Find authors on
+              </span>
+              <div className="mt-1 grid grid-cols-2 gap-1 rounded-lg bg-canvas p-1 ring-1 ring-inset ring-line" role="group" aria-labelledby="source-label">
+                {(['papers', 'linkedin'] as const).map((s) => {
+                  const disabled = s === 'linkedin' && !linkedinReady;
+                  return (
+                    <button
+                      key={s}
+                      type="button"
+                      aria-pressed={source === s}
+                      disabled={disabled}
+                      onClick={() => setSource(s)}
+                      title={disabled ? 'Needs web search: set OPENAI_API_KEY (or SEARCH_API_KEY) in server/.env' : undefined}
+                      className={cx(
+                        'inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-[13px] font-medium transition-colors',
+                        source === s ? 'bg-white text-ink shadow-card ring-1 ring-line' : 'text-ink-muted hover:text-ink',
+                        disabled && 'cursor-not-allowed opacity-50 hover:text-ink-muted',
+                      )}
+                    >
+                      {s === 'linkedin' && <IconLinkedIn size={13} className="text-[#0a66c2]" />}
+                      {s === 'papers' ? 'Recent papers' : 'LinkedIn'}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+                {source === 'papers'
+                  ? 'OpenAlex, Crossref and PubMed; the LinkedIn agent adds each author’s profile.'
+                  : 'The LinkedIn agent searches public profiles for your niche, keeps authors it can tie to a publication record, and the team finds their contacts.'}
+              </p>
+            </>
+          )}
+
           <label className="mt-4 block text-xs font-medium text-ink-soft" htmlFor="topics">
-            Topics <span className="font-normal text-ink-muted">(comma separated)</span>
+            {source === 'linkedin' && mode === 'live' ? 'Niches' : 'Topics'} <span className="font-normal text-ink-muted">(comma separated)</span>
           </label>
           <textarea
             id="topics"
@@ -183,17 +232,43 @@ export function RunControls({ server, run, connection, onError }: Props) {
             className="mt-1 w-full resize-none rounded-lg border-0 px-3 py-2 text-[13px] text-ink ring-1 ring-inset ring-line placeholder:text-ink-muted focus:ring-2 focus:ring-brand-400 disabled:bg-canvas disabled:text-ink-muted"
           />
 
-          <label className="mt-3 block text-xs font-medium text-ink-soft" htmlFor="countries">
-            Countries <span className="font-normal text-ink-muted">(ISO codes, optional)</span>
-          </label>
-          <input
-            id="countries"
-            value={countries}
-            onChange={(e) => setCountries(e.target.value)}
-            placeholder="PK, NG, BR, VN"
-            disabled={mode === 'demo'}
-            className="mt-1 h-9 w-full rounded-lg border-0 px-3 text-[13px] text-ink ring-1 ring-inset ring-line placeholder:text-ink-muted focus:ring-2 focus:ring-brand-400 disabled:bg-canvas"
-          />
+          <div className="mt-3 flex items-baseline justify-between">
+            <span className="block text-xs font-medium text-ink-soft" id="countries-label">
+              Countries <span className="font-normal text-ink-muted">(Gulf only)</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setCountries(GULF_COUNTRIES.map((c) => c.code))}
+              disabled={mode === 'demo' || countries.length === GULF_COUNTRIES.length}
+              className="text-xs text-brand-600 hover:underline disabled:text-ink-muted disabled:no-underline"
+            >
+              Select all
+            </button>
+          </div>
+          <div className="mt-1 flex flex-wrap gap-1.5" role="group" aria-labelledby="countries-label">
+            {GULF_COUNTRIES.map((c) => {
+              const on = countries.includes(c.code);
+              return (
+                <button
+                  key={c.code}
+                  type="button"
+                  aria-pressed={on}
+                  disabled={mode === 'demo'}
+                  onClick={() =>
+                    setCountries((list) =>
+                      on ? (list.length > 1 ? list.filter((x) => x !== c.code) : list) : [...list, c.code],
+                    )
+                  }
+                  className={cx(
+                    'h-7 rounded-full px-3 text-xs ring-1 ring-inset transition-colors disabled:opacity-60',
+                    on ? 'bg-brand-50 font-medium text-brand-700 ring-brand-400' : 'text-ink-soft ring-line hover:bg-canvas',
+                  )}
+                >
+                  {c.name}
+                </button>
+              );
+            })}
+          </div>
 
           <div className="mt-3 grid grid-cols-2 gap-3">
             <div>
@@ -246,7 +321,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
           )}
 
           <Button variant="primary" className="mt-4 w-full" disabled={busy} onClick={start}>
-            <IconPlay size={13} /> Start {mode === 'demo' ? 'demo' : 'live'} run
+            <IconPlay size={13} /> Start {mode === 'demo' ? 'demo' : source === 'linkedin' ? 'LinkedIn' : 'live'} run
           </Button>
         </div>
       )}

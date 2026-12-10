@@ -1,15 +1,113 @@
 import nodemailer, { type Transporter } from 'nodemailer';
+import type { SmtpAccount } from '@prisma/client';
 import { config } from '../config.js';
+import { prisma } from './db.js';
+import { decryptSecret } from './secret.js';
+import { errorMessage } from './util.js';
 
-let transporter: Transporter | null = null;
+/**
+ * Sending through a pool of SMTP accounts (up to MAX_SMTP_ACCOUNTS).
+ *
+ * Accounts are tried in `position` order. An account is skipped while it is disabled, paused, or
+ * has already sent `dailyLimit` emails in the last 24 hours. When its server answers with a
+ * sending-limit error the account is paused for 24 hours and the next one is tried; connection
+ * and login failures also move on to the next account. A rejected recipient stops the attempt,
+ * because another mailbox would be rejected the same way.
+ *
+ * With no accounts saved, the single SMTP_* account from .env is used as before.
+ */
+export const MAX_SMTP_ACCOUNTS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const AUTH_PAUSE_MS = 60 * 60 * 1000;
 
-export function mailerConfigured(): boolean {
+export interface SendResult {
+  messageId: string;
+  accountId: string | null;
+  accountLabel: string;
+}
+
+export class MailerError extends Error {}
+
+interface SmtpError {
+  responseCode?: number;
+  code?: string;
+  response?: string;
+  message?: string;
+}
+
+const LIMIT_PATTERN = /quota|limit|exceed|too many|rate|daily|throttl|temporarily|try again later|suspend/i;
+
+/** What a failed send means for the account that tried it. */
+export function classifySmtpError(error: unknown): 'limit' | 'auth' | 'connection' | 'recipient' | 'other' {
+  const e = (error ?? {}) as SmtpError;
+  const text = `${e.response ?? ''} ${e.message ?? ''}`;
+  const code = e.responseCode;
+  if (e.code === 'EAUTH' || code === 535 || code === 534 || code === 530) return 'auth';
+  if (code === 421 || code === 450 || code === 451 || code === 452 || code === 454) return 'limit';
+  if ((code === 550 || code === 554 || code === 553) && LIMIT_PATTERN.test(text)) return 'limit';
+  if (code === 550 || code === 551 || code === 553 || code === 501) return 'recipient';
+  if (['ECONNECTION', 'ETIMEDOUT', 'ESOCKET', 'EDNS', 'ECONNREFUSED', 'ECONNRESET', 'EENVELOPE'].includes(e.code ?? '')) return 'connection';
+  if (LIMIT_PATTERN.test(text)) return 'limit';
+  return 'other';
+}
+
+const transporters = new Map<string, Transporter>();
+
+function transporterFor(account: SmtpAccount): Transporter {
+  const cacheKey = `${account.id}:${account.updatedAt.getTime()}`;
+  let transporter = transporters.get(cacheKey);
+  if (!transporter) {
+    for (const k of transporters.keys()) if (k.startsWith(`${account.id}:`)) transporters.delete(k);
+    transporter = nodemailer.createTransport({
+      host: account.host,
+      port: account.port,
+      secure: account.secure,
+      auth: account.username ? { user: account.username, pass: account.passwordEnc ? decryptSecret(account.passwordEnc) : '' } : undefined,
+      connectionTimeout: 20_000,
+      greetingTimeout: 15_000,
+      socketTimeout: 30_000,
+    });
+    transporters.set(cacheKey, transporter);
+  }
+  return transporter;
+}
+
+function envConfigured(): boolean {
   return Boolean(config.SMTP_HOST && config.SMTP_FROM);
 }
 
-export async function sendEmail(to: string, subject: string, text: string): Promise<string> {
-  if (!mailerConfigured()) throw new Error('SMTP is not configured (SMTP_HOST and SMTP_FROM)');
-  transporter ??= nodemailer.createTransport({
+export async function mailerConfigured(): Promise<boolean> {
+  if (envConfigured()) return true;
+  return (await prisma.smtpAccount.count({ where: { enabled: true } })) > 0;
+}
+
+export function sentSince(): Date {
+  return new Date(Date.now() - DAY_MS);
+}
+
+/** Sends in the last 24 hours per account id. */
+export async function usageByAccount(): Promise<Map<string, number>> {
+  const rows = await prisma.emailSend.groupBy({ by: ['accountId'], where: { sentAt: { gte: sentSince() } }, _count: { _all: true } });
+  return new Map(rows.map((r) => [r.accountId, r._count._all]));
+}
+
+function fromHeader(email: string, name?: string | null): string {
+  return name ? `"${name.replace(/"/g, '')}" <${email}>` : email;
+}
+
+async function sendWithAccount(account: SmtpAccount, to: string, subject: string, text: string): Promise<string> {
+  const info = await transporterFor(account).sendMail({
+    from: fromHeader(account.fromEmail, account.fromName),
+    to,
+    subject,
+    text,
+    headers: { 'List-Unsubscribe': `<mailto:${account.fromEmail}?subject=unsubscribe>` },
+  });
+  return info.messageId;
+}
+
+async function sendWithEnv(to: string, subject: string, text: string): Promise<SendResult> {
+  const transporter = nodemailer.createTransport({
     host: config.SMTP_HOST,
     port: config.SMTP_PORT,
     secure: config.SMTP_SECURE,
@@ -22,5 +120,52 @@ export async function sendEmail(to: string, subject: string, text: string): Prom
     text,
     headers: { 'List-Unsubscribe': `<mailto:${config.SMTP_FROM}?subject=unsubscribe>` },
   });
-  return info.messageId;
+  return { messageId: info.messageId, accountId: null, accountLabel: `${config.SMTP_FROM} (.env)` };
+}
+
+export async function sendEmail(to: string, subject: string, text: string, draftId?: string): Promise<SendResult> {
+  const accounts = await prisma.smtpAccount.findMany({ where: { enabled: true }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] });
+  if (!accounts.length) {
+    if (envConfigured()) return sendWithEnv(to, subject, text);
+    throw new MailerError('No SMTP account is set up. Add one under Settings → SMTP accounts.');
+  }
+
+  const usage = await usageByAccount();
+  const now = new Date();
+  const skipped: string[] = [];
+
+  for (const account of accounts) {
+    if (account.pausedUntil && account.pausedUntil > now) {
+      skipped.push(`${account.label}: paused`);
+      continue;
+    }
+    if ((usage.get(account.id) ?? 0) >= account.dailyLimit) {
+      skipped.push(`${account.label}: daily limit reached`);
+      continue;
+    }
+    try {
+      const messageId = await sendWithAccount(account, to, subject, text);
+      await prisma.$transaction([
+        prisma.emailSend.create({ data: { accountId: account.id, draftId, to, messageId } }),
+        prisma.smtpAccount.update({ where: { id: account.id }, data: { lastUsedAt: new Date(), lastError: null, lastErrorAt: null, pausedUntil: null } }),
+      ]);
+      return { messageId, accountId: account.id, accountLabel: account.label };
+    } catch (error) {
+      const kind = classifySmtpError(error);
+      const message = errorMessage(error).slice(0, 500);
+      if (kind === 'recipient') throw new MailerError(`The recipient was rejected by ${account.label}: ${message}`);
+      const pause = kind === 'limit' ? DAY_MS : kind === 'auth' ? AUTH_PAUSE_MS : 0;
+      await prisma.smtpAccount.update({
+        where: { id: account.id },
+        data: { lastError: message, lastErrorAt: new Date(), pausedUntil: pause ? new Date(Date.now() + pause) : undefined },
+      });
+      skipped.push(`${account.label}: ${kind === 'limit' ? 'sending limit reported' : kind === 'auth' ? 'login failed' : 'failed'}`);
+    }
+  }
+  throw new MailerError(`No SMTP account could send this email (${skipped.join('; ')}). The draft stays pending.`);
+}
+
+/** Opens a connection and logs in, without sending anything. */
+export async function verifyAccount(account: SmtpAccount): Promise<void> {
+  await transporterFor(account).verify();
 }

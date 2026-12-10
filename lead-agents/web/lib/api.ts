@@ -1,4 +1,16 @@
-export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000').replace(/\/$/, '');
+/**
+ * The API runs on port 4000 of the same machine that serves this dashboard. Without an explicit
+ * NEXT_PUBLIC_API_URL the browser uses the host it opened the page from (localhost, or the PC's
+ * network IP from another computer), so a changed IP address needs no configuration.
+ */
+function resolveApiUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_URL?.trim();
+  if (configured) return configured.replace(/\/$/, '');
+  if (typeof window !== 'undefined') return `${window.location.protocol}//${window.location.hostname}:4000`;
+  return 'http://localhost:4000';
+}
+
+export const API_URL = resolveApiUrl();
 
 export class ApiError extends Error {
   constructor(

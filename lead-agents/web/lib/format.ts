@@ -20,6 +20,7 @@ export const STATUS_LABEL: Record<LeadStatus, string> = {
 };
 
 export const AGENT_LABEL: Record<EventAgent, string> = {
+  linkedin: 'LinkedIn agent',
   researcher: 'Lead researcher',
   analyst: 'Research analyst',
   qualifier: 'CRM qualification',
@@ -29,6 +30,7 @@ export const AGENT_LABEL: Record<EventAgent, string> = {
 
 /** One restrained identity colour per agent, used for dots and initials only. */
 export const AGENT_TONE: Record<EventAgent, { dot: string; chip: string; text: string }> = {
+  linkedin: { dot: 'bg-[#0a66c2]', chip: 'bg-[#e8f1fb] text-[#0a66c2] ring-[#b9d4f1]', text: 'text-[#0a66c2]' },
   researcher: { dot: 'bg-brand-500', chip: 'bg-brand-50 text-brand-700 ring-brand-200', text: 'text-brand-700' },
   analyst: { dot: 'bg-sky-500', chip: 'bg-sky-50 text-sky-700 ring-sky-200', text: 'text-sky-700' },
   qualifier: { dot: 'bg-amber-500', chip: 'bg-amber-50 text-amber-800 ring-amber-200', text: 'text-amber-800' },
@@ -36,7 +38,9 @@ export const AGENT_TONE: Record<EventAgent, { dot: string; chip: string; text: s
   system: { dot: 'bg-slate-400', chip: 'bg-slate-100 text-slate-600 ring-slate-200', text: 'text-slate-600' },
 };
 
-export const AGENT_ORDER: AgentKey[] = ['researcher', 'analyst', 'qualifier', 'outreach'];
+export const AGENT_ORDER: AgentKey[] = ['linkedin', 'researcher', 'analyst', 'qualifier', 'outreach'];
+
+export const DISCOVERY_LABEL: Record<string, string> = { openalex: 'OpenAlex', crossref: 'Crossref', pubmed: 'PubMed', linkedin: 'LinkedIn agent' };
 
 export function serviceLabel(key: string, services?: Record<string, string>): string {
   return services?.[key] ?? key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());

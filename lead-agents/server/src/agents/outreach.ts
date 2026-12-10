@@ -8,7 +8,7 @@ import { SERVICES, type ServiceKey } from '../lib/services.js';
 import type { RunContext } from '../orchestrator/types.js';
 import { checkDraft, draftFooter, MAX_BODY_WORDS, parseDraftOutput } from './draft-rules.js';
 
-const SYSTEM_PROMPT = `You are the Outreach agent at MacWill Publishers (macwillpublishers.com). You write ONE short, personal first email to an academic author.
+  const SYSTEM_PROMPT = `You are the Outreach agent at MacWill Publishers (macwillpublishers.com). You write ONE short, personal first email to an academic author.
 
 Rules:
 - Output format exactly:

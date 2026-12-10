@@ -3,13 +3,45 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    --background: 80 11% 96%;
+    --foreground: 143 14% 11%;
+    --card: 0 0% 100%;
+    --card-foreground: 143 14% 11%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 143 14% 11%;
+    --primary: 147 61% 29%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 100 12% 93%;
+    --secondary-foreground: 143 14% 15%;
+    --muted: 100 12% 94%;
+    --muted-foreground: 142 5% 46%;
+    --accent: 100 12% 93%;
+    --accent-foreground: 143 14% 11%;
+    --destructive: 0 72% 46%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 100 11% 88%;
+    --input: 100 11% 85%;
+    --ring: 144 38% 48%;
+    --radius: 0.625rem;
+
+    --sidebar: 148 45% 11%;
+    --sidebar-foreground: 120 20% 96%;
+    --sidebar-muted: 140 12% 65%;
+    --sidebar-accent: 148 35% 18%;
+    --sidebar-border: 148 30% 17%;
+  }
+
+  * {
+    @apply border-border;
+  }
   html {
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
   }
   body {
-    @apply bg-canvas text-ink;
+    @apply bg-background text-foreground;
     font-feature-settings: 'cv11', 'ss01';
   }
   ::selection {

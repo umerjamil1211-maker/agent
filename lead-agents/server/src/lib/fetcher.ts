@@ -63,6 +63,12 @@ export function looksLikeLogin(url: string): boolean {
   return LOGIN_URL.test(url);
 }
 
+class HttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 class PoliteFetcher {
   private nextSlot = new Map<string, number>();
   private robots = new Map<string, Promise<ReturnType<typeof robotsParser> | 'deny-all' | 'allow-all' | 'unreachable'>>();
@@ -209,12 +215,32 @@ class PoliteFetcher {
     }
   }
 
+  /**
+   * GET from a public API, retried twice on a dropped connection, timeout, 429 or 5xx (1.5 s, then 4 s).
+   * A brief network blip used to lose the whole author; any other HTTP error is thrown at once.
+   */
+  private async apiGet(url: string, accept: string, headers: Record<string, string> = {}) {
+    const delays = [1500, 4000];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const result = await this.rawGet(url, accept, headers);
+        const status = result.response.status;
+        if (result.response.ok || !(status === 429 || status >= 500) || attempt >= delays.length) {
+          if (!result.response.ok) throw new HttpError(status, `HTTP ${status} from ${new URL(url).hostname}`);
+          return result;
+        }
+      } catch (error) {
+        if (error instanceof HttpError || attempt >= delays.length) throw error;
+      }
+      await sleep(delays[attempt]!);
+    }
+  }
+
   /** JSON from a public API (OpenAlex, Crossref, ORCID, ROR...). Cached, throttled, no robots check. */
   async json<T = unknown>(url: string, headers: Record<string, string> = {}): Promise<T> {
     const cached = await this.fromCache('api', url);
     if (cached?.ok) return JSON.parse(cached.body) as T;
-    const { response, body } = await this.rawGet(url, 'application/json', headers);
-    if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).hostname}`);
+    const { response, body } = await this.apiGet(url, 'application/json', headers);
     await this.store('api', { ok: true, url, finalUrl: response.url || url, status: response.status, contentType: 'application/json', body, fromCache: false });
     return JSON.parse(body) as T;
   }
@@ -223,8 +249,7 @@ class PoliteFetcher {
   async text(url: string): Promise<string> {
     const cached = await this.fromCache('api', url);
     if (cached?.ok) return cached.body;
-    const { response, body } = await this.rawGet(url, 'application/xml,text/xml,text/plain');
-    if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).hostname}`);
+    const { response, body } = await this.apiGet(url, 'application/xml,text/xml,text/plain');
     await this.store('api', { ok: true, url, finalUrl: response.url || url, status: response.status, contentType: response.headers.get('content-type'), body, fromCache: false });
     return body;
   }

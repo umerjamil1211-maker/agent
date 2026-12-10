@@ -6,18 +6,22 @@ import { prisma } from './lib/db.js';
 import { logger } from './lib/logger.js';
 import { runManager } from './orchestrator/run-manager.js';
 import { apiRoutes } from './routes/api.js';
+import { smtpRoutes } from './routes/smtp.js';
 import { streamRoutes } from './routes/stream.js';
 
 const app = Fastify({ loggerInstance: logger, logController: new LogController({ disableRequestLogging: true }) });
 
+const allowedOrigins = config.CORS_ORIGIN.split(',').map((o) => o.trim());
+// The dashboard on port 3000 of this PC, opened by localhost or by its address on the local network.
+const LOCAL_DASHBOARD = /^http:\/\/(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|[a-z0-9-]+):3000$/i;
+
 await app.register(cors, {
-  origin: config.CORS_ORIGIN.split(',').map((o) => o.trim()),
-  methods: ['GET', 'POST', 'PATCH', 'OPTIONS'],
+  origin: (origin, callback) => callback(null, !origin || allowedOrigins.includes(origin) || LOCAL_DASHBOARD.test(origin)),
+  methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
 });
 await app.register(streamRoutes);
 await app.register(apiRoutes);
-
-await runManager.recover();
+await app.register(smtpRoutes);
 
 const readiness = liveReadiness();
 if (readiness.ready) logger.info('live mode available');
@@ -25,6 +29,9 @@ else logger.warn({ missing: readiness.missing }, 'live mode unavailable: runs wi
 for (const warning of readiness.warnings) logger.warn(warning);
 
 await app.listen({ host: config.HOST, port: config.PORT });
+// Only after the port is ours: a second copy that cannot bind (the API is already running) must
+// exit without marking the running instance's active run as FAILED.
+await runManager.recover();
 
 let shuttingDown = false;
 async function shutdown(signal: string) {

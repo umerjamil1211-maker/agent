@@ -3,6 +3,7 @@ import { load } from 'cheerio';
 import { config } from '../../config.js';
 import { fetcher } from '../../lib/fetcher.js';
 import { daysAgo, errorMessage, hostOf, isoDate, normalizeDoi, normalizeOrcid, normalizeText } from '../../lib/util.js';
+import { countryName } from '../../lib/regions.js';
 import type { Prospect, RunContext } from '../../orchestrator/types.js';
 
 export interface DiscoveryParams {
@@ -16,7 +17,7 @@ export interface DiscoveryParams {
 
 type Source = 'openalex' | 'crossref' | 'pubmed';
 
-function newProspect(input: Omit<Prospect, 'key' | 'sources' | 'enrichAttempts'> & { sources?: Prospect['sources'] }): Prospect {
+export function newProspect(input: Omit<Prospect, 'key' | 'sources' | 'enrichAttempts'> & { sources?: Prospect['sources'] }): Prospect {
   return { key: randomUUID(), enrichAttempts: 1, ...input, sources: input.sources ?? [] };
 }
 
@@ -51,7 +52,11 @@ const COUNTRY_ALIASES: Record<string, string> = {
   'p r china': 'CN', 'pr china': 'CN', 'people s republic of china': 'CN',
   korea: 'KR', 'south korea': 'KR', 'republic of korea': 'KR',
   turkey: 'TR', turkiye: 'TR', 'viet nam': 'VN', 'russian federation': 'RU', 'czech republic': 'CZ',
-  'the netherlands': 'NL', 'iran islamic republic of': 'IR', uae: 'AE', 'kingdom of saudi arabia': 'SA', 'ivory coast': 'CI',
+  'the netherlands': 'NL', 'iran islamic republic of': 'IR', 'ivory coast': 'CI',
+  uae: 'AE', 'u a e': 'AE', emirates: 'AE', 'the united arab emirates': 'AE', 'abu dhabi': 'AE', dubai: 'AE', sharjah: 'AE',
+  ksa: 'SA', 'k s a': 'SA', saudi: 'SA', 'kingdom of saudi arabia': 'SA', riyadh: 'SA', jeddah: 'SA', dammam: 'SA',
+  'state of qatar': 'QA', doha: 'QA', 'kingdom of bahrain': 'BH', manama: 'BH',
+  'sultanate of oman': 'OM', muscat: 'OM', 'state of kuwait': 'KW', 'kuwait city': 'KW',
 };
 
 let regionNames: Map<string, string> | null = null;
@@ -137,7 +142,7 @@ interface OpenAlexWork {
 
 const institutionDomainCache = new Map<string, Promise<string | undefined>>();
 
-function openAlexInstitutionDomain(institutionId: string): Promise<string | undefined> {
+export function openAlexInstitutionDomain(institutionId: string): Promise<string | undefined> {
   const shortId = institutionId.replace('https://openalex.org/', '');
   let cached = institutionDomainCache.get(shortId);
   if (!cached) {
@@ -150,7 +155,7 @@ function openAlexInstitutionDomain(institutionId: string): Promise<string | unde
   return cached;
 }
 
-function mailtoParam(prefix: '?' | '&'): string {
+export function mailtoParam(prefix: '?' | '&'): string {
   return config.CONTACT_EMAIL ? `${prefix}mailto=${encodeURIComponent(config.CONTACT_EMAIL)}` : '';
 }
 
@@ -174,6 +179,7 @@ async function fromOpenAlex(topic: string, params: DiscoveryParams): Promise<Pro
     const chosen = corresponding ?? authorships[authorships.length - 1];
     if (!chosen?.author?.display_name) continue;
     const inst = chosen.institutions?.[0];
+    if (params.countries.length && !params.countries.includes(inst?.country_code?.toUpperCase() ?? '')) continue;
     const title = work.display_name ?? work.title;
     if (!title) continue;
     // OpenAlex returns null ids on some records; one bad record must not sink the whole source.
@@ -397,10 +403,16 @@ async function rorForAffiliation(affiliation: string): Promise<RorMatch | undefi
   return lookupRor(query, country);
 }
 
+function pubmedTerm(topic: string, countries: string[]): string {
+  const base = `(${topic}[Title/Abstract])`;
+  if (!countries.length) return base;
+  return `${base} AND (${countries.map((c) => `"${countryName(c)}"[Affiliation]`).join(' OR ')})`;
+}
+
 async function fromPubmed(topic: string, params: DiscoveryParams): Promise<Prospect[]> {
   const search = await fetcher.json<{ esearchresult?: { idlist?: string[] } }>(
     `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json&sort=pub_date` +
-      `&term=${encodeURIComponent(`${topic}[Title/Abstract]`)}&datetype=pdat&reldate=${params.sinceDays}&retmax=${params.perSource}&retstart=${((params.page ?? 1) - 1) * params.perSource}${ncbiKey('&')}`,
+      `&term=${encodeURIComponent(pubmedTerm(topic, params.countries))}&datetype=pdat&reldate=${params.sinceDays}&retmax=${params.perSource}&retstart=${((params.page ?? 1) - 1) * params.perSource}${ncbiKey('&')}`,
   );
   const articles = await fetchPubmedArticles(search.esearchresult?.idlist ?? []);
   const prospects: Prospect[] = [];

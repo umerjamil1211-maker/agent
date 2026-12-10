@@ -82,7 +82,7 @@ function leadData(p: Prospect, decision: QualificationResult, ctx: RunContext): 
     journal: p.paper.journal ?? null,
     publishedAt: p.paper.publishedAt ? new Date(p.paper.publishedAt) : null,
     pmid: p.paper.pmid ?? null,
-    discoverySource: p.paper.source,
+    discoverySource: p.discoveredVia ?? p.paper.source,
     isBookAuthor: p.isBookAuthor,
     email: p.email?.value.toLowerCase() ?? null,
     emailSourceUrl: p.email?.sourceUrl ?? null,
@@ -104,6 +104,21 @@ function leadData(p: Prospect, decision: QualificationResult, ctx: RunContext): 
     status: decision.status,
     statusReason: decision.reason,
     enrichAttempts: p.enrichAttempts,
+    ...linkedinData(p),
+  };
+}
+
+/** A lookup that found nothing only stamps the check time: it never erases a profile found earlier. */
+function linkedinData(p: Prospect): Partial<Prisma.LeadUncheckedCreateInput> {
+  if (!p.linkedinChecked) return {};
+  if (!p.linkedin) return { linkedinCheckedAt: new Date() };
+  return {
+    linkedinUrl: p.linkedin.url,
+    linkedinHeadline: p.linkedin.headline ?? null,
+    linkedinLocation: p.linkedin.location ?? null,
+    linkedinConfidence: p.linkedin.confidence,
+    linkedinReasons: p.linkedin.reasons,
+    linkedinCheckedAt: new Date(),
   };
 }
 

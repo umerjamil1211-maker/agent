@@ -4,11 +4,12 @@ import { useMemo, useState } from 'react';
 import { AGENT_LABEL, AGENT_TONE, clockTime } from '@/lib/format';
 import type { AgentEvent, EventAgent } from '@/lib/types';
 import { IconAlert, IconCheck, IconChevron, IconX } from './icons';
-import { Card, cx } from './ui';
+import { Card, cx } from './shared';
 
-const FILTERS: (EventAgent | 'all')[] = ['all', 'researcher', 'analyst', 'qualifier', 'outreach', 'system'];
+const FILTERS: (EventAgent | 'all')[] = ['all', 'linkedin', 'researcher', 'analyst', 'qualifier', 'outreach', 'system'];
 const SHORT_LABEL: Record<EventAgent | 'all', string> = {
   all: 'All',
+  linkedin: 'LinkedIn',
   researcher: 'Researcher',
   analyst: 'Analyst',
   qualifier: 'CRM',

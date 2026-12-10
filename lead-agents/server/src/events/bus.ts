@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '../lib/db.js';
 import { logger } from '../lib/logger.js';
 
-export type AgentKey = 'researcher' | 'analyst' | 'qualifier' | 'outreach';
+export type AgentKey = 'linkedin' | 'researcher' | 'analyst' | 'qualifier' | 'outreach';
 export type EventAgent = AgentKey | 'system';
 export type EventLevel = 'info' | 'success' | 'warn' | 'error';
 
@@ -15,7 +15,8 @@ export type StreamMessage =
   | { kind: 'lead'; payload: unknown }
   | { kind: 'draft'; payload: unknown }
   | { kind: 'token'; payload: { draftId: string; leadId: string; token: string; reset?: boolean } }
-  | { kind: 'stats'; payload: unknown };
+  | { kind: 'stats'; payload: unknown }
+  | { kind: 'linkedin'; payload: unknown };
 
 export interface SerializedEvent {
   id: string;

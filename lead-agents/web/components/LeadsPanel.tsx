@@ -2,9 +2,9 @@
 
 import { useMemo, useState } from 'react';
 import { MISSING_LABEL, serviceLabel, shortDate } from '@/lib/format';
-import type { Lead, LeadStatus, Stats } from '@/lib/types';
-import { IconCheck, IconRefresh, IconSearch } from './icons';
-import { Button, Card, cx, FitScore, Flag, LeadStatusBadge, SectionTitle, SourceBadge } from './ui';
+import type { Lead, LeadStatus, LinkedInJob, Stats } from '@/lib/types';
+import { IconCheck, IconLinkedIn, IconRefresh, IconSearch } from './icons';
+import { Button, Card, cx, FitScore, Flag, LeadStatusBadge, SectionTitle, SourceBadge } from './shared';
 
 const TABS: { status: LeadStatus; label: string; empty: string }[] = [
   { status: 'QUALIFIED', label: 'Qualified', empty: 'No qualified leads yet. A lead qualifies with a personal, MX-valid email and a phone, both with sources, and a fit score of 60 or more.' },
@@ -34,7 +34,7 @@ export function EnrichmentStats({ stats }: { stats: Stats | null }) {
   const e = stats?.enrichment;
   const total = stats?.total ?? 0;
   return (
-    <div className="grid grid-cols-2 gap-x-6 gap-y-4 border-b border-line px-5 py-4 sm:grid-cols-4">
+    <div className="grid grid-cols-2 gap-x-6 gap-y-4 border-b border-line px-5 py-4 sm:grid-cols-5">
       <div>
         <div className="text-xs text-ink-muted">Leads in CRM</div>
         <div className="mt-1 text-xl font-semibold tabular-nums tracking-tight text-ink">{total}</div>
@@ -45,6 +45,7 @@ export function EnrichmentStats({ stats }: { stats: Stats | null }) {
       <Meter label="With email" value={e?.pctEmail ?? 0} count={e?.withEmail ?? 0} total={total} />
       <Meter label="With phone" value={e?.pctPhone ?? 0} count={e?.withPhone ?? 0} total={total} />
       <Meter label="With both" value={e?.pctBoth ?? 0} count={e?.withBoth ?? 0} total={total} />
+      <Meter label="On LinkedIn" value={stats?.linkedin?.pct ?? 0} count={stats?.linkedin?.withProfile ?? 0} total={total} />
     </div>
   );
 }
@@ -92,16 +93,69 @@ function PhoneCell({ lead }: { lead: Lead }) {
   );
 }
 
+/** Small LinkedIn link beside an author's name; opens the profile without opening the drawer. */
+export function LinkedInLink({ lead }: { lead: Pick<Lead, 'linkedinUrl' | 'linkedinHeadline' | 'linkedinConfidence' | 'name'> }) {
+  if (!lead.linkedinUrl) return null;
+  return (
+    <a
+      href={lead.linkedinUrl}
+      target="_blank"
+      rel="noreferrer noopener"
+      onClick={(e) => e.stopPropagation()}
+      title={`${lead.linkedinHeadline ?? 'LinkedIn profile'} · ${lead.linkedinConfidence ?? 'medium'} confidence match`}
+      aria-label={`LinkedIn profile of ${lead.name}`}
+      className={cx('shrink-0 rounded-sm transition-colors hover:text-[#0a66c2]', lead.linkedinConfidence === 'high' ? 'text-[#0a66c2]/80' : 'text-ink-muted')}
+    >
+      <IconLinkedIn size={13} />
+    </a>
+  );
+}
+
+function LinkedInBackfill({ job, enabled, onStart }: { job: LinkedInJob | null; enabled: boolean; onStart: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  if (job?.running) {
+    const pct = job.total ? Math.round((job.done / job.total) * 100) : 0;
+    return (
+      <div className="flex h-8 items-center gap-2 rounded-lg px-2.5 text-[12px] text-ink-soft ring-1 ring-inset ring-line" title="Looking up public LinkedIn profiles through search results">
+        <IconLinkedIn size={13} className="text-[#0a66c2]" />
+        <span className="tabular-nums">
+          {job.done}/{job.total} checked · {job.found} found
+        </span>
+        <span className="h-1 w-14 overflow-hidden rounded-full bg-slate-100">
+          <span className="block h-full rounded-full bg-[#0a66c2] transition-[width] duration-500" style={{ width: `${pct}%` }} />
+        </span>
+      </div>
+    );
+  }
+  return (
+    <Button
+      size="sm"
+      disabled={!enabled || busy}
+      title={enabled ? 'Find the public LinkedIn profile of every lead not checked yet' : 'Needs web search to be configured (SEARCH_PROVIDER / SEARCH_API_KEY)'}
+      onClick={async () => {
+        setBusy(true);
+        await onStart();
+        setBusy(false);
+      }}
+    >
+      <IconLinkedIn size={13} className="text-[#0a66c2]" /> Find LinkedIn profiles
+    </Button>
+  );
+}
+
 interface Props {
   leads: Lead[];
   stats: Stats | null;
   services?: Record<string, string>;
   runActive: boolean;
+  linkedinEnabled: boolean;
+  linkedinJob: LinkedInJob | null;
   onOpen: (id: string) => void;
   onReenrich: (id: string) => Promise<void>;
+  onLinkedInBackfill: () => Promise<void>;
 }
 
-export function LeadsPanel({ leads, stats, services, runActive, onOpen, onReenrich }: Props) {
+export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled, linkedinJob, onOpen, onReenrich, onLinkedInBackfill }: Props) {
   const [tab, setTab] = useState<LeadStatus>('QUALIFIED');
   const [query, setQuery] = useState('');
   const [pending, setPending] = useState<string | null>(null);
@@ -116,7 +170,7 @@ export function LeadsPanel({ leads, stats, services, runActive, onOpen, onReenri
     const q = query.trim().toLowerCase();
     return leads
       .filter((l) => l.status === tab)
-      .filter((l) => !q || [l.name, l.institution, l.email, l.paperTitle, l.country].some((v) => v?.toLowerCase().includes(q)))
+      .filter((l) => !q || [l.name, l.institution, l.email, l.paperTitle, l.country, l.linkedinHeadline].some((v) => v?.toLowerCase().includes(q)))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }, [leads, tab, query]);
 
@@ -129,16 +183,19 @@ export function LeadsPanel({ leads, stats, services, runActive, onOpen, onReenri
           title="Leads"
           hint="Every email and phone links to the page it was read from."
           right={
-            <label className="relative">
-              <span className="sr-only">Search leads</span>
-              <IconSearch size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-muted" />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search name, institution, paper"
-                className="h-8 w-60 rounded-lg border-0 pl-8 pr-3 text-[13px] text-ink ring-1 ring-inset ring-line placeholder:text-ink-muted focus:ring-2 focus:ring-brand-400"
-              />
-            </label>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <LinkedInBackfill job={linkedinJob} enabled={linkedinEnabled} onStart={onLinkedInBackfill} />
+              <label className="relative">
+                <span className="sr-only">Search leads</span>
+                <IconSearch size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-muted" />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Search name, institution, paper"
+                  className="h-8 w-60 rounded-lg border-0 pl-8 pr-3 text-[13px] text-ink ring-1 ring-inset ring-line placeholder:text-ink-muted focus:ring-2 focus:ring-brand-400"
+                />
+              </label>
+            </div>
           }
         />
       </div>
@@ -199,6 +256,12 @@ export function LeadsPanel({ leads, stats, services, runActive, onOpen, onReenri
                 <td className="py-3 pl-5 pr-3">
                   <div className="flex items-center gap-1.5">
                     <span className="truncate text-[13.5px] font-medium text-ink">{lead.name}</span>
+                    <LinkedInLink lead={lead} />
+                    {lead.discoverySource === 'linkedin' && (
+                      <Flag tone="slate" title="Found by the LinkedIn agent">
+                        via LinkedIn
+                      </Flag>
+                    )}
                     {lead.isDemo && <Flag tone="slate">demo</Flag>}
                   </div>
                   <div className="mt-0.5 truncate text-xs text-ink-muted" title={lead.institution ?? undefined}>

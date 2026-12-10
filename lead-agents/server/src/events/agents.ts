@@ -24,13 +24,14 @@ export interface AgentState {
 }
 
 const DEFINITIONS: Record<AgentKey, { name: string; role: string }> = {
+  linkedin: { name: 'LinkedIn agent', role: 'Finds authors in your niche on LinkedIn and matches every lead to a public LinkedIn profile' },
   researcher: { name: 'Lead researcher', role: 'Finds recent papers and the corresponding author’s published contact details' },
   analyst: { name: 'Research analyst', role: 'Checks the evidence and matches MacWill services to each author' },
   qualifier: { name: 'CRM qualification', role: 'Removes duplicates and applies the qualification rules' },
   outreach: { name: 'Outreach agent', role: 'Writes a personalised draft for human review' },
 };
 
-const AGENT_KEYS: AgentKey[] = ['researcher', 'analyst', 'qualifier', 'outreach'];
+const AGENT_KEYS: AgentKey[] = ['linkedin', 'researcher', 'analyst', 'qualifier', 'outreach'];
 
 function initial(key: AgentKey): AgentState {
   return {
