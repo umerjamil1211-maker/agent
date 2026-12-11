@@ -91,6 +91,33 @@ export async function usageByAccount(): Promise<Map<string, number>> {
   return new Map(rows.map((r) => [r.accountId, r._count._all]));
 }
 
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+}
+
+/**
+ * The HTML part of an outreach email: the MacWill logo on top, then the draft text with its paragraphs
+ * and line breaks kept and links made clickable. The plain-text part is sent alongside it unchanged.
+ */
+export function emailHtml(text: string, logoUrl = config.EMAIL_LOGO_URL): string {
+  const paragraphs = text
+    .replace(/\r\n/g, '\n')
+    .split(/\n{2,}/)
+    .map((block) => block.trim())
+    .filter(Boolean)
+    .map((block) => {
+      const html = escapeHtml(block)
+        .replace(/(https?:\/\/[^\s<]+[^\s<.,;:!?)])/g, '<a href="$1" style="color:#0b5cad;">$1</a>')
+        .replace(/\n/g, '<br>');
+      return `<p style="margin:0 0 14px;">${html}</p>`;
+    })
+    .join('');
+  const logo = logoUrl
+    ? `<div style="margin:0 0 20px;"><img src="${escapeHtml(logoUrl)}" alt="MacWill Publishers" width="180" style="display:block;width:180px;max-width:100%;height:auto;border:0;"></div>`
+    : '';
+  return `<!DOCTYPE html><html><body style="margin:0;padding:0;"><div style="max-width:600px;padding:16px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.55;color:#1f2933;">${logo}${paragraphs}</div></body></html>`;
+}
+
 function fromHeader(email: string, name?: string | null): string {
   return name ? `"${name.replace(/"/g, '')}" <${email}>` : email;
 }
@@ -101,6 +128,7 @@ async function sendWithAccount(account: SmtpAccount, to: string, subject: string
     to,
     subject,
     text,
+    html: emailHtml(text),
     headers: { 'List-Unsubscribe': `<mailto:${account.fromEmail}?subject=unsubscribe>` },
   });
   return info.messageId;
@@ -118,6 +146,7 @@ async function sendWithEnv(to: string, subject: string, text: string): Promise<S
     to,
     subject,
     text,
+    html: emailHtml(text),
     headers: { 'List-Unsubscribe': `<mailto:${config.SMTP_FROM}?subject=unsubscribe>` },
   });
   return { messageId: info.messageId, accountId: null, accountLabel: `${config.SMTP_FROM} (.env)` };

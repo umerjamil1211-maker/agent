@@ -5,7 +5,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'MacWill Lead Agents',
+  title: 'Research Work',
   description: 'Four agents that find academic authors who need MacWill Publishers services.',
 };
 

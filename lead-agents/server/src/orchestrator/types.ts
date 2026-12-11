@@ -58,8 +58,12 @@ export interface Prospect {
     type?: string;
   };
   isBookAuthor: boolean;
+  /** Primary contacts: the best (personal first) of the lists below. */
   email?: EmailFinding;
   phone?: PhoneFinding;
+  /** Every distinct contact of this author found during enrichment (up to MAX_CONTACTS_PER_KIND), primary first. */
+  emails?: EmailFinding[];
+  phones?: PhoneFinding[];
   sources: SourceRecord[];
   analysis?: Analysis;
   enrichAttempts: number;
@@ -137,6 +141,9 @@ export function isQuotaError(error: unknown): boolean {
   if (e?.status !== 429) return false;
   return e.code === 'insufficient_quota' || /no credits|insufficient[_ ]quota|exceeded your current quota|billing/i.test(String(e.message ?? ''));
 }
+
+/** How many phones / emails are kept per author. */
+export const MAX_CONTACTS_PER_KIND = 3;
 
 export function prospectLabel(p: Prospect): string {
   return p.author.institution ? `${p.author.name} · ${p.author.institution}` : p.author.name;

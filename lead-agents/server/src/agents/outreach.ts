@@ -2,7 +2,7 @@ import type { Draft, Lead } from '@prisma/client';
 import { config } from '../config.js';
 import { bus } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
-import { llm } from '../lib/llm.js';
+import { llm, localExtras, stripThinking } from '../lib/llm.js';
 import { serializeDraft } from '../lib/serialize.js';
 import { SERVICES, type ServiceKey } from '../lib/services.js';
 import type { RunContext } from '../orchestrator/types.js';
@@ -67,6 +67,7 @@ export async function writeDraft(lead: Lead, ctx: RunContext): Promise<Draft> {
     const stream = await client.chat.completions.create({
       model,
       stream: true,
+      ...localExtras(),
       messages: [
         { role: 'system', content: SYSTEM_PROMPT },
         { role: 'user', content: JSON.stringify(brief(lead, services), null, 2) + feedback },
@@ -80,7 +81,7 @@ export async function writeDraft(lead: Lead, ctx: RunContext): Promise<Draft> {
       bus.publish({ kind: 'token', payload: { draftId: created.id, leadId: lead.id, token } });
       if (ctx.control.stopped) break;
     }
-    const parsed = parseDraftOutput(raw);
+    const parsed = parseDraftOutput(stripThinking(raw));
     subject = parsed.subject;
     body = `${parsed.body}\n\n${footer}`;
     issues = checkDraft({ subject, body, paperTitle: lead.paperTitle, address: config.macwillAddress, bannedNames: config.bannedNames });

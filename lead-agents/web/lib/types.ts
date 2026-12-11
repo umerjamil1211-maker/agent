@@ -76,6 +76,14 @@ export interface SourceRecord {
   title?: string;
 }
 
+export interface ContactEntry {
+  value: string;
+  raw?: string;
+  sourceUrl: string | null;
+  sourceType: SourceType | null;
+  isGeneric: boolean;
+}
+
 export interface Lead {
   id: string;
   runId: string | null;
@@ -102,6 +110,9 @@ export interface Lead {
   phoneRaw: string | null;
   phoneSourceUrl: string | null;
   phoneSourceType: SourceType | null;
+  /** Every phone / email found for the author (up to 3 each), primary first. */
+  phones: ContactEntry[];
+  emails: (ContactEntry & { verified?: boolean })[];
   isGeneric: boolean;
   domainMismatch: boolean;
   missingFields: string[];

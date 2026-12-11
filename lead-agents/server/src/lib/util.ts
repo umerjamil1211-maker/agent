@@ -59,3 +59,45 @@ export function isoDate(date: Date): string {
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/**
+ * Runs tasks with at most `size` at a time. `run` waits for a free slot, starts the task and returns;
+ * `drain` waits for every started task. The first task error is rethrown by the next `run` or `drain`.
+ */
+export class TaskPool {
+  private running = new Set<Promise<void>>();
+  private error: unknown = null;
+  private failed = false;
+
+  constructor(private readonly size: number) {}
+
+  get active(): number {
+    return this.running.size;
+  }
+
+  private rethrow(): void {
+    if (this.failed) throw this.error;
+  }
+
+  async run(task: () => Promise<void>): Promise<void> {
+    this.rethrow();
+    while (this.running.size >= this.size) {
+      await Promise.race(this.running);
+      this.rethrow();
+    }
+    const p: Promise<void> = task()
+      .catch((error) => {
+        if (!this.failed) {
+          this.failed = true;
+          this.error = error;
+        }
+      })
+      .finally(() => this.running.delete(p));
+    this.running.add(p);
+  }
+
+  async drain(): Promise<void> {
+    while (this.running.size) await Promise.race(this.running);
+    this.rethrow();
+  }
+}

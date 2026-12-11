@@ -27,10 +27,17 @@ const schema = z.object({
 
   OPENAI_API_KEY: optionalString,
   OPENAI_MODEL: optionalString,
+  // Any OpenAI-compatible server instead of OpenAI, e.g. Ollama: http://<laptop-ip>:11434/v1
+  // (OPENAI_MODEL is then the local model name, e.g. qwen3:8b; no API key is needed).
+  OPENAI_BASE_URL: optionalString,
+  // Key for that server (llama-server --api-key). OPENAI_API_KEY is never sent to a non-OpenAI server.
+  LOCAL_LLM_API_KEY: optionalString,
 
-  // openai = OpenAI's built-in web search (uses OPENAI_API_KEY / OPENAI_MODEL, no extra key).
-  SEARCH_PROVIDER: z.enum(['tavily', 'serper', 'openai']).default('tavily'),
+  // openai = OpenAI's built-in web search (uses OPENAI_API_KEY / OPENAI_MODEL, no extra key; not with OPENAI_BASE_URL).
+  // searxng = your own free SearXNG instance at SEARXNG_URL (no key, no cost).
+  SEARCH_PROVIDER: z.enum(['tavily', 'serper', 'openai', 'searxng']).default('tavily'),
   SEARCH_API_KEY: optionalString,
+  SEARXNG_URL: optionalString,
   NCBI_API_KEY: optionalString,
   // LinkedIn connector: find each author's public profile through the search provider's index
   // (linkedin.com itself is never fetched). On by default; set LINKEDIN_LOOKUP=false to turn it off.
@@ -59,6 +66,17 @@ const schema = z.object({
   RECONTACT_DAYS: z.coerce.number().int().positive().default(180),
   PAGE_CACHE_DAYS: z.coerce.number().int().positive().default(7),
   MAX_FETCHES_PER_AUTHOR: z.coerce.number().int().positive().default(6),
+  // Extra fetches the researcher may spend only while the author's phone is still missing:
+  // the email is usually found in the first sources, the phone needs its own budget.
+  MAX_PHONE_FETCHES: z.coerce.number().int().min(0).default(5),
+  // How many authors the researcher enriches at the same time.
+  RESEARCH_CONCURRENCY: z.coerce.number().int().min(1).max(10).default(4),
+  // Time limit per author: after it the researcher keeps what it found and moves on.
+  ENRICH_MAX_SECONDS: z.coerce.number().int().min(30).default(120),
+  // An author with no published email or phone is not searched again for this many days.
+  NO_CONTACT_RETRY_DAYS: z.coerce.number().int().min(0).default(30),
+  // Logo shown at the top of every outreach email (HTML part). Empty = no logo.
+  EMAIL_LOGO_URL: z.string().default('https://macwillpublishers.com/assets/img/resource/logo%20of%20Macwill%20Publishers%202.webp'),
 });
 
 const parsed = schema.safeParse(process.env);
@@ -85,10 +103,14 @@ export const config = {
 export function liveReadiness(): { ready: boolean; missing: string[]; warnings: string[] } {
   const missing: string[] = [];
   const warnings: string[] = [];
-  if (!config.OPENAI_API_KEY) missing.push('OPENAI_API_KEY');
+  if (!config.OPENAI_API_KEY && !config.OPENAI_BASE_URL) missing.push('OPENAI_API_KEY (or OPENAI_BASE_URL for a local model)');
   if (!config.OPENAI_MODEL) missing.push('OPENAI_MODEL');
   if (!config.CONTACT_EMAIL) missing.push('CONTACT_EMAIL');
-  if (config.SEARCH_PROVIDER !== 'openai' && !config.SEARCH_API_KEY) {
+  if (config.SEARCH_PROVIDER === 'openai' && config.OPENAI_BASE_URL) {
+    warnings.push('SEARCH_PROVIDER=openai needs OpenAI itself: with a local model use searxng or serper. Web search is disabled');
+  } else if (config.SEARCH_PROVIDER === 'searxng' && !config.SEARXNG_URL) {
+    warnings.push('SEARXNG_URL not set: web search is disabled');
+  } else if ((config.SEARCH_PROVIDER === 'tavily' || config.SEARCH_PROVIDER === 'serper') && !config.SEARCH_API_KEY) {
     warnings.push('SEARCH_API_KEY not set: faculty/department page search is disabled');
   }
   if (config.DEMO_MODE) missing.push('DEMO_MODE=true forces demo mode');

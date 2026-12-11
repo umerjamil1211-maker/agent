@@ -4,6 +4,7 @@ import { config, liveReadiness } from './config.js';
 import { closeBrowser } from './lib/browser.js';
 import { prisma } from './lib/db.js';
 import { logger } from './lib/logger.js';
+import { errorMessage } from './lib/util.js';
 import { runManager } from './orchestrator/run-manager.js';
 import { apiRoutes } from './routes/api.js';
 import { smtpRoutes } from './routes/smtp.js';
@@ -42,7 +43,20 @@ async function shutdown(signal: string) {
   await app.close().catch(() => undefined);
   await closeBrowser();
   await prisma.$disconnect();
-  process.exit(0);
+  process.exit(signal === 'uncaughtException' ? 1 : 0);
 }
 process.on('SIGINT', () => void shutdown('SIGINT'));
 process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGBREAK', () => void shutdown('SIGBREAK')); // Windows: console window closed / Ctrl+Break
+
+// A stray rejected promise (a closed browser page, a dropped socket) must not kill the API and the
+// run with it: log it and keep going.
+process.on('unhandledRejection', (reason) => {
+  logger.error({ err: errorMessage(reason) }, 'unhandled promise rejection (kept running)');
+});
+// A thrown error outside any handler leaves the process in an unknown state: log it and exit.
+// The run keeps its status and is continued when the API starts again.
+process.on('uncaughtException', (error) => {
+  logger.fatal({ err: error }, 'uncaught exception: restarting the API');
+  void shutdown('uncaughtException');
+});

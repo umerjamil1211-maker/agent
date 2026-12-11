@@ -30,6 +30,14 @@ export interface StartParams {
 
 export class RunConflictError extends Error {}
 
+/** Internal options: how a run that a server restart interrupted is carried on. */
+interface LaunchOptions {
+  /** The interrupted run this one carries on. */
+  continuesRunId?: string;
+  /** Start paused: the interrupted run was paused, so nothing runs until the operator resumes. */
+  startPaused?: boolean;
+}
+
 /**
  * Write a run's status. A database outage (disk full, Postgres down) must never leave a run stuck
  * in memory or make Pause / Stop fail: on error the change is kept in memory and logged.
@@ -92,6 +100,14 @@ function prospectFromLead(lead: Lead): Prospect {
   if (lead.phone && lead.phoneSourceUrl && lead.phoneSourceType && !lead.missingFields.includes('personal_phone')) {
     p.phone = { value: lead.phone, raw: lead.phoneRaw ?? lead.phone, sourceUrl: lead.phoneSourceUrl, sourceType: lead.phoneSourceType, isGeneric: false };
   }
+  // Every other contact found earlier is kept too; re-enrichment adds to the lists.
+  const stored = <T>(value: unknown): T[] => (Array.isArray(value) ? (value as T[]) : []);
+  const phones = stored<NonNullable<Prospect['phone']>>(lead.phones).filter((ph) => ph.value && ph.sourceUrl && !ph.isGeneric);
+  const emails = stored<{ value: string; raw?: string; sourceUrl: string; sourceType: NonNullable<Lead['emailSourceType']>; isGeneric: boolean; verified?: boolean }>(lead.emails)
+    .filter((e) => e.value && e.sourceUrl && !e.isGeneric)
+    .map((e) => ({ ...e, raw: e.raw ?? e.value, method: 'text' as const, verified: Boolean(e.verified), domainMismatch: classifyEmailDomain(e.value, lead.institutionDomain).mismatch }));
+  if (phones.length) p.phones = phones;
+  if (emails.length) p.emails = emails;
   // A LinkedIn profile already matched is kept; a lead with none is looked up again.
   if (lead.linkedinUrl) {
     p.linkedinChecked = true;
@@ -110,6 +126,8 @@ function prospectFromLead(lead: Lead): Prospect {
 
 class RunManager {
   private active: ActiveRun | null = null;
+  /** The process is exiting: the active run keeps its RUNNING / PAUSED status so the next start continues it. */
+  private exiting = false;
 
   current() {
     if (!this.active) return null;
@@ -130,7 +148,7 @@ class RunManager {
     return readiness.ready ? 'LIVE' : 'DEMO';
   }
 
-  async start(params: StartParams): Promise<ReturnType<RunManager['current']>> {
+  async start(params: StartParams, options: LaunchOptions = {}): Promise<ReturnType<RunManager['current']>> {
     if (this.active) throw new RunConflictError('A run is already in progress');
     const mode = this.resolveMode(params.mode);
     const normalized = {
@@ -145,7 +163,8 @@ class RunManager {
       if (!linkedinEnabled()) throw new RunConfigError('The LinkedIn agent needs web search (OPENAI_API_KEY with SEARCH_PROVIDER=openai, or SEARCH_API_KEY) and LINKEDIN_LOOKUP not false');
     }
     const handlers = mode === 'DEMO' ? demoHandlers(normalized.maxLeads) : source === 'linkedin' ? linkedinHandlers(normalized) : liveHandlers(normalized);
-    return this.launch(mode, { kind: 'discovery', source, ...normalized }, handlers, mode === 'LIVE' ? normalized.maxLeads : 0);
+    const runParams = { kind: 'discovery', source, ...normalized, ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
+    return this.launch(mode, runParams, handlers, mode === 'LIVE' ? normalized.maxLeads : 0, options);
   }
 
   async reenrich(leadId: string): Promise<ReturnType<RunManager['current']>> {
@@ -166,9 +185,12 @@ class RunManager {
     return this.launch(mode, { kind: 'reenrich', leadId, name: lead.name }, handlers);
   }
 
-  private async launch(mode: 'LIVE' | 'DEMO', params: Record<string, unknown>, handlers: PipelineHandlers, targetLeads = 0) {
-    const run = await prisma.run.create({ data: { mode, params: params as Prisma.InputJsonValue } });
+  private async launch(mode: 'LIVE' | 'DEMO', params: Record<string, unknown>, handlers: PipelineHandlers, targetLeads = 0, options: LaunchOptions = {}) {
+    const run = await prisma.run.create({
+      data: { mode, params: params as Prisma.InputJsonValue, ...(options.startPaused ? { status: 'PAUSED' as const } : {}) },
+    });
     const control = new RunControl();
+    if (options.startPaused) control.pause();
     const stats = emptyStats(targetLeads);
     const ctx: RunContext = {
       runId: run.id,
@@ -201,21 +223,29 @@ class RunManager {
     };
     this.active = { run, control, ctx };
     resetAgents('waiting');
+    // The LinkedIn agent only works in LinkedIn runs: in any other run it stays off.
+    if (params.source !== 'linkedin') updateAgent('linkedin', { status: 'idle', currentTask: 'Off for this run: pick LinkedIn under “Find authors on” to use it' });
     this.publishRun();
 
     await ctx.emit(
       'system',
       'run_started',
-      params.kind === 'reenrich'
+      options.continuesRunId
+        ? `Run continued after a server restart · target ${String(params.maxLeads)} more qualified leads · authors already found are skipped`
+        : params.kind === 'reenrich'
         ? `Re-enrich run started for ${String(params.name)} (${mode === 'DEMO' ? 'demo' : 'live'})`
         : params.source === 'linkedin'
           ? `LinkedIn run started · the LinkedIn agent searches “${(params.topics as string[]).join('”, “')}” · target ${String(params.maxLeads)} qualified leads`
           : mode === 'LIVE'
-          ? `Live run started · target ${String(params.maxLeads)} leads with an email or phone · last ${String(params.sinceDays)} days`
+          ? `Live run started on OpenAlex, Crossref and PubMed (LinkedIn off) · target ${String(params.maxLeads)} leads with an email or phone · last ${String(params.sinceDays)} days`
           : `Demo run started · up to ${String(params.maxLeads)} leads`,
       { level: 'info', data: params },
     );
 
+    if (options.startPaused) {
+      setAllAgents('waiting', 'Paused by operator');
+      await ctx.emit('system', 'run_paused', 'Run paused, as it was before the server restarted: press Resume to carry on', { level: 'warn' });
+    }
     void this.execute(ctx, handlers);
     return this.current();
   }
@@ -224,6 +254,8 @@ class RunManager {
     let status: 'COMPLETED' | 'STOPPED' | 'FAILED' = 'COMPLETED';
     let error: string | null = null;
     try {
+      // A run started paused (continued after a restart) does nothing until the operator resumes.
+      await ctx.control.checkpoint();
       await runPipeline(ctx, handlers);
       if (ctx.control.stopped) status = 'STOPPED';
     } catch (err) {
@@ -244,6 +276,7 @@ class RunManager {
         ? `OpenAI rejected the API key (${ctx.fatalError}). Update OPENAI_API_KEY in server/.env and restart the server.`
         : ctx.fatalError;
     }
+    if (this.exiting) return;
     const base = this.active?.run ?? ({ id: ctx.runId } as Run);
     const run = await saveRun(base, { status, error, endedAt: new Date(), stats: ctx.stats as unknown as Prisma.InputJsonValue });
     if (this.active) this.active.run = run;
@@ -313,22 +346,81 @@ class RunManager {
     return this.current();
   }
 
-  /** Mark runs left RUNNING by a crashed process as FAILED. */
+  /**
+   * After a restart, close runs the old process left RUNNING or PAUSED and carry the latest one on.
+   * A restart is not a failure of the run: leads found so far are saved, so the run is closed as
+   * STOPPED with its counts, and a discovery run with leads still to find continues as a new run
+   * (paused if it was paused). Authors already saved are skipped by the duplicate check.
+   */
   async recover() {
+    let interrupted: Run[] = [];
+    const qualifiedSoFar = new Map<string, number>();
     try {
-      const stale = await prisma.run.updateMany({
-        where: { status: { in: ['RUNNING', 'PAUSED'] } },
-        data: { status: 'FAILED', error: 'Server restarted while the run was in progress', endedAt: new Date() },
-      });
+      interrupted = await prisma.run.findMany({ where: { status: { in: ['RUNNING', 'PAUSED'] } }, orderBy: { startedAt: 'desc' } });
+      for (const run of interrupted) {
+        const counts = await prisma.lead.groupBy({ by: ['status'], where: { runId: run.id }, _count: { _all: true } });
+        const count = (...statuses: string[]) => counts.filter((c) => statuses.includes(c.status)).reduce((n, c) => n + c._count._all, 0);
+        const saved = (run.stats ?? {}) as Record<string, unknown>;
+        const stats = { ...saved, qualified: count('QUALIFIED', 'CONTACTED'), needsContact: count('NEEDS_CONTACT'), rejected: count('REJECTED') };
+        qualifiedSoFar.set(run.id, stats.qualified);
+        await prisma.run.update({
+          where: { id: run.id },
+          data: { status: 'STOPPED', error: null, endedAt: new Date(), stats: stats as Prisma.InputJsonValue },
+        });
+        await bus.event({
+          runId: run.id,
+          agent: 'system',
+          type: 'run_interrupted',
+          level: 'warn',
+          message: `The server restarted while this run was ${run.status === 'PAUSED' ? 'paused' : 'in progress'}: ${stats.qualified} qualified leads so far are saved`,
+          data: stats,
+        });
+      }
       await prisma.draft.updateMany({ where: { status: 'GENERATING' }, data: { status: 'FAILED', error: 'Server restarted while drafting' } });
-      if (stale.count) logger.warn({ count: stale.count }, 'marked interrupted runs as FAILED');
+      if (interrupted.length) logger.warn({ count: interrupted.length }, 'closed runs interrupted by a restart');
     } catch (error) {
       // Start anyway: the dashboard then shows the database error instead of the API being unreachable.
       logger.error({ err: errorMessage(error) }, 'database unavailable at startup (is Postgres running and is the disk full?)');
+      return;
+    }
+
+    const latest = interrupted[0];
+    if (latest) await this.continueInterrupted(latest, qualifiedSoFar.get(latest.id) ?? 0);
+  }
+
+  /** Start a new run with an interrupted discovery run's settings and the leads it still had to find. */
+  private async continueInterrupted(old: Run, qualified: number) {
+    const params = (old.params ?? {}) as Record<string, unknown>;
+    if (params.kind !== 'discovery' || old.mode !== 'LIVE') return;
+    const remaining = Number(params.maxLeads ?? 0) - qualified;
+    if (remaining < 1) return;
+    try {
+      await this.start(
+        {
+          mode: 'live',
+          topics: params.topics as string[] | undefined,
+          countries: params.countries as string[] | undefined,
+          maxLeads: remaining,
+          sinceDays: params.sinceDays as number | undefined,
+          source: params.source === 'linkedin' ? 'linkedin' : 'papers',
+        },
+        { continuesRunId: old.id, startPaused: old.status === 'PAUSED' },
+      );
+      logger.info({ runId: old.id, remaining, paused: old.status === 'PAUSED' }, 'continued the run interrupted by the restart');
+    } catch (error) {
+      logger.error({ err: errorMessage(error), runId: old.id }, 'could not continue the interrupted run');
+      await bus.event({
+        runId: old.id,
+        agent: 'system',
+        type: 'run_continue_failed',
+        level: 'error',
+        message: `Could not continue the run after the restart: ${errorMessage(error)}. Start a new run from the dashboard.`,
+      });
     }
   }
 
   shutdown() {
+    this.exiting = true;
     this.active?.control.stop();
   }
 }

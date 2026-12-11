@@ -1,13 +1,12 @@
 import type { Lead, Prisma } from '@prisma/client';
 import { config } from '../../config.js';
-import { agentStates, updateAgent } from '../../events/agents.js';
 import { bus } from '../../events/bus.js';
 import { prisma } from '../../lib/db.js';
 import { findLinkedInProfile, linkedinEnabled, type LinkedInMatch } from '../../lib/linkedin.js';
 import { logger } from '../../lib/logger.js';
 import { serializeLead } from '../../lib/serialize.js';
 import { errorMessage } from '../../lib/util.js';
-import { isFatalError, type Prospect, type RunContext } from '../../orchestrator/types.js';
+import { isFatalError } from '../../orchestrator/types.js';
 
 export class LinkedInNotConfigured extends Error {
   constructor() {
@@ -23,40 +22,6 @@ export class LinkedInNotConfigured extends Error {
 
 function foundMessage(name: string, m: LinkedInMatch): string {
   return `LinkedIn profile for ${name} (${m.confidence} confidence)${m.headline ? `: ${m.headline}` : ''}`;
-}
-
-/** Run step: attach the author's public LinkedIn profile, if one can be matched. Never throws for a miss. */
-export async function attachLinkedIn(p: Prospect, ctx: RunContext): Promise<void> {
-  if (p.linkedinChecked || !linkedinEnabled()) return;
-  await ctx.control.checkpoint();
-  updateAgent('linkedin', { status: 'running', currentTask: `Finding the LinkedIn profile of ${p.author.name}`, active: { id: p.key, label: p.author.name } });
-  try {
-    const match = await findLinkedInProfile(p.author);
-    p.linkedinChecked = true;
-    if (match) {
-      p.linkedin = match;
-      await ctx.emit('linkedin', 'linkedin_found', foundMessage(p.author.name, match), {
-        level: 'success',
-        leadId: p.existingLeadId,
-        data: { author: p.author.name, url: match.url, headline: match.headline, location: match.location, confidence: match.confidence, reasons: match.reasons },
-      });
-    } else {
-      await ctx.emit('linkedin', 'linkedin_not_found', `No LinkedIn profile could be matched to ${p.author.name} with confidence`, {
-        leadId: p.existingLeadId,
-        data: { author: p.author.name },
-      });
-    }
-  } catch (error) {
-    if (isFatalError(error)) throw error;
-    await ctx.emit('linkedin', 'linkedin_failed', `LinkedIn lookup for ${p.author.name} failed: ${errorMessage(error)}`, {
-      level: 'warn',
-      leadId: p.existingLeadId,
-      data: { author: p.author.name },
-    });
-  } finally {
-    const done = agentStates().find((a) => a.key === 'linkedin')?.processed ?? 0;
-    updateAgent('linkedin', { status: 'waiting', currentTask: 'Waiting for the next author', active: null, processed: done + 1 });
-  }
 }
 
 function leadUpdate(match: LinkedInMatch | null): Prisma.LeadUpdateInput {

@@ -1,13 +1,13 @@
 import { analyzeProspect } from '../agents/analyst.js';
 import { writeDraft } from '../agents/outreach.js';
-import { findDuplicate } from '../agents/qualifier.js';
+import { findDuplicate, recentlyNoContact, rememberNoContact } from '../agents/qualifier.js';
 import { discoverTopic } from '../agents/researcher/discovery.js';
 import { enrichProspect } from '../agents/researcher/enrich.js';
-import { attachLinkedIn } from '../agents/researcher/linkedin.js';
 import { newNicheProfiles, prospectFromProfile } from '../agents/linkedin/scout.js';
 import { countryLabel } from '../lib/linkedin.js';
 import { updateAgent } from '../events/agents.js';
-import { errorMessage, truncate } from '../lib/util.js';
+import { config } from '../config.js';
+import { errorMessage, TaskPool, truncate } from '../lib/util.js';
 import { StopSignal } from './control.js';
 import type { PipelineHandlers } from './pipeline.js';
 import { LeadTarget } from './target.js';
@@ -23,10 +23,10 @@ export interface LiveParams {
   sinceDays: number;
 }
 
-export async function enrichOne(p: Prospect, ctx: RunContext, rest: Prospect[]): Promise<void> {
+export async function enrichOne(p: Prospect, ctx: RunContext, rest: Prospect[], parallel = 1): Promise<void> {
   updateAgent('researcher', {
     status: 'running',
-    currentTask: `Finding published contacts for ${p.author.name}`,
+    currentTask: parallel > 1 ? `Finding published contacts for ${parallel} authors in parallel (latest: ${p.author.name})` : `Finding published contacts for ${p.author.name}`,
     active: { id: p.key, label: truncate(prospectLabel(p), 80) },
     queued: rest.slice(0, 12).map((r) => ({ id: r.key, label: truncate(prospectLabel(r), 80) })),
   });
@@ -56,7 +56,6 @@ export function liveHandlers(params: LiveParams, seeds?: Prospect[]): PipelineHa
             data: { missing: { email: !p.email, phone: !p.phone } },
           });
           await enrichOne(p, ctx, seeds.slice(i + 1));
-          await attachLinkedIn(p, ctx);
           handOff(p);
         }
         return;
@@ -68,6 +67,10 @@ export function liveHandlers(params: LiveParams, seeds?: Prospect[]): PipelineHa
       const seen = new Set<string>();
       const perSource = Math.min(25, Math.max(10, params.maxLeads));
       let handed = 0;
+      // Authors are enriched in parallel (RESEARCH_CONCURRENCY at a time): each one mostly waits on slow
+      // searches and pages, so several at once is what makes a run fast. The next topic is searched
+      // while earlier authors are still being enriched.
+      const pool = new TaskPool(config.RESEARCH_CONCURRENCY);
       for (let page = 1; page <= MAX_DISCOVERY_PAGES && !target.reached; page++) {
         let newAuthors = 0;
         for (const topic of params.topics) {
@@ -101,24 +104,37 @@ export function liveHandlers(params: LiveParams, seeds?: Prospect[]): PipelineHa
               });
               continue;
             }
-            await enrichOne(p, ctx, found.slice(i + 1));
-            if (!p.email && !p.phone) {
+            if (await recentlyNoContact(p)) {
               ctx.stats.noContact += 1;
-              await ctx.emit('researcher', 'no_contact_skipped', `Skipped ${p.author.name}: no published email or phone found`, {
-                level: 'warn',
+              await ctx.emit('researcher', 'no_contact_known', `Skipped ${p.author.name}: searched in an earlier run, no published email or phone`, {
                 data: { author: p.author.name },
               });
               continue;
             }
-            // Only authors that will be saved are looked up on LinkedIn: no search is spent on the rest.
-            await attachLinkedIn(p, ctx);
-            target.start(p.key);
-            handOff(p);
-            handed += 1;
+            await pool.run(async () => {
+              if (target.reached) return;
+              await enrichOne(p, ctx, found.slice(i + 1), pool.active);
+              if (!p.email && !p.phone) {
+                ctx.stats.noContact += 1;
+                // Not after a cut-short search (target reached or run stopping): that author was not fully searched.
+                if (!target.reached && !ctx.control.stopped) await rememberNoContact(p);
+                await ctx.emit('researcher', 'no_contact_skipped', `Skipped ${p.author.name}: no published email or phone found`, {
+                  level: 'warn',
+                  data: { author: p.author.name },
+                });
+                return;
+              }
+              // LinkedIn is used only when the operator picks it as the source (linkedinHandlers below);
+              // a papers run stays on OpenAlex / Crossref / PubMed and the open web.
+              target.start(p.key);
+              handOff(p);
+              handed += 1;
+            });
           }
         }
         if (newAuthors === 0) break; // every source is exhausted for these topics and dates
       }
+      await pool.drain();
       if (handed === 0 && !target.reached) {
         await ctx.emit('researcher', 'no_results', 'No new authors with a published email or phone for these topics and dates', { level: 'warn' });
       }

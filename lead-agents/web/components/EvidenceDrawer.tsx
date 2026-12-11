@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { api, post } from '@/lib/api';
 import { clockTime, DISCOVERY_LABEL, hostPath, MISSING_LABEL, serviceLabel, shortDate, SOURCE_LABEL } from '@/lib/format';
-import type { Lead, LeadDetail } from '@/lib/types';
+import type { ContactEntry, Lead, LeadDetail } from '@/lib/types';
 import { IconCheck, IconExternal, IconLinkedIn, IconMail, IconPhone, IconRefresh, IconShield, IconX } from './icons';
 import { Button, cx, FitScore, Flag, LeadStatusBadge } from './shared';
 
@@ -71,6 +71,26 @@ function Ext({ href, children }: { href: string; children: React.ReactNode }) {
       {children}
       <IconExternal size={11} className="shrink-0" />
     </a>
+  );
+}
+
+/** The author's other phones / emails, each with the page it was read from. */
+function MoreContacts({ entries, mono = false }: { entries: ContactEntry[]; mono?: boolean }) {
+  if (!entries.length) return null;
+  return (
+    <ul className="mt-2 space-y-1.5 border-l-2 border-line pl-3">
+      {entries.map((c) => (
+        <li key={c.value}>
+          <span className={cx('font-medium text-ink', mono && 'font-mono')}>{c.value}</span>
+          {c.isGeneric && <span className="ml-1.5 text-ink-muted">(generic)</span>}
+          {c.sourceUrl && (
+            <div className="text-ink-muted">
+              {c.sourceType ? SOURCE_LABEL[c.sourceType] : 'Source'}: <Ext href={c.sourceUrl}>{hostPath(c.sourceUrl)}</Ext>
+            </div>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -173,6 +193,7 @@ export function EvidenceDrawer({ leadId, live, services, runActive, onClose, onR
                             {lead.emailSourceType ? SOURCE_LABEL[lead.emailSourceType] : 'Source'}: <Ext href={lead.emailSourceUrl}>{hostPath(lead.emailSourceUrl)}</Ext>
                           </div>
                         )}
+                        <MoreContacts entries={(lead.emails ?? []).filter((e) => e.value !== lead.email)} />
                       </>
                     ) : (
                       <span className="text-ink-muted">No email published on any page searched</span>
@@ -193,6 +214,7 @@ export function EvidenceDrawer({ leadId, live, services, runActive, onClose, onR
                             {lead.phoneSourceType ? SOURCE_LABEL[lead.phoneSourceType] : 'Source'}: <Ext href={lead.phoneSourceUrl}>{hostPath(lead.phoneSourceUrl)}</Ext>
                           </div>
                         )}
+                        <MoreContacts entries={(lead.phones ?? []).filter((ph) => ph.value !== lead.phone)} mono />
                       </>
                     ) : (
                       <span className="text-ink-muted">No phone published on any page searched</span>

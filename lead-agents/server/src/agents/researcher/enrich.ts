@@ -1,5 +1,5 @@
 import type { ContactSourceType } from '@prisma/client';
-import type { FunctionTool, ResponseInputItem } from 'openai/resources/responses/responses';
+import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions';
 import { z } from 'zod';
 import { config } from '../../config.js';
 import {
@@ -13,10 +13,10 @@ import {
 } from '../../lib/contact.js';
 import { extractContacts, type ExtractedEmail, type ExtractedPhone, type PageExtraction } from '../../lib/extract.js';
 import { fetcher, type FetchedPage } from '../../lib/fetcher.js';
-import { llm } from '../../lib/llm.js';
+import { isLocalLlm, llm, localExtras, stripThinking } from '../../lib/llm.js';
 import { searchConfigured, searchWeb } from '../../lib/search.js';
 import { errorMessage, normalizeText, surnameOf, truncate } from '../../lib/util.js';
-import type { Prospect, RunContext } from '../../orchestrator/types.js';
+import { MAX_CONTACTS_PER_KIND, type EmailFinding, type PhoneFinding, type Prospect, type RunContext } from '../../orchestrator/types.js';
 import { countryCodeFromText, fetchPubmedArticles } from './discovery.js';
 
 /** Everything the researcher has read, keyed by URL. record_contact may only cite these pages. */
@@ -28,6 +28,8 @@ interface LedgerPage {
   phones: ExtractedPhone[];
   mentionsAuthor: boolean;
   titleMentionsAuthor: boolean;
+  /** "Corresponding author" / "correspondence" lines: a number inside one that names the author is theirs. */
+  correspondence: string[];
   /** ISO country of the page's own context (e.g. a trial site), used to read national-format numbers. */
   country?: string;
 }
@@ -49,14 +51,16 @@ const ARGS = {
 
 type ToolName = keyof typeof ARGS;
 
-// Responses API function tools: reasoning models support tools here, not in Chat Completions.
-function tool(name: ToolName, description: string, properties: Record<string, unknown>): FunctionTool {
+// Chat Completions function tools: understood by OpenAI and by OpenAI-compatible local servers (Ollama, vLLM, LM Studio).
+function tool(name: ToolName, description: string, properties: Record<string, unknown>): ChatCompletionTool {
   return {
     type: 'function',
-    name,
-    description,
-    strict: true,
-    parameters: { type: 'object', properties, required: Object.keys(properties), additionalProperties: false },
+    function: {
+      name,
+      description,
+      strict: true,
+      parameters: { type: 'object', properties, required: Object.keys(properties), additionalProperties: false },
+    },
   };
 }
 
@@ -66,7 +70,7 @@ const purposeSchema = {
   description: 'What kind of page this is: FACULTY_PAGE (the author’s own profile), DEPT_DIRECTORY, LAB_PAGE, or WEB_PAGE (any other page, e.g. a hospital doctor profile, CV PDF, conference page).',
 };
 
-const TOOLS: FunctionTool[] = [
+const TOOLS: ChatCompletionTool[] = [
   tool('get_article_page', 'Fetch the article landing page via its DOI (priority 1). Returns emails/phones printed on it and any "corresponding author" / "correspondence" lines.', {
     doi: { type: 'string' },
   }),
@@ -92,35 +96,43 @@ const TOOLS: FunctionTool[] = [
     url: { type: 'string' },
     purpose: purposeSchema,
   }),
-  tool('record_contact', 'Record the author’s email or phone. The value must be copied exactly as returned by a tool for that sourceUrl. Never construct or guess a value.', {
+  tool('record_contact', 'Record ONE email or phone of the author. Call it once per distinct value: every number of the author (office, direct, mobile, extension, clinic) and every personal email, up to 3 of each. The value must be copied exactly as returned by a tool for that sourceUrl. Never construct or guess a value.', {
     kind: { type: 'string', enum: ['email', 'phone'] },
     value: { type: 'string', description: 'Email address, or the phone number exactly as printed (raw).' },
     sourceUrl: { type: 'string', description: 'The url field of the tool result the value came from.' },
     reason: { type: 'string', description: 'Why this contact belongs to this author.' },
   }),
-  tool('finish', 'Stop: both contacts recorded, or no further reliable source remains.', { summary: { type: 'string' } }),
+  tool('finish', 'Stop: personal email and phone recorded (plus any other numbers already seen), or no further reliable source remains. Refused once while the phone is missing and phone sources are untried.', {
+    summary: { type: 'string' },
+  }),
 ];
 
-const SYSTEM_PROMPT = `You are the Lead researcher for MacWill Publishers. You find the PUBLISHED email address and phone number of one academic author.
+const SYSTEM_PROMPT = `You are the Lead researcher for MacWill Publishers. You find EVERY published contact of one academic author: their phone numbers (most important, they are usually missing) and their email addresses.
 
-Work through sources in this priority order and stop as soon as you have recorded both a personal email and a personal phone:
-1. get_article_page (the DOI landing page): the "corresponding author" / "correspondence" line is the most reliable email source.
+What to collect:
+- PHONES: every number printed for THIS author: office, direct line, mobile, extension, clinic / hospital line. Record each distinct number with its own record_contact call, up to 3. A switchboard or department number printed next to the author's name is still worth recording (it is flagged as generic), but keep looking for a personal one.
+- EMAILS: the personal address (prefer it over info@ / office@), plus any other personal address of the author, up to 3.
+- When a page lists several numbers for the author (e.g. "Tel ... / Mobile ... / Ext ..."), record ALL of them, not just the first.
+
+Plan (an email is usually found in steps 1-3; the phone almost never is, so budget for it):
+1. get_article_page (the DOI landing page): the "corresponding author" / "correspondence" line; it sometimes carries a Tel.
 2. get_pubmed_affiliation: affiliation text often ends with "Electronic address: ...".
-3. get_orcid_public: only fields the person made public.
-4. search_web("<name> <institution> faculty profile", domain = institution domain), then fetch_page the author's own profile (purpose FACULTY_PAGE).
-5. Department directory (DEPT_DIRECTORY) and lab/group page (LAB_PAGE). Use the links returned by fetch_page to navigate.
-6. Phone still missing (it usually is after steps 1-3)? For anyone in medicine, health, nursing, pharmacy or life sciences, call get_clinical_trials_contacts(name) BEFORE spending searches: trial registrations print the investigator's phone.
-7. Then search_web on the OPEN web (domain = null), e.g. "<name> <institution> phone" or "<name> <city> contact", and fetch_page promising results (purpose WEB_PAGE; PDFs such as CVs are fine).
+3. get_orcid_public: ONLY while no email is recorded yet (ORCID never lists phones). Skip it once you have an email.
+4. Phone hunt, as soon as the email step is done:
+   a. Medicine, health, nursing, pharmacy, dentistry or life sciences (most Gulf authors): get_clinical_trials_contacts(name) FIRST: trial records print the investigator's phone.
+   b. search_web("<name> <institution> faculty profile", domain = institution domain), then fetch_page the author's own profile (FACULTY_PAGE). Gulf university profiles often list phone and extension.
+   c. search_web on the OPEN web (domain = null): "<name> <institution> phone", "<name> <city> doctor", "Dr <name> clinic contact", "<name> CV pdf". Fetch hospital / clinic doctor profiles, CVs, conference speaker pages (WEB_PAGE).
+   d. Department directory (DEPT_DIRECTORY) or lab page (LAB_PAGE) via the links fetch_page returned.
 At most 2 searches may be restricted to the institution domain; use the rest on the open web.
 Use fetch_page_rendered only when fetch_page returned no contacts and jsHeavy=true.
 If a site is reported unreachable, do not retry it; move to another source.
+Every tool result shows fetchesLeft; extra fetches are unlocked while the phone is still missing, so do not give up on the phone early.
 
 Hard rules:
 - Record ONLY a value that a tool returned for that exact page URL. Never guess, never build first.last@domain, never use anything you remember.
 - Search results and their snippets are NOT sources. If a snippet shows a contact, fetch_page that result URL first, then record the value from the fetched page.
-- The contact must belong to THIS author (name in the address, or printed next to the author's name, or the author's own profile page). Co-authors' addresses are not acceptable.
-- Prefer personal contacts over generic ones (info@, office@, admin@, department switchboards). Never record fax numbers.
-- You have a strict budget of page fetches; do not waste them on pages unlikely to list contacts.
+- The contact must belong to THIS author (name in the address, printed next to the author's name, in the author's correspondence line, or on the author's own profile page). Co-authors' contacts are not acceptable.
+- Never record fax numbers.
 - When done, call finish.`;
 
 export class EnrichmentSession {
@@ -128,6 +140,9 @@ export class EnrichmentSession {
   private fetchesUsed = 0;
   private searches = 0;
   private domainSearches = 0;
+  private triedTrials = false;
+  private openSearches = 0;
+  private nudged = false;
   private jsHeavyNoContacts = new Set<string>();
   finished = false;
 
@@ -136,12 +151,48 @@ export class EnrichmentSession {
     private readonly ctx: RunContext,
   ) {}
 
+  get phoneMissing(): boolean {
+    return !this.p.phone || this.p.phone.isGeneric;
+  }
+
+  /**
+   * Extra fetches and searches for the phone, only once an email is recorded: that author is already a
+   * lead, so the phone is worth the time. An author with no contact at all gets the normal budget.
+   */
+  private get phoneHunt(): boolean {
+    return this.phoneMissing && Boolean(this.p.email);
+  }
+
+  private get fetchBudget(): number {
+    return config.MAX_FETCHES_PER_AUTHOR + (this.phoneHunt ? config.MAX_PHONE_FETCHES : 0);
+  }
+
+  private get searchBudget(): number {
+    return 4 + (this.phoneHunt ? 2 : 0);
+  }
+
   get fetchesLeft(): number {
-    return config.MAX_FETCHES_PER_AUTHOR - this.fetchesUsed;
+    return Math.max(0, this.fetchBudget - this.fetchesUsed);
   }
 
   complete(): boolean {
     return Boolean(this.p.email && !this.p.email.isGeneric && this.p.phone && !this.p.phone.isGeneric);
+  }
+
+  /**
+   * What the researcher should still try for the phone, or null when nothing reasonable is left.
+   * Given at most once: it turns an early finish into one more phone attempt.
+   */
+  phoneNudge(): string | null {
+    if (this.nudged || !this.phoneMissing || this.fetchesLeft <= 0) return null;
+    const steps: string[] = [];
+    if (!this.triedTrials) steps.push('call get_clinical_trials_contacts with the author’s name');
+    if (this.openSearches === 0 && searchConfigured() && this.searches < this.searchBudget) {
+      steps.push(`search_web on the open web (domain = null) for “${this.p.author.name}${this.p.author.institution ? ` ${this.p.author.institution}` : ''} phone” and fetch the best result`);
+    }
+    if (!steps.length) return null;
+    this.nudged = true;
+    return `No personal phone recorded yet and ${this.fetchesLeft} fetches are left. Before finishing: ${steps.join('; then ')}. Record every number of the author you find, then call finish.`;
   }
 
   private emit(type: string, message: string, data?: Record<string, unknown>, level: 'info' | 'success' | 'warn' | 'error' = 'info') {
@@ -149,8 +200,8 @@ export class EnrichmentSession {
   }
 
   private takeFetch(): string | null {
-    if (this.fetchesUsed >= config.MAX_FETCHES_PER_AUTHOR) {
-      return `Fetch budget exhausted (${config.MAX_FETCHES_PER_AUTHOR} per author). Call finish.`;
+    if (this.fetchesUsed >= this.fetchBudget) {
+      return `Fetch budget exhausted (${this.fetchBudget} for this author). Record any contact already seen, then call finish.`;
     }
     this.fetchesUsed += 1;
     return null;
@@ -160,7 +211,11 @@ export class EnrichmentSession {
     if (!this.p.sources.some((s) => s.url === url)) this.p.sources.push({ url, type, title });
   }
 
-  private register(url: string, sourceType: ContactSourceType, extraction: Pick<PageExtraction, 'title' | 'emails' | 'phones' | 'text'>): LedgerPage {
+  private register(
+    url: string,
+    sourceType: ContactSourceType,
+    extraction: Pick<PageExtraction, 'title' | 'emails' | 'phones' | 'text'> & Partial<Pick<PageExtraction, 'correspondence'>>,
+  ): LedgerPage {
     const entry: LedgerPage = {
       url,
       sourceType,
@@ -169,6 +224,7 @@ export class EnrichmentSession {
       phones: extraction.phones,
       mentionsAuthor: textMentionsAuthor(extraction.text, this.p.author.name),
       titleMentionsAuthor: textMentionsAuthor(extraction.title, this.p.author.name),
+      correspondence: extraction.correspondence ?? [],
     };
     this.ledger.set(url, entry);
     this.addSource(url, sourceType, extraction.title);
@@ -227,9 +283,15 @@ export class EnrichmentSession {
           return await this.fetchPage(parsed.data as z.infer<typeof ARGS.fetch_page_rendered>, true);
         case 'record_contact':
           return await this.record(parsed.data as z.infer<typeof ARGS.record_contact>);
-        case 'finish':
+        case 'finish': {
+          const nudge = this.phoneNudge();
+          if (nudge) {
+            await this.emit('phone_hunt', `Finish refused: phone still missing, trying more phone sources for ${this.p.author.name}`, { nudge });
+            return { ok: false, error: nudge };
+          }
           this.finished = true;
           return { ok: true };
+        }
       }
     } catch (error) {
       await this.emit('tool_failed', `${name} failed: ${errorMessage(error)}`, { tool: name }, 'warn');
@@ -317,7 +379,7 @@ export class EnrichmentSession {
 
   private async search({ query, domain }: { query: string; domain: string | null }) {
     if (!searchConfigured()) return { ok: false, error: 'web search is not configured' };
-    if (this.searches >= 4) return { ok: false, error: 'search limit reached for this author: record what you have or call finish' };
+    if (this.searches >= this.searchBudget) return { ok: false, error: 'search limit reached for this author: record what you have or call finish' };
     // Only restrict when the agent asks to, and not forever: phones are often published off the institution's site.
     const restrict = domain?.trim() || undefined;
     if (restrict && this.domainSearches >= 2) {
@@ -325,6 +387,7 @@ export class EnrichmentSession {
     }
     this.searches += 1;
     if (restrict) this.domainSearches += 1;
+    else this.openSearches += 1;
     await this.emit('web_search', `Web search: “${query}”${restrict ? ` on ${restrict}` : ''}`, { query, domain: restrict });
     const results = await searchWeb(query, { domain: restrict, max: 6 });
     await this.emit('web_search_results', `Search returned ${results.length} result(s)`, { query, results: results.map((r) => r.url) });
@@ -335,6 +398,7 @@ export class EnrichmentSession {
   private async clinicalTrials({ name }: { name: string }) {
     const budget = this.takeFetch();
     if (budget) return { ok: false, error: budget };
+    this.triedTrials = true;
     const fields = 'protocolSection.identificationModule.nctId,protocolSection.identificationModule.briefTitle,protocolSection.contactsLocationsModule';
     const api = `https://clinicaltrials.gov/api/v2/studies?query.term=${encodeURIComponent(`"${name}"`)}&pageSize=20&fields=${encodeURIComponent(fields)}`;
     type Contact = { name?: string; role?: string; phone?: string; phoneExt?: string; email?: string };
@@ -401,6 +465,79 @@ export class EnrichmentSession {
     return this.summarize(entry, extraction, { jsHeavy: extraction.jsHeavy, links: extraction.links.slice(0, 15) });
   }
 
+  /** Does this number on this page belong to the author? Returns the finding, or why not. */
+  private checkPhone(page: LedgerPage, found: ExtractedPhone, strict: boolean): PhoneFinding | string {
+    if (found.isFax) return 'that number is a fax line';
+    const surname = surnameOf(this.p.author.name);
+    const nearName = normalizeText(found.context).includes(surname);
+    const digits = found.raw.replace(/\D/g, '');
+    const inCorrespondence = page.correspondence.some((line) => normalizeText(line).includes(surname) && line.replace(/\D/g, '').includes(digits));
+    // The author's own page: a profile, lab page, or any page titled with their name (hospital doctor profile, CV).
+    // The automatic sweep only trusts such a page when it lists few numbers (not a directory of everyone).
+    const ownPage =
+      page.titleMentionsAuthor &&
+      ['FACULTY_PAGE', 'LAB_PAGE', 'WEB_PAGE', 'CLINICAL_TRIAL'].includes(page.sourceType) &&
+      (!strict || page.phones.filter((ph) => !ph.isFax).length <= MAX_CONTACTS_PER_KIND);
+    if (!nearName && !inCorrespondence && !ownPage) return 'the number is not printed next to the author’s name or on their own page';
+    const country = this.p.author.country ?? page.country ?? undefined;
+    const normalized = normalizePhone(found.raw, country);
+    if (!normalized?.valid) return `not a valid phone number${country ? ` for ${country}` : ''}`;
+    return { value: normalized.e164, raw: found.raw, sourceUrl: page.url, sourceType: page.sourceType, isGeneric: isGenericPhoneContext(found.context) };
+  }
+
+  /** Does this address on this page belong to the author? */
+  private emailBelongs(page: LedgerPage, found: ExtractedEmail): boolean {
+    return emailMatchesAuthor(found.value, this.p.author.name, found.context) || (page.sourceType === 'FACULTY_PAGE' && page.titleMentionsAuthor);
+  }
+
+  /**
+   * Add a phone to the author's list (distinct numbers, personal first, at most MAX_CONTACTS_PER_KIND).
+   * The first entry is the primary phone. Returns false when it was a duplicate or the list is full.
+   */
+  private addPhone(finding: PhoneFinding): boolean {
+    const list = (this.p.phones ??= this.p.phone ? [this.p.phone] : []);
+    if (list.some((ph) => ph.value === finding.value)) return false;
+    if (list.length >= MAX_CONTACTS_PER_KIND) {
+      // A personal number replaces a generic one when the list is full.
+      const generic = list.findIndex((ph) => ph.isGeneric);
+      if (finding.isGeneric || generic < 0) return false;
+      list.splice(generic, 1);
+    }
+    list.push(finding);
+    list.sort((a, b) => Number(a.isGeneric) - Number(b.isGeneric));
+    this.p.phone = list[0];
+    return true;
+  }
+
+  private addEmail(finding: EmailFinding): boolean {
+    const list = (this.p.emails ??= this.p.email ? [this.p.email] : []);
+    if (list.some((e) => e.value === finding.value)) return false;
+    const rank = (e: EmailFinding) => Number(e.isGeneric) * 2 + Number(!e.verified);
+    if (list.length >= MAX_CONTACTS_PER_KIND) {
+      const worst = list.reduce((w, e, i) => (rank(e) > rank(list[w]!) ? i : w), 0);
+      if (rank(finding) >= rank(list[worst]!)) return false;
+      list.splice(worst, 1);
+    }
+    list.push(finding);
+    list.sort((a, b) => rank(a) - rank(b));
+    this.p.email = list[0];
+    return true;
+  }
+
+  private async emailFinding(page: LedgerPage, found: ExtractedEmail): Promise<EmailFinding> {
+    const domain = classifyEmailDomain(found.value, this.p.author.institutionDomain);
+    return {
+      value: found.value,
+      raw: found.raw,
+      method: found.method,
+      sourceUrl: page.url,
+      sourceType: page.sourceType,
+      isGeneric: isGenericEmail(found.value),
+      verified: await verifyMx(found.value),
+      domainMismatch: domain.mismatch,
+    };
+  }
+
   private async record({ kind, value, sourceUrl, reason }: z.infer<typeof ARGS.record_contact>) {
     const page = this.ledger.get(sourceUrl);
     const reject = async (why: string) => {
@@ -412,24 +549,11 @@ export class EnrichmentSession {
     if (kind === 'email') {
       const found = page.emails.find((e) => e.value === value.trim().toLowerCase());
       if (!found) return reject('this exact address does not appear on that page');
-      if (!emailMatchesAuthor(found.value, this.p.author.name, found.context) && !(page.sourceType === 'FACULTY_PAGE' && page.titleMentionsAuthor)) {
-        return reject('the address does not appear to belong to this author');
+      if (!this.emailBelongs(page, found)) return reject('the address does not appear to belong to this author');
+      const finding = await this.emailFinding(page, found);
+      if (!this.addEmail(finding)) {
+        return { ok: true, note: 'already recorded, or 3 better addresses are already kept', emails: this.p.emails?.map((e) => e.value) ?? [] };
       }
-      const generic = isGenericEmail(found.value);
-      if (this.p.email && !this.p.email.isGeneric) return { ok: true, note: 'a personal email is already recorded; kept the first one' };
-      if (this.p.email && generic) return { ok: true, note: 'a generic email is already recorded; look for a personal one' };
-      const domain = classifyEmailDomain(found.value, this.p.author.institutionDomain);
-      const verified = await verifyMx(found.value);
-      this.p.email = {
-        value: found.value,
-        raw: found.raw,
-        method: found.method,
-        sourceUrl: page.url,
-        sourceType: page.sourceType,
-        isGeneric: generic,
-        verified,
-        domainMismatch: domain.mismatch,
-      };
       if (['obfuscated', 'reversed', 'script'].includes(found.method)) {
         await this.emit('obfuscated_decoded', `Decoded obfuscated email “${truncate(found.raw, 60)}” → ${found.value}`, {
           raw: found.raw,
@@ -440,35 +564,69 @@ export class EnrichmentSession {
       }
       await this.emit(
         'email_found',
-        `Email found via ${page.sourceType}: ${found.value}${generic ? ' (generic)' : ''}${verified ? ' · MX valid' : ' · no MX record'}${domain.mismatch ? ' · domain mismatch' : ''}`,
-        { email: found.value, sourceUrl: page.url, sourceType: page.sourceType, verified, isGeneric: generic, domainMismatch: domain.mismatch, domainKind: domain.kind, reason },
-        generic || !verified ? 'warn' : 'success',
+        `Email found via ${page.sourceType}: ${found.value}${finding.isGeneric ? ' (generic)' : ''}${finding.verified ? ' · MX valid' : ' · no MX record'}${finding.domainMismatch ? ' · domain mismatch' : ''}`,
+        { email: found.value, sourceUrl: page.url, sourceType: page.sourceType, verified: finding.verified, isGeneric: finding.isGeneric, domainMismatch: finding.domainMismatch, reason },
+        finding.isGeneric || !finding.verified ? 'warn' : 'success',
       );
-      return { ok: true, recorded: found.value, isGeneric: generic, verified, complete: this.complete() };
+      return { ok: true, recorded: found.value, isGeneric: finding.isGeneric, verified: finding.verified, emails: this.p.emails?.map((e) => e.value), complete: this.complete() };
     }
 
     const digits = value.replace(/\D/g, '');
     const found = page.phones.find((ph) => ph.raw === value.trim()) ?? page.phones.find((ph) => ph.raw.replace(/\D/g, '') === digits);
     if (!found) return reject('this exact number does not appear on that page');
-    if (found.isFax) return reject('that number is a fax line');
-    const surname = surnameOf(this.p.author.name);
-    const nearName = normalizeText(found.context).includes(surname);
-    const ownPage = (page.sourceType === 'FACULTY_PAGE' || page.sourceType === 'LAB_PAGE') && page.titleMentionsAuthor;
-    if (!nearName && !ownPage) return reject('the number is not printed next to the author’s name or on their own page');
-    const country = this.p.author.country ?? page.country ?? undefined;
-    const normalized = normalizePhone(found.raw, country);
-    if (!normalized?.valid) return reject(`not a valid phone number${country ? ` for ${country}` : ''}`);
-    const generic = isGenericPhoneContext(found.context);
-    if (this.p.phone && !this.p.phone.isGeneric) return { ok: true, note: 'a personal phone is already recorded; kept the first one' };
-    if (this.p.phone && generic) return { ok: true, note: 'a generic phone is already recorded; look for a personal one' };
-    this.p.phone = { value: normalized.e164, raw: found.raw, sourceUrl: page.url, sourceType: page.sourceType, isGeneric: generic };
+    const finding = this.checkPhone(page, found, false);
+    if (typeof finding === 'string') return reject(finding);
+    if (!this.addPhone(finding)) {
+      return { ok: true, note: 'already recorded, or 3 numbers are already kept', phones: this.p.phones?.map((ph) => ph.value) ?? [] };
+    }
     await this.emit(
       'phone_found',
-      `Phone found via ${page.sourceType}: ${normalized.e164}${generic ? ' (switchboard / generic)' : ''}`,
-      { phone: normalized.e164, raw: found.raw, sourceUrl: page.url, sourceType: page.sourceType, isGeneric: generic, reason },
-      generic ? 'warn' : 'success',
+      `Phone found via ${page.sourceType}: ${finding.value}${finding.isGeneric ? ' (switchboard / generic)' : ''}`,
+      { phone: finding.value, raw: found.raw, sourceUrl: page.url, sourceType: page.sourceType, isGeneric: finding.isGeneric, reason },
+      finding.isGeneric ? 'warn' : 'success',
     );
-    return { ok: true, recorded: normalized.e164, isGeneric: generic, complete: this.complete() };
+    // Other numbers of the author on the same page: tell the model so it records them too.
+    const others = page.phones
+      .filter((ph) => ph !== found && typeof this.checkPhone(page, ph, false) !== 'string')
+      .map((ph) => ph.raw)
+      .filter((raw) => !this.p.phones?.some((rec) => rec.raw === raw));
+    return {
+      ok: true,
+      recorded: finding.value,
+      isGeneric: finding.isGeneric,
+      phones: this.p.phones?.map((ph) => ph.value),
+      ...(others.length ? { alsoOnThisPage: others.slice(0, 3), note: 'Record these too if they are the author’s numbers.' } : {}),
+      complete: this.complete(),
+    };
+  }
+
+  /**
+   * After the model is done: collect every phone and email of the author printed on the pages already
+   * read that it did not record. Same ownership checks as record_contact (stricter for busy pages).
+   */
+  async sweep(): Promise<{ phones: string[]; emails: string[] }> {
+    const added = { phones: [] as string[], emails: [] as string[] };
+    for (const page of new Set(this.ledger.values())) {
+      for (const found of page.phones) {
+        const finding = this.checkPhone(page, found, true);
+        if (typeof finding !== 'string' && this.addPhone(finding)) added.phones.push(finding.value);
+      }
+      for (const found of page.emails) {
+        if (this.p.emails?.some((e) => e.value === found.value) || !this.emailBelongs(page, found)) continue;
+        // Only the author's own addresses: the local part must carry their name (no shared mailboxes).
+        if (!emailMatchesAuthor(found.value, this.p.author.name, '') || isGenericEmail(found.value)) continue;
+        if (this.addEmail(await this.emailFinding(page, found))) added.emails.push(found.value);
+      }
+    }
+    if (added.phones.length || added.emails.length) {
+      await this.emit(
+        'contacts_swept',
+        `Collected ${[added.phones.length && `${added.phones.length} more phone(s)`, added.emails.length && `${added.emails.length} more email(s)`].filter(Boolean).join(' and ')} for ${this.p.author.name} from pages already read: ${[...added.phones, ...added.emails].join(', ')}`,
+        { phones: added.phones, emails: added.emails },
+        'success',
+      );
+    }
+    return added;
   }
 
   usage() {
@@ -488,6 +646,26 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 }
 
+/** Tool results older than the last few are cut short: the model has already acted on them. */
+const KEEP_FULL_TOOL_RESULTS = 4;
+const OLD_TOOL_RESULT_CHARS = 400;
+
+/**
+ * Keep the conversation small. Every turn re-sends the whole history, so long page results from early
+ * turns cost tokens (OpenAI) or overflow the context window (a local model) for no benefit.
+ */
+export function compactHistory(messages: ChatCompletionMessageParam[]): void {
+  let seen = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role !== 'tool' || typeof m.content !== 'string') continue;
+    seen += 1;
+    if (seen > KEEP_FULL_TOOL_RESULTS && m.content.length > OLD_TOOL_RESULT_CHARS) {
+      m.content = `${m.content.slice(0, OLD_TOOL_RESULT_CHARS)}… [older result shortened]`;
+    }
+  }
+}
+
 /** Agent 1, step B: find the author's published email and phone. */
 export async function enrichProspect(p: Prospect, ctx: RunContext): Promise<void> {
   const { client, model } = llm();
@@ -500,45 +678,73 @@ export async function enrichProspect(p: Prospect, ctx: RunContext): Promise<void
     orcid: p.author.orcid ?? null,
     correspondingAuthorConfirmed: p.author.correspondingConfirmed,
     paper: { title: p.paper.title, doi: p.paper.doi ?? null, pmid: p.paper.pmid ?? null, journal: p.paper.journal ?? null },
-    alreadyRecorded: { email: p.email?.value ?? null, phone: p.phone?.value ?? null },
+    alreadyRecorded: {
+      emails: (p.emails ?? (p.email ? [p.email] : [])).map((e) => e.value),
+      phones: (p.phones ?? (p.phone ? [p.phone] : [])).map((ph) => ph.value),
+    },
     fetchBudget: config.MAX_FETCHES_PER_AUTHOR,
+    extraFetchesWhilePhoneMissing: config.MAX_PHONE_FETCHES,
     webSearchAvailable: searchConfigured(),
   };
-  let input: string | ResponseInputItem[] = `Find the published contact details for this author:
-${JSON.stringify(brief, null, 2)}`;
-  let previousResponseId: string | undefined;
+  const messages: ChatCompletionMessageParam[] = [
+    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'user', content: `Find every published phone number and email of this author (phones matter most):
+${JSON.stringify(brief, null, 2)}` },
+  ];
 
-  for (let turn = 0; turn < 16; turn++) {
+  const deadline = Date.now() + config.ENRICH_MAX_SECONDS * 1000;
+  for (let turn = 0; turn < 22; turn++) {
     await ctx.control.checkpoint();
     if (session.complete() || session.finished) break;
-    const response = await client.responses.create({
+    // Other authors enriched in parallel already met the run's target: no point going on.
+    if (ctx.target?.reached) break;
+    if (Date.now() > deadline) {
+      await ctx.emit('researcher', 'enrichment_timeout', `Time limit (${config.ENRICH_MAX_SECONDS}s) reached for ${p.author.name}: keeping what was found and moving on`, {
+        level: 'warn',
+        data: { author: p.author.name },
+      });
+      break;
+    }
+    compactHistory(messages);
+    const completion = await client.chat.completions.create({
       model,
-      instructions: SYSTEM_PROMPT,
-      input,
+      messages,
       tools: TOOLS,
       tool_choice: 'auto',
-      parallel_tool_calls: false,
-      ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
+      // Local servers ignore or reject this OpenAI-only option.
+      ...(isLocalLlm() ? {} : { parallel_tool_calls: false }),
+      ...localExtras(),
     });
-    previousResponseId = response.id;
-    const calls = response.output.filter((item) => item.type === 'function_call');
-    if (!calls.length) break;
-    const outputs: ResponseInputItem[] = [];
-    for (const call of calls) {
-      const result = await session.run(call.name, call.arguments);
-      outputs.push({ type: 'function_call_output', call_id: call.call_id, output: JSON.stringify(result) });
+    const message = completion.choices[0]?.message;
+    if (!message) break;
+    const calls = (message.tool_calls ?? []).filter((c) => c.type === 'function');
+    messages.push({ role: 'assistant', content: message.content ? stripThinking(message.content) : null, ...(calls.length ? { tool_calls: calls } : {}) });
+    if (!calls.length) {
+      // The model stopped talking without finishing: give it one push towards the phone, then stop.
+      const nudge = session.phoneNudge();
+      if (!nudge) break;
+      messages.push({ role: 'user', content: nudge });
+      continue;
     }
-    input = outputs;
+    for (const call of calls) {
+      const result = await session.run(call.function.name, call.function.arguments);
+      messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
+    }
   }
 
+  // Numbers and addresses the model saw but did not record are still the author's: collect them.
+  await session.sweep();
+
   const usage = session.usage();
+  const phones = p.phones ?? (p.phone ? [p.phone] : []);
+  const emails = p.emails ?? (p.email ? [p.email] : []);
   await ctx.emit(
     'researcher',
     'enrichment_done',
-    `Enrichment finished for ${p.author.name}: email ${p.email ? `✓ ${p.email.sourceType}` : '✗'}, phone ${p.phone ? `✓ ${p.phone.sourceType}` : '✗'} · ${usage.fetchesUsed}/${config.MAX_FETCHES_PER_AUTHOR} fetches`,
+    `Enrichment finished for ${p.author.name}: ${emails.length ? `✓ ${emails.length} email(s)` : 'email ✗'}, ${phones.length ? `✓ ${phones.length} phone(s) ${phones.map((ph) => ph.value).join(', ')}` : 'phone ✗'} · ${usage.fetchesUsed} fetches, ${usage.searches} searches`,
     {
       level: p.email && p.phone ? 'success' : 'info',
-      data: { author: p.author.name, email: p.email?.value ?? null, phone: p.phone?.value ?? null, ...usage },
+      data: { author: p.author.name, email: p.email?.value ?? null, phone: p.phone?.value ?? null, emails: emails.map((e) => e.value), phones: phones.map((ph) => ph.value), ...usage },
     },
   );
 }

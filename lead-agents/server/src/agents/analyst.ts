@@ -1,6 +1,6 @@
 import { zodResponseFormat } from 'openai/helpers/zod';
 import { z } from 'zod';
-import { llm } from '../lib/llm.js';
+import { llm, localExtras } from '../lib/llm.js';
 import { NATIVE_ENGLISH_COUNTRIES, SERVICE_KEYS, SERVICES } from '../lib/services.js';
 import type { Analysis, Prospect, RunContext } from '../orchestrator/types.js';
 
@@ -73,6 +73,7 @@ export async function analyzeProspect(p: Prospect, ctx: RunContext): Promise<Ana
       { role: 'user', content: JSON.stringify(input, null, 2) },
     ],
     response_format: zodResponseFormat(AnalysisSchema, 'author_analysis'),
+    ...localExtras(),
   });
 
   const parsed = completion.choices[0]?.message.parsed;

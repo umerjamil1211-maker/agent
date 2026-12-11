@@ -149,8 +149,8 @@ export function Dashboard() {
         <div className="flex h-[60px] items-center gap-2.5 border-b border-sidebar-border px-5">
           <span className="grid h-8 w-8 place-items-center rounded-lg bg-brand-500 text-[13px] font-bold text-white">M</span>
           <div className="min-w-0">
-            <div className="truncate text-sm font-semibold">MacWill</div>
-            <div className="truncate text-[11px] text-sidebar-muted">Lead Agents</div>
+            <div className="truncate text-sm font-semibold">Umer Work </div>
+            <div className="truncate text-[11px] text-sidebar-muted">Research Work </div>
           </div>
         </div>
         <nav className="flex-1 space-y-0.5 p-3" aria-label="Main">

@@ -19,8 +19,24 @@ const serperResponse = z.object({
 });
 
 export function searchConfigured(): boolean {
-  if (config.SEARCH_PROVIDER === 'openai') return Boolean(config.OPENAI_API_KEY && config.OPENAI_MODEL);
+  if (config.SEARCH_PROVIDER === 'openai') return Boolean(config.OPENAI_API_KEY && config.OPENAI_MODEL && !config.OPENAI_BASE_URL);
+  if (config.SEARCH_PROVIDER === 'searxng') return Boolean(config.SEARXNG_URL);
   return Boolean(config.SEARCH_API_KEY);
+}
+
+const searxngResponse = z.object({
+  results: z.array(z.object({ title: z.string().default(''), url: z.string(), content: z.string().default('') })).default([]),
+});
+
+/** SearXNG: a free metasearch engine you run yourself (Docker). Needs `json` in its search.formats setting. */
+async function searchSearxng(query: string, max: number): Promise<SearchResult[]> {
+  const url = new URL('/search', config.SEARXNG_URL);
+  url.searchParams.set('q', query);
+  url.searchParams.set('format', 'json');
+  const response = await fetch(url, { signal: AbortSignal.timeout(20_000), headers: { accept: 'application/json' } });
+  if (!response.ok) throw new Error(`SearXNG search failed: HTTP ${response.status}${response.status === 403 ? ' (enable the json format in settings.yml)' : ''}`);
+  const data = searxngResponse.parse(await response.json());
+  return data.results.slice(0, max * 2).map((r) => ({ title: r.title, url: r.url, snippet: r.content.slice(0, 400) }));
 }
 
 /**
@@ -67,6 +83,10 @@ export async function searchWeb(query: string, options: { domain?: string; max?:
 
   if (config.SEARCH_PROVIDER === 'openai') {
     results = await searchOpenAI(query, options.domain, max);
+  } else if (config.SEARCH_PROVIDER === 'searxng') {
+    results = (await searchSearxng(options.domain ? `${query} site:${options.domain}` : query, max)).filter(
+      (r) => !options.domain || hostOf(r.url).endsWith(options.domain.replace(/^www\./, '')),
+    );
   } else if (!config.SEARCH_API_KEY) {
     throw new Error('web search is not configured (set SEARCH_API_KEY)');
   } else if (config.SEARCH_PROVIDER === 'tavily') {
@@ -114,6 +134,8 @@ export async function searchLinkedInIndex(query: string, max = 6): Promise<Searc
       max,
       'You run a web search for public LinkedIn profile pages (linkedin.com/in/...) and list each result, one per line, as "- <page title>: <headline, current position and location as the search result shows them>" with a citation for each. Copy what the result shows; never add details of your own.',
     );
+  } else if (config.SEARCH_PROVIDER === 'searxng') {
+    results = (await searchSearxng(`${query} site:linkedin.com/in`, max)).filter((r) => /linkedin\.com\/in\//.test(r.url));
   } else if (!config.SEARCH_API_KEY) {
     throw new Error('web search is not configured (set SEARCH_API_KEY)');
   } else if (config.SEARCH_PROVIDER === 'tavily') {
@@ -138,6 +160,14 @@ export async function searchLinkedInIndex(query: string, max = 6): Promise<Searc
     results = data.organic.map((r) => ({ title: r.title, url: r.link, snippet: r.snippet.slice(0, 400) }));
   }
   return results.slice(0, max);
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
 }
 
 /** Drop the utm_source=openai tracking parameter and #page= fragments that web search adds to citations. */

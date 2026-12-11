@@ -85,6 +85,12 @@ function PhoneCell({ lead }: { lead: Lead }) {
       <div className="whitespace-nowrap font-mono text-[12.5px] text-ink" title={lead.phoneRaw ? `Printed as: ${lead.phoneRaw}` : undefined}>
         {lead.phone}
       </div>
+      {(lead.phones ?? []).slice(1).map((ph) => (
+        <div key={ph.value} className="whitespace-nowrap font-mono text-[12px] text-ink-soft" title={ph.raw ? `Printed as: ${ph.raw}` : undefined}>
+          {ph.value}
+          {ph.isGeneric && <span className="ml-1 font-sans text-[11px] text-ink-muted">(switchboard)</span>}
+        </div>
+      ))}
       <div className="flex flex-wrap items-center gap-1">
         <SourceBadge type={lead.phoneSourceType} url={lead.phoneSourceUrl} />
         {lead.missingFields.includes('personal_phone') && <Flag>switchboard</Flag>}

@@ -101,6 +101,10 @@ model Lead {
   phoneRaw          String?                              // exactly as printed on the source page
   phoneSourceUrl    String?
   phoneSourceType   ContactSourceType?
+  // Every contact of this author found during enrichment (up to 3 each), primary first:
+  // [{value, raw, sourceUrl, sourceType, isGeneric}] (+ verified for emails)
+  phones            Json               @default("[]")
+  emails            Json               @default("[]")
   isGeneric         Boolean            @default(false)
   domainMismatch    Boolean            @default(false)
   missingFields     String[]           @default([])
@@ -242,4 +246,14 @@ model EmailSend {
 
   @@index([accountId, sentAt])
   @@map("email_sends")
+}
+
+/// Authors enriched with no published email or phone. Skipped by later runs until NO_CONTACT_RETRY_DAYS pass,
+/// so every run does not spend its first minutes on the same dead ends.
+model NoContactAuthor {
+  key       String   @id // orcid:..., openalex:... or name:<normalized name>|<institution>
+  name      String
+  checkedAt DateTime @default(now())
+
+  @@map("no_contact_authors")
 }

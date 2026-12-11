@@ -45,6 +45,31 @@ export async function findDuplicate(p: Prospect, excludeId?: string): Promise<Du
   return null;
 }
 
+/** Every key this author is known by: ORCID, OpenAlex ID, and name + institution. */
+function authorKeys(p: Prospect): string[] {
+  const keys = [`name:${normalizeName(p.author.name)}|${(p.author.institution ?? '').toLowerCase().trim()}`];
+  if (p.author.orcid) keys.push(`orcid:${p.author.orcid}`);
+  if (p.author.openalexId) keys.push(`openalex:${p.author.openalexId}`);
+  return keys;
+}
+
+/** Was this author already enriched without finding any contact, recently enough to skip? */
+export async function recentlyNoContact(p: Prospect): Promise<boolean> {
+  if (config.NO_CONTACT_RETRY_DAYS <= 0) return false;
+  return (await prisma.noContactAuthor.count({ where: { key: { in: authorKeys(p) }, checkedAt: { gte: daysAgo(config.NO_CONTACT_RETRY_DAYS) } } })) > 0;
+}
+
+/** Remember an author with no published contact, so later runs skip them. Never fails the run. */
+export async function rememberNoContact(p: Prospect): Promise<void> {
+  try {
+    for (const key of authorKeys(p)) {
+      await prisma.noContactAuthor.upsert({ where: { key }, create: { key, name: p.author.name }, update: { checkedAt: new Date() } });
+    }
+  } catch {
+    // The skip list is an optimisation: a database hiccup here must not stop the run.
+  }
+}
+
 async function isSuppressed(p: Prospect): Promise<boolean> {
   const or: Prisma.SuppressionWhereInput[] = [];
   if (p.email) {
@@ -93,6 +118,8 @@ function leadData(p: Prospect, decision: QualificationResult, ctx: RunContext): 
     phoneRaw: p.phone?.raw ?? null,
     phoneSourceUrl: p.phone?.sourceUrl ?? null,
     phoneSourceType: p.phone?.sourceType ?? null,
+    phones: (p.phones ?? (p.phone ? [p.phone] : [])).map(({ value, raw, sourceUrl, sourceType, isGeneric }) => ({ value, raw, sourceUrl, sourceType, isGeneric })),
+    emails: (p.emails ?? (p.email ? [p.email] : [])).map(({ value, raw, sourceUrl, sourceType, isGeneric, verified }) => ({ value, raw, sourceUrl, sourceType, isGeneric, verified })),
     isGeneric: Boolean(p.email?.isGeneric || p.phone?.isGeneric),
     domainMismatch: p.email?.domainMismatch ?? false,
     missingFields: decision.missingFields,

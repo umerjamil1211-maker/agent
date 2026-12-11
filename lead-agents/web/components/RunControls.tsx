@@ -214,7 +214,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
               </div>
               <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
                 {source === 'papers'
-                  ? 'OpenAlex, Crossref and PubMed; the LinkedIn agent adds each author’s profile.'
+                  ? 'OpenAlex, Crossref and PubMed, then the open web for contacts. LinkedIn is not used.'
                   : 'The LinkedIn agent searches public profiles for your niche, keeps authors it can tie to a publication record, and the team finds their contacts.'}
               </p>
             </>
@@ -308,7 +308,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
           {mode === 'live' && (
             <p className="mt-2 text-xs leading-relaxed text-ink-muted">
               The run stops by itself after <span className="font-medium text-ink-soft">{maxLeads}</span> qualified leads. Every lead has at least a
-              published email or phone; the researcher still looks for both. Authors with neither are skipped.
+              published email or phone; the researcher hunts for every number of the author (up to 3) and each personal email.
             </p>
           )}
 
