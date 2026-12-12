@@ -1,4 +1,4 @@
-export type AgentKey = 'linkedin' | 'researcher' | 'analyst' | 'qualifier' | 'outreach';
+export type AgentKey = 'linkedin' | 'scout' | 'researcher' | 'phone' | 'analyst' | 'qualifier' | 'outreach';
 export type EventAgent = AgentKey | 'system';
 export type AgentStatus = 'idle' | 'running' | 'waiting' | 'error';
 export type LeadStatus = 'NEW' | 'NEEDS_CONTACT' | 'QUALIFIED' | 'REJECTED' | 'CONTACTED';
@@ -8,6 +8,27 @@ export type DraftStatus = 'GENERATING' | 'PENDING_REVIEW' | 'SENT' | 'REJECTED' 
 export interface Assignment {
   id: string;
   label: string;
+}
+
+/** One action of a sub-agent. */
+export interface WorkerStep {
+  at: string;
+  kind: string;
+  text: string;
+  level: 'info' | 'success' | 'warn' | 'error';
+}
+
+/** A sub-agent: one of several parallel workers of an agent. */
+export interface WorkerState {
+  id: string;
+  name: string;
+  status: 'idle' | 'working';
+  label: string | null;
+  task: string | null;
+  startedAt: string | null;
+  steps: WorkerStep[];
+  found: { emails: number; phones: number };
+  done: number;
 }
 
 export interface AgentState {
@@ -21,6 +42,7 @@ export interface AgentState {
   processed: number;
   errors: number;
   lastError: string | null;
+  workers?: WorkerState[];
   updatedAt: string;
 }
 
@@ -49,6 +71,7 @@ export interface RunStats {
   errors: number;
   target?: number;
   noContact?: number;
+  fastLane?: number;
 }
 
 export interface RunInfo {
@@ -124,6 +147,9 @@ export interface Lead {
   linkedinCheckedAt: string | null;
   phoneOptIn: boolean;
   repliedAt: string | null;
+  whatsappSentAt: string | null;
+  /** Whether this lead may get a WhatsApp message, computed by the API. */
+  whatsapp: WhatsAppEligibility;
   relevantServices: string[];
   fitScore: number | null;
   reasoning: string | null;
@@ -150,7 +176,17 @@ export interface Draft {
   createdAt: string;
   updatedAt: string;
   sentAt: string | null;
-  lead?: { id: string; name: string; institution: string | null; email: string | null; paperTitle: string; isDemo: boolean } | null;
+  lead?: {
+    id: string;
+    name: string;
+    institution: string | null;
+    email: string | null;
+    paperTitle: string;
+    isDemo: boolean;
+    phone?: string | null;
+    whatsappSentAt?: string | null;
+    whatsapp?: WhatsAppEligibility;
+  } | null;
 }
 
 export interface Stats {
@@ -178,15 +214,48 @@ export interface ServerState {
   lastRun: RunInfo | null;
   live: { ready: boolean; missing: string[]; warnings: string[] };
   mailer: boolean;
+  whatsapp?: { enabled: boolean; ready: boolean };
   linkedin?: { enabled: boolean; job: LinkedInJob };
   defaultMode: 'live' | 'demo';
-  defaults: { topics: string[]; countries?: { code: string; name: string }[]; maxLeads: number; sinceDays: number; fitThreshold: number };
+  defaults: { topics: string[]; countries?: { code: string; name: string }[]; maxLeads: number; sinceDays: number; fitThreshold: number; team?: { scouts?: number; researchers: number; phoneHunters: number; analysts: number; writers: number } };
   services: Record<string, string>;
 }
 
 export interface LeadDetail extends Lead {
   drafts: Draft[];
   events: AgentEvent[];
+  whatsappMessages?: { id: string; to: string; status: 'SENT' | 'FAILED'; error: string | null; createdAt: string }[];
+}
+
+export interface WhatsAppEligibility {
+  ok: boolean;
+  reason: string | null;
+  /** Digits with country code, as WhatsApp gets it. */
+  to: string | null;
+}
+
+export type WhatsAppOutcome = { status: 'sent'; to: string; waMessageId: string } | { status: 'skipped'; reason: string } | { status: 'failed'; reason: string };
+
+export interface WhatsAppSettingsInfo {
+  enabled: boolean;
+  configured: boolean;
+  ready: boolean;
+  phoneNumberId: string | null;
+  businessAccountId: string | null;
+  hasToken: boolean;
+  apiVersion: string;
+  templateName: string | null;
+  templateLanguage: string;
+  bodyParams: string[];
+  dailyLimit: number;
+  displayPhone: string | null;
+  verifiedName: string | null;
+  lastTestedAt: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  sentLast24h: number;
+  paramSources: { key: string; label: string }[];
+  recent: { id: string; to: string; status: 'SENT' | 'FAILED'; error: string | null; template: string; createdAt: string; lead: { id: string; name: string } | null }[];
 }
 
 export interface SmtpAccount {

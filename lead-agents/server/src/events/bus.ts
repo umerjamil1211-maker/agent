@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '../lib/db.js';
 import { logger } from '../lib/logger.js';
 
-export type AgentKey = 'linkedin' | 'researcher' | 'analyst' | 'qualifier' | 'outreach';
+export type AgentKey = 'linkedin' | 'scout' | 'researcher' | 'phone' | 'analyst' | 'qualifier' | 'outreach';
 export type EventAgent = AgentKey | 'system';
 export type EventLevel = 'info' | 'success' | 'warn' | 'error';
 

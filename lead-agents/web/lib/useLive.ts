@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useReducer, useRef } from 'react';
-import { api, API_URL } from './api';
+import { api, API_URL, ApiError, auth, redirectToLogin } from './api';
 import type { AgentEvent, AgentState, Draft, Lead, LinkedInJob, RunInfo, ServerState, Stats } from './types';
 
 const MAX_EVENTS = 800;
@@ -154,7 +154,7 @@ export function useLive() {
 
   useEffect(() => {
     void load();
-    const source = new EventSource(`${API_URL}/api/stream`);
+    const source = new EventSource(`${API_URL}/api/stream`, { withCredentials: true });
     let everOpened = false;
     const on = <T,>(name: string, handler: (data: T) => void) =>
       source.addEventListener(name, (e) => handler(JSON.parse((e as MessageEvent<string>).data) as T));
@@ -165,10 +165,17 @@ export function useLive() {
       dispatch({ type: 'connection', value: 'open' });
     };
     source.onerror = () => {
-      dispatch({ type: 'connection', value: source.readyState === EventSource.CLOSED ? 'offline' : 'reconnecting' });
+      const closed = source.readyState === EventSource.CLOSED;
+      dispatch({ type: 'connection', value: closed ? 'offline' : 'reconnecting' });
+      // The stream refuses a signed-out browser; find out whether that is why it closed.
+      if (closed) auth.me().catch((e) => e instanceof ApiError && e.status === 401 && redirectToLogin());
     };
     on<{ agents: AgentState[]; run: RunInfo | null }>('hello', (d) => dispatch({ type: 'hello', agents: d.agents, run: d.run }));
-    on<AgentEvent>('event', (event) => dispatch({ type: 'event', event }));
+    on<AgentEvent>('event', (event) => {
+      dispatch({ type: 'event', event });
+      // WhatsApp switched on or off (here or in another tab): the review queue shows it.
+      if (event.type === 'whatsapp_toggled') refreshServer();
+    });
     on<AgentState>('agent', (agent) => dispatch({ type: 'agent', agent }));
     on<RunInfo>('run', (run) => {
       dispatch({ type: 'run', run });

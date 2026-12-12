@@ -1,12 +1,13 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, CircleAlert, Inbox, LayoutDashboard, Mail, MailCheck, Target, Users, type LucideIcon } from 'lucide-react';
+import { Activity, CircleAlert, Inbox, LayoutDashboard, Mail, MailCheck, MessageCircle, Target, Users, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { API_URL, post } from '@/lib/api';
 import { useLive, type Connection } from '@/lib/useLive';
 import type { Stats } from '@/lib/types';
 import { cn } from '@/lib/utils';
+import { AccountMenu } from './AccountMenu';
 import { ActivityFeed } from './ActivityFeed';
 import { AgentTeam } from './AgentTeam';
 import { EvidenceDrawer } from './EvidenceDrawer';
@@ -14,11 +15,12 @@ import { LeadsPanel } from './LeadsPanel';
 import { ReviewQueue } from './ReviewQueue';
 import { RunControls } from './RunControls';
 import { SmtpSettings } from './SmtpSettings';
+import { WhatsAppSettings } from './WhatsAppSettings';
 import { Badge } from './ui/badge';
 import { Card, CardContent } from './ui/card';
 import { Progress } from './ui/progress';
 
-type View = 'overview' | 'leads' | 'review' | 'activity' | 'smtp';
+type View = 'overview' | 'leads' | 'review' | 'activity' | 'smtp' | 'whatsapp';
 
 const VIEWS: { key: View; label: string; title: string; hint: string; icon: LucideIcon }[] = [
   { key: 'overview', label: 'Overview', title: 'Overview', hint: 'Your agent team and how the current run is going.', icon: LayoutDashboard },
@@ -26,6 +28,7 @@ const VIEWS: { key: View; label: string; title: string; hint: string; icon: Luci
   { key: 'review', label: 'Review queue', title: 'Review queue', hint: 'Nothing is sent until you approve it.', icon: Inbox },
   { key: 'activity', label: 'Activity', title: 'Activity', hint: 'Every step the agents take, as it happens.', icon: Activity },
   { key: 'smtp', label: 'SMTP accounts', title: 'Settings', hint: 'Mailboxes used to send approved emails.', icon: Mail },
+  { key: 'whatsapp', label: 'WhatsApp', title: 'Settings', hint: 'Your WhatsApp Business number, used alongside approved emails.', icon: MessageCircle },
 ];
 
 const CONNECTION: Record<Connection, { label: string; dot: string }> = {
@@ -140,14 +143,25 @@ export function Dashboard() {
       onLinkedInBackfill={linkedinBackfill}
     />
   );
-  const reviewQueue = <ReviewQueue drafts={drafts} streaming={state.streaming} services={services} mailer={state.server?.mailer ?? false} onError={onError} />;
+  const reviewQueue = (
+    <ReviewQueue
+      drafts={drafts}
+      leads={state.leads}
+      streaming={state.streaming}
+      services={services}
+      mailer={state.server?.mailer ?? false}
+      whatsappReady={state.server?.whatsapp?.ready ?? false}
+      onOpenLead={setOpenLead}
+      onError={onError}
+    />
+  );
 
   return (
     <div className="flex min-h-screen">
       {/* Sidebar */}
       <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col bg-sidebar text-sidebar-foreground lg:flex">
         <div className="flex h-[60px] items-center gap-2.5 border-b border-sidebar-border px-5">
-          <span className="grid h-8 w-8 place-items-center rounded-lg bg-brand-500 text-[13px] font-bold text-white">M</span>
+          <span className="grid h-8 w-8 place-items-center rounded-lg bg-primary text-[13px] font-bold text-primary-foreground">M</span>
           <div className="min-w-0">
             <div className="truncate text-sm font-semibold">Umer Work </div>
             <div className="truncate text-[11px] text-sidebar-muted">Research Work </div>
@@ -171,7 +185,7 @@ export function Dashboard() {
                 <v.icon className="h-4 w-4" />
                 <span className="flex-1 text-left">{v.label}</span>
                 {count ? (
-                  <span className={cn('rounded px-1.5 text-[11px] tabular-nums', v.key === 'review' ? 'bg-amber-400/90 text-amber-950' : 'bg-white/10 text-sidebar-foreground')}>
+                  <span className={cn('rounded px-1.5 text-[11px] tabular-nums', v.key === 'review' ? 'bg-amber-400/90 text-amber-950' : 'bg-card/10 text-sidebar-foreground')}>
                     {count}
                   </span>
                 ) : null}
@@ -202,6 +216,7 @@ export function Dashboard() {
                 </Badge>
               )}
               <RunControls server={state.server} run={state.run} connection={state.connection} onError={onError} />
+              <AccountMenu />
             </div>
           </div>
           {/* Navigation on small screens */}
@@ -257,7 +272,7 @@ export function Dashboard() {
                     <h2 id="team" className="text-[15px] font-semibold tracking-[-0.01em]">
                       Agent team
                     </h2>
-                    <p className="mt-0.5 text-[13px] text-muted-foreground">Each author moves left to right: researched, analysed, qualified, then drafted for your review.</p>
+                    <p className="mt-0.5 text-[13px] text-muted-foreground">Each author moves left to right. Sub-agents work in parallel, and each card shows what it is doing right now.</p>
                   </div>
                   {state.lastRun && !state.run && (
                     <span className="text-xs text-muted-foreground">
@@ -282,6 +297,7 @@ export function Dashboard() {
           {view === 'review' && reviewQueue}
           {view === 'activity' && <ActivityFeed events={state.events} />}
           {view === 'smtp' && <SmtpSettings />}
+          {view === 'whatsapp' && <WhatsAppSettings />}
         </main>
       </div>
 
@@ -290,6 +306,7 @@ export function Dashboard() {
         live={openLead ? state.leads[openLead] : undefined}
         services={services}
         runActive={Boolean(state.run)}
+        whatsappReady={state.server?.whatsapp?.ready ?? false}
         onClose={() => setOpenLead(null)}
         onReenrich={reenrich}
         onError={onError}

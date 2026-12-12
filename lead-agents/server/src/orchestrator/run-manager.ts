@@ -3,7 +3,7 @@ import type { Lead, Prisma, Run } from '@prisma/client';
 import { classifyEmailDomain, isGenericEmail } from '../lib/contact.js';
 import { config, liveReadiness } from '../config.js';
 import { demoHandlers, demoSeedFromLead } from '../demo/scenario.js';
-import { resetAgents, setAllAgents, updateAgent } from '../events/agents.js';
+import { AGENT_KEYS, idleWorkers, resetAgents, setAllAgents, updateAgent, workerStep } from '../events/agents.js';
 import { bus, type AgentKey } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
 import { logger } from '../lib/logger.js';
@@ -26,6 +26,9 @@ export interface StartParams {
   sinceDays?: number;
   /** papers = OpenAlex / Crossref / PubMed (default); linkedin = the LinkedIn agent finds the authors. */
   source?: 'papers' | 'linkedin';
+  /** Sub-agents for this run: parallel researchers and phone hunters. */
+  researchers?: number;
+  phoneHunters?: number;
 }
 
 export class RunConflictError extends Error {}
@@ -156,6 +159,8 @@ class RunManager {
       countries: normalizeTargetCountries(params.countries),
       maxLeads: Math.max(1, Math.min(100, params.maxLeads ?? 20)),
       sinceDays: Math.max(7, Math.min(365, params.sinceDays ?? 60)),
+      researchers: Math.max(1, Math.min(10, params.researchers ?? config.RESEARCH_CONCURRENCY)),
+      phoneHunters: Math.max(0, Math.min(10, params.phoneHunters ?? config.PHONE_CONCURRENCY)),
     };
     const source = params.source ?? 'papers';
     if (source === 'linkedin') {
@@ -209,6 +214,9 @@ class RunManager {
       stats,
       emit: async (agent: AgentKey | 'system', type, message, options = {}) => {
         const isDemo = mode === 'DEMO';
+        // A step of one sub-agent: show it on that worker's live card too.
+        const worker = options.data?.worker;
+        if (agent !== 'system' && typeof worker === 'string') workerStep(agent, worker, type, message, options.level);
         await bus.event({
           runId: run.id,
           agent,
@@ -297,7 +305,8 @@ class RunManager {
     );
     this.active = null;
     setAllAgents('idle');
-    for (const key of ['linkedin', 'researcher', 'analyst', 'qualifier', 'outreach'] as const) updateAgent(key, { active: null, queued: [] });
+    idleWorkers();
+    for (const key of AGENT_KEYS) updateAgent(key, { active: null, queued: [] });
     bus.publish({ kind: 'run', payload: { ...serializeRun(run), active: false } });
   }
 
@@ -403,6 +412,8 @@ class RunManager {
           maxLeads: remaining,
           sinceDays: params.sinceDays as number | undefined,
           source: params.source === 'linkedin' ? 'linkedin' : 'papers',
+          researchers: typeof params.researchers === 'number' ? params.researchers : undefined,
+          phoneHunters: typeof params.phoneHunters === 'number' ? params.phoneHunters : undefined,
         },
         { continuesRunId: old.id, startPaused: old.status === 'PAUSED' },
       );

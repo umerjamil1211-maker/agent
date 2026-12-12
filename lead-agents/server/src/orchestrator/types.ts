@@ -58,6 +58,10 @@ export interface Prospect {
     type?: string;
   };
   isBookAuthor: boolean;
+  /** An email printed for this author in the paper's own record (PubMed affiliation), before verification. */
+  harvested?: { email: string; raw: string; sourceUrl: string };
+  /** Set when the Lead scout verified a harvested email: the researcher's email search is skipped. */
+  fastLane?: boolean;
   /** Primary contacts: the best (personal first) of the lists below. */
   email?: EmailFinding;
   phone?: PhoneFinding;
@@ -89,6 +93,8 @@ export interface RunStats {
   target: number;
   /** Authors enriched but skipped because no email or phone was published anywhere. */
   noContact: number;
+  /** Authors whose email was printed in the paper record: no researcher search was needed. */
+  fastLane: number;
 }
 
 export function emptyStats(target = 0): RunStats {
@@ -98,6 +104,7 @@ export function emptyStats(target = 0): RunStats {
     enriched: 0,
     withEmail: 0,
     withPhone: 0,
+    fastLane: 0,
     qualified: 0,
     needsContact: 0,
     rejected: 0,

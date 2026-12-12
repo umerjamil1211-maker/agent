@@ -8,7 +8,7 @@ import { agentStates } from '../events/agents.js';
 import { bus, serializeEvent } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
 import { MailerError, mailerConfigured, sendEmail } from '../lib/mailer.js';
-import { serializeLead, serializeRun } from '../lib/serialize.js';
+import { DRAFT_LEAD_SELECT, serializeDraft, serializeLead, serializeRun } from '../lib/serialize.js';
 import { DEFAULT_TOPICS, SERVICES } from '../lib/services.js';
 import { errorMessage } from '../lib/util.js';
 import { TARGET_COUNTRIES } from '../lib/regions.js';
@@ -22,6 +22,8 @@ import {
   stopLinkedInBackfill,
 } from '../agents/researcher/linkedin.js';
 import { linkedinEnabled } from '../lib/linkedin.js';
+import { getWhatsAppSettings, sendLeadWhatsApp, whatsappConfigured } from '../lib/whatsapp.js';
+import { reportWhatsApp } from './whatsapp.js';
 
 const startBody = z.object({
   mode: z.enum(['live', 'demo']).optional(),
@@ -30,7 +32,11 @@ const startBody = z.object({
   maxLeads: z.number().int().min(1).max(100).optional(),
   sinceDays: z.number().int().min(7).max(365).optional(),
   source: z.enum(['papers', 'linkedin']).optional(),
+  researchers: z.number().int().min(1).max(10).optional(),
+  phoneHunters: z.number().int().min(0).max(10).optional(),
 });
+
+const approveBody = z.object({ whatsapp: z.boolean().optional() });
 
 const leadsQuery = z.object({
   status: z.enum(['NEW', 'NEEDS_CONTACT', 'QUALIFIED', 'REJECTED', 'CONTACTED']).optional(),
@@ -38,7 +44,7 @@ const leadsQuery = z.object({
 });
 
 const eventsQuery = z.object({
-  agent: z.enum(['linkedin', 'researcher', 'analyst', 'qualifier', 'outreach', 'system']).optional(),
+  agent: z.enum(['linkedin', 'scout', 'researcher', 'phone', 'analyst', 'qualifier', 'outreach', 'system']).optional(),
   limit: z.coerce.number().int().min(1).max(1000).default(300),
   before: z.string().regex(/^\d+$/).optional(),
 });
@@ -91,9 +97,17 @@ export async function apiRoutes(app: FastifyInstance) {
       lastRun: lastRun ? serializeRun(lastRun) : null,
       live: readiness,
       mailer: await mailerConfigured(),
+      whatsapp: await getWhatsAppSettings().then((w) => ({ enabled: w.enabled, ready: w.enabled && whatsappConfigured(w) })),
       linkedin: { enabled: linkedinEnabled(), job: linkedinJobState() },
       defaultMode: readiness.ready ? 'live' : 'demo',
-      defaults: { topics: DEFAULT_TOPICS, countries: TARGET_COUNTRIES, maxLeads: 20, sinceDays: 60, fitThreshold: config.FIT_THRESHOLD },
+      defaults: {
+        topics: DEFAULT_TOPICS,
+        countries: TARGET_COUNTRIES,
+        maxLeads: 20,
+        sinceDays: 60,
+        fitThreshold: config.FIT_THRESHOLD,
+        team: { scouts: config.SCOUT_CONCURRENCY, researchers: config.RESEARCH_CONCURRENCY, phoneHunters: config.PHONE_CONCURRENCY, analysts: config.ANALYST_CONCURRENCY, writers: config.OUTREACH_CONCURRENCY },
+      },
       services: SERVICES,
     };
   });
@@ -159,7 +173,13 @@ export async function apiRoutes(app: FastifyInstance) {
     const lead = await prisma.lead.findUnique({ where: { id: request.params.id }, include: { drafts: { orderBy: { createdAt: 'desc' } } } });
     if (!lead) return reply.code(404).send({ error: 'Lead not found' });
     const events = await prisma.agentEvent.findMany({ where: { leadId: lead.id }, orderBy: { id: 'desc' }, take: 50 });
-    return { ...serializeLead(lead), drafts: lead.drafts, events: events.map(serializeEvent) };
+    const whatsappMessages = await prisma.whatsAppMessage.findMany({ where: { leadId: lead.id }, orderBy: { createdAt: 'desc' }, take: 10 });
+    return {
+      ...serializeLead(lead),
+      drafts: lead.drafts,
+      events: events.map(serializeEvent),
+      whatsappMessages: whatsappMessages.map((m) => ({ id: m.id, to: m.to, status: m.status, error: m.error, createdAt: m.createdAt.toISOString() })),
+    };
   });
 
   app.post<{ Params: { id: string } }>('/api/leads/:id/reenrich', async (request, reply) => {
@@ -225,9 +245,9 @@ export async function apiRoutes(app: FastifyInstance) {
       where: status ? { status } : {},
       orderBy: { createdAt: 'desc' },
       take: 200,
-      include: { lead: { select: { id: true, name: true, institution: true, email: true, paperTitle: true, isDemo: true } } },
+      include: { lead: { select: DRAFT_LEAD_SELECT } },
     });
-    return drafts;
+    return drafts.map(serializeDraft);
   });
 
   app.patch<{ Params: { id: string } }>('/api/drafts/:id', async (request, reply) => {
@@ -247,6 +267,7 @@ export async function apiRoutes(app: FastifyInstance) {
 
   app.post<{ Params: { id: string } }>('/api/drafts/:id/approve', async (request, reply) => {
     try {
+      const { whatsapp: wantWhatsApp } = approveBody.parse(request.body ?? {});
       const draft = await prisma.draft.findUnique({ where: { id: request.params.id }, include: { lead: true } });
       if (!draft) return reply.code(404).send({ error: 'Draft not found' });
       if (draft.status !== 'PENDING_REVIEW') return reply.code(409).send({ error: `Draft is ${draft.status}, not pending review` });
@@ -292,7 +313,14 @@ export async function apiRoutes(app: FastifyInstance) {
         message: lead.isDemo ? `Demo: draft to ${lead.name} approved (no email sent)` : `Email to ${lead.name} approved and sent via ${sentWith}`,
         data: { draftId: draft.id, messageId, demo: lead.isDemo, smtpAccount: sentWith },
       });
-      return await publishDraft(draft.id);
+      // WhatsApp goes out after the email, only when it is switched on, the reviewer left it ticked and the
+      // author agreed to WhatsApp. A WhatsApp problem never undoes the email that was just sent.
+      const whatsapp = lead.isDemo
+        ? ({ status: 'skipped', reason: 'Demo lead' } as const)
+        : wantWhatsApp === false
+          ? ({ status: 'skipped', reason: 'Left unticked by the reviewer' } as const)
+          : await reportWhatsApp(lead.id, await sendLeadWhatsApp(updatedLead, draft.id));
+      return { ...(await publishDraft(draft.id)), whatsapp };
     } catch (error) {
       return fail(reply, error);
     }

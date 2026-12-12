@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { load } from 'cheerio';
 import { config } from '../../config.js';
 import { fetcher } from '../../lib/fetcher.js';
-import { daysAgo, errorMessage, hostOf, isoDate, normalizeDoi, normalizeOrcid, normalizeText } from '../../lib/util.js';
+import { emailMatchesAuthor, isGenericEmail } from '../../lib/contact.js';
+import { daysAgo, errorMessage, hostOf, isoDate, normalizeDoi, normalizeName, normalizeOrcid, normalizeText } from '../../lib/util.js';
 import { countryName } from '../../lib/regions.js';
 import type { Prospect, RunContext } from '../../orchestrator/types.js';
 
@@ -294,6 +295,40 @@ export interface PubmedAuthor {
   name: string;
   orcid?: string;
   affiliations: string[];
+  /** Addresses printed in this author's own affiliation lines, lowercase. */
+  emails: string[];
+}
+
+const EMAIL_IN_TEXT = /[a-z0-9][\w.+-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/gi;
+
+export function emailsInText(text: string): string[] {
+  return [...new Set((text.match(EMAIL_IN_TEXT) ?? []).map((e) => e.toLowerCase().replace(/\.+$/, '')))];
+}
+
+/** At most this many authors of one paper become leads straight from its metadata. */
+export const MAX_HARVEST_PER_PAPER = 4;
+
+/**
+ * Authors of a PubMed record whose own affiliation prints an email: each is a lead whose contact
+ * is already known. An address printed under several authors (a shared corresponding address) is
+ * kept only for the author it names; generic mailboxes are left out.
+ */
+export function pubmedContactAuthors(article: PubmedArticle): { author: PubmedAuthor; email: string }[] {
+  const counts = new Map<string, number>();
+  for (const a of article.authors) for (const e of a.emails) counts.set(e, (counts.get(e) ?? 0) + 1);
+  const taken = new Set<string>();
+  const out: { author: PubmedAuthor; email: string }[] = [];
+  for (const author of article.authors) {
+    const email = author.emails.find((e) => {
+      if (taken.has(e) || isGenericEmail(e)) return false;
+      return (counts.get(e) ?? 0) === 1 || emailMatchesAuthor(e, author.name, '');
+    });
+    if (!email) continue;
+    taken.add(email);
+    out.push({ author, email });
+    if (out.length >= MAX_HARVEST_PER_PAPER) break;
+  }
+  return out;
 }
 
 export interface PubmedArticle {
@@ -324,13 +359,15 @@ export function parsePubmedXml(xml: string): PubmedArticle[] {
       const last = author.find('LastName').text().trim();
       if (!last) return;
       const fore = author.find('ForeName').text().trim();
+      const affiliations = author
+        .find('AffiliationInfo > Affiliation')
+        .map((_k, af) => $(af).text().trim())
+        .get();
       authors.push({
         name: [fore, last].filter(Boolean).join(' '),
         orcid: normalizeOrcid(author.find('Identifier[Source="ORCID"]').text()),
-        affiliations: author
-          .find('AffiliationInfo > Affiliation')
-          .map((_k, af) => $(af).text().trim())
-          .get(),
+        affiliations,
+        emails: emailsInText(affiliations.join(' ')),
       });
     });
     articles.push({
@@ -418,14 +455,20 @@ async function fromPubmed(topic: string, params: DiscoveryParams): Promise<Prosp
   const prospects: Prospect[] = [];
 
   for (const article of articles) {
-    const pick = pickPubmedCorresponding(article);
-    if (!pick) continue;
-    const affiliation = pick.author.affiliations[0] ?? '';
+    // Every author whose email is printed in the record is a lead; otherwise the likely corresponding author.
+    const contacts = pubmedContactAuthors(article);
+    const picks: { author: PubmedAuthor; confirmed: boolean; email?: string }[] = contacts.length
+      ? contacts.map((c) => ({ author: c.author, confirmed: true, email: c.email }))
+      : [pickPubmedCorresponding(article)].filter((x): x is { author: PubmedAuthor; confirmed: boolean } => Boolean(x));
+    for (const pick of picks) {
+    const affiliation = pick.author.affiliations.find((af) => !pick.email || af.toLowerCase().includes(pick.email)) ?? pick.author.affiliations[0] ?? '';
     const institution = institutionFromAffiliation(affiliation);
     const ror = affiliation ? await rorForAffiliation(affiliation) : undefined;
     if (params.countries.length && (!ror?.country || !params.countries.includes(ror.country))) continue;
+    const recordUrl = `https://pubmed.ncbi.nlm.nih.gov/${article.pmid}/`;
     prospects.push(
       newProspect({
+        harvested: pick.email ? { email: pick.email, raw: affiliation.slice(0, 300), sourceUrl: recordUrl } : undefined,
         author: {
           name: pick.author.name,
           orcid: pick.author.orcid,
@@ -445,56 +488,85 @@ async function fromPubmed(topic: string, params: DiscoveryParams): Promise<Prosp
           type: 'journal-article',
         },
         isBookAuthor: false,
-        sources: [{ url: `https://pubmed.ncbi.nlm.nih.gov/${article.pmid}/`, type: 'PUBMED', title: article.title }],
+        sources: [{ url: recordUrl, type: 'PUBMED', title: article.title }],
       }),
     );
+    }
   }
   return prospects;
 }
 
 // ---------------------------------------------------------------- orchestration
 
-const SOURCES: { key: Source; label: string; run: (topic: string, p: DiscoveryParams) => Promise<Prospect[]> }[] = [
+export const SOURCES: { key: Source; label: string; run: (topic: string, p: DiscoveryParams) => Promise<Prospect[]> }[] = [
   { key: 'openalex', label: 'OpenAlex', run: fromOpenAlex },
   { key: 'crossref', label: 'Crossref', run: fromCrossref },
   { key: 'pubmed', label: 'PubMed', run: fromPubmed },
 ];
 
+export type DiscoverySource = (typeof SOURCES)[number];
+
+/** One paper + one author, the unit a run never handles twice. */
+export function prospectSeenKey(p: Prospect): string {
+  return `${p.paper.doi ?? p.paper.title.toLowerCase()}|${normalizeName(p.author.name)}`;
+}
+
 /**
- * Search all three sources for one topic. Papers are de-duplicated by DOI across sources
- * (and across topics, via `seenDois`).
+ * One source for one topic: new authors only (de-duplicated by paper + author across sources and
+ * topics via `seen`). A failing source is reported and yields nothing; a stop request propagates.
  */
-export async function discoverTopic(topic: string, params: DiscoveryParams, ctx: RunContext, seenDois: Set<string>): Promise<Prospect[]> {
-  const out: Prospect[] = [];
-  for (const source of SOURCES) {
-    await ctx.control.checkpoint();
-    await ctx.emit('researcher', 'search_started', `Searching ${source.label} for “${topic}”${(params.page ?? 1) > 1 ? ` (page ${params.page})` : ''}`, {
-      data: { source: source.key, topic, sinceDays: params.sinceDays, countries: params.countries },
-    });
-    try {
-      const found = await source.run(topic, params);
-      let added = 0;
-      for (const p of found) {
-        const key = p.paper.doi ?? `${p.paper.title.toLowerCase()}|${p.author.name.toLowerCase()}`;
-        if (seenDois.has(key)) continue;
-        seenDois.add(key);
-        out.push(p);
-        added += 1;
-      }
-      await ctx.emit('researcher', 'search_results', `${source.label}: ${found.length} recent papers, ${added} new authors`, {
+export async function searchSource(
+  source: DiscoverySource,
+  topic: string,
+  params: DiscoveryParams,
+  ctx: RunContext,
+  seen: Set<string>,
+  options: { agent?: 'researcher' | 'scout'; worker?: string } = {},
+): Promise<Prospect[]> {
+  const agent = options.agent ?? 'researcher';
+  const worker = options.worker ? { worker: options.worker } : {};
+  await ctx.control.checkpoint();
+  await ctx.emit(agent, 'search_started', `Searching ${source.label} for “${topic}”${(params.page ?? 1) > 1 ? ` (page ${params.page})` : ''}`, {
+    data: { source: source.key, topic, sinceDays: params.sinceDays, countries: params.countries, ...worker },
+  });
+  try {
+    const found = await source.run(topic, params);
+    const out: Prospect[] = [];
+    for (const p of found) {
+      const key = prospectSeenKey(p);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(p);
+    }
+    const harvested = out.filter((p) => p.harvested).length;
+    await ctx.emit(
+      agent,
+      'search_results',
+      `${source.label}: ${found.length} recent authors, ${out.length} new${harvested ? `, ${harvested} with an email printed in the record` : ''}`,
+      {
         data: {
           source: source.key,
           topic,
-          papers: found.slice(0, 10).map((p) => ({ title: p.paper.title, author: p.author.name, doi: p.paper.doi })),
+          harvested,
+          papers: out.slice(0, 10).map((p) => ({ title: p.paper.title, author: p.author.name, doi: p.paper.doi })),
+          ...worker,
         },
-      });
-    } catch (error) {
-      ctx.stats.errors += 1;
-      await ctx.emit('researcher', 'search_failed', `${source.label} search failed: ${errorMessage(error)}`, {
-        level: 'warn',
-        data: { source: source.key, topic },
-      });
-    }
+      },
+    );
+    return out;
+  } catch (error) {
+    ctx.stats.errors += 1;
+    await ctx.emit(agent, 'search_failed', `${source.label} search failed: ${errorMessage(error)}`, {
+      level: 'warn',
+      data: { source: source.key, topic, ...worker },
+    });
+    return [];
   }
+}
+
+/** Search all three sources for one topic, one after another (used by the LinkedIn and test paths). */
+export async function discoverTopic(topic: string, params: DiscoveryParams, ctx: RunContext, seen: Set<string>): Promise<Prospect[]> {
+  const out: Prospect[] = [];
+  for (const source of SOURCES) out.push(...(await searchSource(source, topic, params, ctx, seen)));
   return out;
 }

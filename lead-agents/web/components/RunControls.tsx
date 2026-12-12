@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { Minus, Plus } from 'lucide-react';
 import { post } from '@/lib/api';
 import type { Connection } from '@/lib/useLive';
 import type { RunInfo, ServerState } from '@/lib/types';
@@ -34,6 +35,8 @@ export function RunControls({ server, run, connection, onError }: Props) {
   const [countries, setCountries] = useState<string[]>(GULF_COUNTRIES.map((c) => c.code));
   const [maxLeads, setMaxLeads] = useState(10);
   const [sinceDays, setSinceDays] = useState(60);
+  const [researchers, setResearchers] = useState(4);
+  const [phoneHunters, setPhoneHunters] = useState(3);
   const [source, setSource] = useState<'papers' | 'linkedin'>('papers');
   const linkedinReady = Boolean(server?.linkedin?.enabled);
   const panel = useRef<HTMLDivElement>(null);
@@ -44,6 +47,10 @@ export function RunControls({ server, run, connection, onError }: Props) {
     setTopics((t) => t || server.defaults.topics.join(', '));
     setMaxLeads(server.defaults.maxLeads);
     setSinceDays(server.defaults.sinceDays);
+    if (server.defaults.team) {
+      setResearchers(server.defaults.team.researchers);
+      setPhoneHunters(server.defaults.team.phoneHunters);
+    }
   }, [server]);
 
   useEffect(() => {
@@ -79,7 +86,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
       countries,
       maxLeads,
       sinceDays,
-      ...(mode === 'live' ? { source } : {}),
+      ...(mode === 'live' ? { source, researchers, phoneHunters } : {}),
     });
 
   const offline = connection === 'offline' || !server;
@@ -153,7 +160,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
       </div>
 
       {open && server && (
-        <div className="absolute right-0 top-11 z-30 w-[380px] animate-fadein rounded-xl bg-white p-4 shadow-pop ring-1 ring-line">
+        <div className="absolute right-0 top-11 z-30 w-[380px] animate-fadein rounded-xl bg-card p-4 shadow-pop ring-1 ring-line">
           <div className="text-sm font-semibold text-ink">Run settings</div>
 
           <div className="mt-3 grid grid-cols-2 gap-1 rounded-lg bg-canvas p-1 ring-1 ring-inset ring-line">
@@ -168,7 +175,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
                   title={disabled ? `Missing: ${server.live.missing.join(', ')}` : undefined}
                   className={cx(
                     'h-8 rounded-md text-[13px] font-medium transition-colors',
-                    mode === m ? 'bg-white text-ink shadow-card ring-1 ring-line' : 'text-ink-muted hover:text-ink',
+                    mode === m ? 'bg-card text-ink shadow-card ring-1 ring-line' : 'text-ink-muted hover:text-ink',
                     disabled && 'cursor-not-allowed opacity-50 hover:text-ink-muted',
                   )}
                 >
@@ -202,7 +209,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
                       title={disabled ? 'Needs web search: set OPENAI_API_KEY (or SEARCH_API_KEY) in server/.env' : undefined}
                       className={cx(
                         'inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-[13px] font-medium transition-colors',
-                        source === s ? 'bg-white text-ink shadow-card ring-1 ring-line' : 'text-ink-muted hover:text-ink',
+                        source === s ? 'bg-card text-ink shadow-card ring-1 ring-line' : 'text-ink-muted hover:text-ink',
                         disabled && 'cursor-not-allowed opacity-50 hover:text-ink-muted',
                       )}
                     >
@@ -306,9 +313,22 @@ export function RunControls({ server, run, connection, onError }: Props) {
           </div>
 
           {mode === 'live' && (
+            <div className="mt-3">
+              <div className="text-xs font-medium text-ink-soft">Sub-agents working in parallel</div>
+              <div className="mt-1.5 grid grid-cols-2 gap-3">
+                <TeamStepper label="Researchers" hint="find emails" value={researchers} min={1} max={10} onChange={setResearchers} />
+                <TeamStepper label="Phone hunters" hint="find phones" value={phoneHunters} min={0} max={10} onChange={setPhoneHunters} />
+              </div>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-ink-muted">
+                More sub-agents find leads faster but send more requests to the model at once. With 0 phone hunters the researchers search phones themselves.
+              </p>
+            </div>
+          )}
+
+          {mode === 'live' && (
             <p className="mt-2 text-xs leading-relaxed text-ink-muted">
               The run stops by itself after <span className="font-medium text-ink-soft">{maxLeads}</span> qualified leads. Every lead has at least a
-              published email or phone; the researcher hunts for every number of the author (up to 3) and each personal email.
+              published email or phone. Every author is searched for a phone number; when none is published the lead goes on with its email.
             </p>
           )}
 
@@ -325,6 +345,40 @@ export function RunControls({ server, run, connection, onError }: Props) {
           </Button>
         </div>
       )}
+    </div>
+  );
+}
+
+function TeamStepper({ label, hint, value, min, max, onChange }: { label: string; hint: string; value: number; min: number; max: number; onChange: (n: number) => void }) {
+  return (
+    <div className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 ring-1 ring-inset ring-line">
+      <div className="min-w-0">
+        <div className="truncate text-[12.5px] font-medium text-ink">{label}</div>
+        <div className="truncate text-[11px] text-ink-muted">{hint}</div>
+      </div>
+      <div className="flex items-center gap-1">
+        <button
+          type="button"
+          aria-label={`Fewer ${label.toLowerCase()}`}
+          disabled={value <= min}
+          onClick={() => onChange(Math.max(min, value - 1))}
+          className="grid h-6 w-6 place-items-center rounded-md text-ink-soft hover:bg-canvas hover:text-ink disabled:opacity-40"
+        >
+          <Minus className="h-3.5 w-3.5" />
+        </button>
+        <span className="w-5 text-center text-[13px] font-semibold tabular-nums text-ink" aria-live="polite">
+          {value}
+        </span>
+        <button
+          type="button"
+          aria-label={`More ${label.toLowerCase()}`}
+          disabled={value >= max}
+          onClick={() => onChange(Math.min(max, value + 1))}
+          className="grid h-6 w-6 place-items-center rounded-md text-ink-soft hover:bg-canvas hover:text-ink disabled:opacity-40"
+        >
+          <Plus className="h-3.5 w-3.5" />
+        </button>
+      </div>
     </div>
   );
 }

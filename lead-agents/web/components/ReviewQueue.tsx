@@ -1,11 +1,14 @@
 'use client';
 
 import { useState } from 'react';
+import { MessageCircle } from 'lucide-react';
+import { toast } from 'sonner';
 import { patch, post } from '@/lib/api';
 import { relative, serviceLabel } from '@/lib/format';
-import type { Draft } from '@/lib/types';
+import type { Draft, Lead, WhatsAppEligibility, WhatsAppOutcome } from '@/lib/types';
 import { IconAlert, IconPencil, IconSend, IconX } from './icons';
 import { Button, Card, cx, Flag, SectionTitle } from './shared';
+import { Switch } from './ui/switch';
 
 function wordsAboveFooter(body: string): number {
   const index = body.lastIndexOf('\n—\n');
@@ -15,7 +18,7 @@ function wordsAboveFooter(body: string): number {
 
 function Typing({ draft, text }: { draft: Draft; text: string }) {
   return (
-    <article className="rounded-xl bg-white p-4 ring-1 ring-brand-200">
+    <article className="min-w-0 rounded-xl bg-card p-4 ring-1 ring-brand-200">
       <div className="flex items-center justify-between gap-3">
         <div className="text-[13px]">
           <span className="font-medium text-ink">{draft.lead?.name ?? 'Author'}</span>
@@ -37,8 +40,77 @@ function Typing({ draft, text }: { draft: Draft; text: string }) {
   );
 }
 
-function PendingDraft({ draft, services, onError }: { draft: Draft; services?: Record<string, string>; onError: (m: string) => void }) {
+/** What WhatsApp will do for this draft, and the reviewer's switch for it. */
+function WhatsAppLine({
+  eligibility,
+  isDemo,
+  checked,
+  onChecked,
+  onOpenLead,
+}: {
+  eligibility: WhatsAppEligibility | undefined;
+  isDemo: boolean;
+  checked: boolean;
+  onChecked: (v: boolean) => void;
+  onOpenLead: () => void;
+}) {
+  if (isDemo || !eligibility) return null;
+  if (eligibility.ok) {
+    return (
+      <label className="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-lg bg-[#25d366]/[0.07] px-3 py-2 ring-1 ring-inset ring-[#25d366]/25">
+        <span className="flex min-w-0 items-center gap-2 text-[12.5px] text-ink-soft">
+          <MessageCircle className="h-4 w-4 shrink-0 text-[#25d366]" />
+          <span className="truncate">
+            Also send on WhatsApp to <span className="font-mono text-ink">+{eligibility.to}</span>
+          </span>
+        </span>
+        <Switch checked={checked} onCheckedChange={onChecked} aria-label="Also send on WhatsApp" />
+      </label>
+    );
+  }
+  const noConsent = Boolean(eligibility.to) && /not agreed/.test(eligibility.reason ?? '');
+  return (
+    <div className="mt-3 flex items-center justify-between gap-3 rounded-lg bg-canvas px-3 py-2 text-[12.5px] text-ink-muted">
+      <span className="flex min-w-0 items-center gap-2">
+        <MessageCircle className="h-4 w-4 shrink-0" />
+        <span className="truncate" title={eligibility.reason ?? undefined}>
+          WhatsApp: email only · {noConsent ? 'no consent from the author yet' : eligibility.reason}
+        </span>
+      </span>
+      {noConsent && (
+        <button type="button" className="shrink-0 font-medium text-brand-700 hover:underline" onClick={onOpenLead}>
+          Record consent
+        </button>
+      )}
+    </div>
+  );
+}
+
+function reportOutcome(name: string, outcome: WhatsAppOutcome | undefined) {
+  if (!outcome) return;
+  if (outcome.status === 'sent') toast.success(`WhatsApp sent to ${name} (+${outcome.to})`);
+  else if (outcome.status === 'failed') toast.error(`Email sent, but WhatsApp failed: ${outcome.reason}`);
+}
+
+function PendingDraft({
+  draft,
+  lead,
+  services,
+  whatsappReady,
+  onOpenLead,
+  onError,
+}: {
+  draft: Draft;
+  lead?: Lead;
+  services?: Record<string, string>;
+  whatsappReady: boolean;
+  onOpenLead: (id: string) => void;
+  onError: (m: string) => void;
+}) {
   const [editing, setEditing] = useState(false);
+  const [sendWhatsApp, setSendWhatsApp] = useState(true);
+  const eligibility = lead?.whatsapp ?? draft.lead?.whatsapp;
+  const willWhatsApp = whatsappReady && Boolean(eligibility?.ok) && sendWhatsApp;
   const [subject, setSubject] = useState(draft.subject);
   const [body, setBody] = useState(draft.body);
   const [busy, setBusy] = useState<null | 'save' | 'approve' | 'reject'>(null);
@@ -59,7 +131,7 @@ function PendingDraft({ draft, services, onError }: { draft: Draft; services?: R
   const blocked = draft.flags.length > 0;
 
   return (
-    <article className={cx('rounded-xl bg-white p-4 ring-1', blocked ? 'ring-amber-200' : 'ring-line')}>
+    <article className={cx('min-w-0 rounded-xl bg-card p-4 ring-1', blocked ? 'ring-amber-200' : 'ring-line')}>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 text-[13px]">
           <div className="flex flex-wrap items-center gap-2">
@@ -113,6 +185,16 @@ function PendingDraft({ draft, services, onError }: { draft: Draft; services?: R
         </ul>
       )}
 
+      {whatsappReady && !editing && (
+        <WhatsAppLine
+          eligibility={eligibility}
+          isDemo={Boolean(draft.lead?.isDemo)}
+          checked={sendWhatsApp}
+          onChecked={setSendWhatsApp}
+          onOpenLead={() => onOpenLead(draft.leadId)}
+        />
+      )}
+
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
         <span className={cx('text-xs tabular-nums', words > 120 ? 'font-medium text-red-700' : 'text-ink-muted')}>{words} / 120 words</span>
         <div className="flex flex-wrap gap-2">
@@ -137,10 +219,15 @@ function PendingDraft({ draft, services, onError }: { draft: Draft; services?: R
                 size="sm"
                 variant="primary"
                 disabled={busy !== null || blocked}
-                title={blocked ? 'Fix the flagged rules first' : 'Send this email now'}
-                onClick={() => run('approve', () => post(`/api/drafts/${draft.id}/approve`))}
+                title={blocked ? 'Fix the flagged rules first' : willWhatsApp ? 'Send this email now, then the WhatsApp message' : 'Send this email now'}
+                onClick={() =>
+                  run('approve', async () => {
+                    const result = await post<{ whatsapp?: WhatsAppOutcome }>(`/api/drafts/${draft.id}/approve`, { whatsapp: willWhatsApp });
+                    reportOutcome(draft.lead?.name ?? 'the author', result?.whatsapp);
+                  })
+                }
               >
-                <IconSend size={13} /> {busy === 'approve' ? 'Sending…' : 'Approve & send'}
+                <IconSend size={13} /> {busy === 'approve' ? 'Sending…' : willWhatsApp ? 'Approve & send both' : 'Approve & send'}
               </Button>
             </>
           )}
@@ -152,13 +239,16 @@ function PendingDraft({ draft, services, onError }: { draft: Draft; services?: R
 
 interface Props {
   drafts: Draft[];
+  leads: Record<string, Lead>;
   streaming: Record<string, string>;
   services?: Record<string, string>;
   mailer: boolean;
+  whatsappReady: boolean;
+  onOpenLead: (id: string) => void;
   onError: (message: string) => void;
 }
 
-export function ReviewQueue({ drafts, streaming, services, mailer, onError }: Props) {
+export function ReviewQueue({ drafts, leads, streaming, services, mailer, whatsappReady, onOpenLead, onError }: Props) {
   const [showHistory, setShowHistory] = useState(false);
   const generating = drafts.filter((d) => d.status === 'GENERATING');
   const pending = drafts.filter((d) => d.status === 'PENDING_REVIEW').sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -172,6 +262,7 @@ export function ReviewQueue({ drafts, streaming, services, mailer, onError }: Pr
           <>
             Nothing is sent automatically. Each draft waits here for a person to approve it.
             {!mailer && ' No SMTP account is set up yet (SMTP accounts page), so only demo drafts can be approved.'}
+            {whatsappReady && ' WhatsApp is on: authors who agreed to it also get the WhatsApp template.'}
           </>
         }
         right={
@@ -180,12 +271,20 @@ export function ReviewQueue({ drafts, streaming, services, mailer, onError }: Pr
           </span>
         }
       />
-      <div className="mt-4 grid items-start gap-3 lg:grid-cols-2">
+      <div className="mt-4 grid min-w-0 grid-cols-1 items-start gap-3 lg:grid-cols-2">
         {generating.map((d) => (
           <Typing key={d.id} draft={d} text={streaming[d.id] ?? ''} />
         ))}
         {pending.map((d) => (
-          <PendingDraft key={`${d.id}-${d.updatedAt}`} draft={d} services={services} onError={onError} />
+          <PendingDraft
+            key={`${d.id}-${d.updatedAt}`}
+            draft={d}
+            lead={leads[d.leadId]}
+            services={services}
+            whatsappReady={whatsappReady}
+            onOpenLead={onOpenLead}
+            onError={onError}
+          />
         ))}
       </div>
       {!generating.length && !pending.length && (

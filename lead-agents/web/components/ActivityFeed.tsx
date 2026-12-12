@@ -6,11 +6,13 @@ import type { AgentEvent, EventAgent } from '@/lib/types';
 import { IconAlert, IconCheck, IconChevron, IconX } from './icons';
 import { Card, cx } from './shared';
 
-const FILTERS: (EventAgent | 'all')[] = ['all', 'linkedin', 'researcher', 'analyst', 'qualifier', 'outreach', 'system'];
+const FILTERS: (EventAgent | 'all')[] = ['all', 'linkedin', 'scout', 'researcher', 'phone', 'analyst', 'qualifier', 'outreach', 'system'];
 const SHORT_LABEL: Record<EventAgent | 'all', string> = {
   all: 'All',
   linkedin: 'LinkedIn',
+  scout: 'Scout',
   researcher: 'Researcher',
+  phone: 'Phone',
   analyst: 'Analyst',
   qualifier: 'CRM',
   outreach: 'Outreach',
@@ -44,7 +46,7 @@ function DetailValue({ value }: { value: unknown }) {
     return (
       <ul className="space-y-1">
         {value.slice(0, 8).map((v, i) => (
-          <li key={i} className="rounded bg-white px-2 py-1 ring-1 ring-line">
+          <li key={i} className="rounded bg-card px-2 py-1 ring-1 ring-line">
             {typeof v === 'object' && v
               ? Object.entries(v as Record<string, unknown>).map(([k, val]) => (
                   <div key={k} className="flex gap-2">
@@ -130,12 +132,12 @@ export function ActivityFeed({ events }: { events: AgentEvent[] }) {
               onClick={() => setFilter(f)}
               className={cx(
                 'inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors',
-                filter === f ? 'bg-ink text-white' : 'text-ink-soft hover:bg-canvas hover:text-ink',
+                filter === f ? 'bg-foreground text-background' : 'text-ink-soft hover:bg-canvas hover:text-ink',
               )}
             >
               {f !== 'all' && <span className={cx('h-1.5 w-1.5 rounded-full', AGENT_TONE[f].dot)} />}
               {SHORT_LABEL[f]}
-              {f !== 'all' && counts[f] ? <span className={cx('tabular-nums', filter === f ? 'text-white/70' : 'text-ink-muted')}>{counts[f]}</span> : null}
+              {f !== 'all' && counts[f] ? <span className={cx('tabular-nums', filter === f ? 'text-background/70' : 'text-ink-muted')}>{counts[f]}</span> : null}
             </button>
           ))}
         </div>

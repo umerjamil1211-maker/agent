@@ -3,7 +3,7 @@ import { config } from '../config.js';
 import { bus } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
 import { llm, localExtras, stripThinking } from '../lib/llm.js';
-import { serializeDraft } from '../lib/serialize.js';
+import { DRAFT_LEAD_SELECT, serializeDraft } from '../lib/serialize.js';
 import { SERVICES, type ServiceKey } from '../lib/services.js';
 import type { RunContext } from '../orchestrator/types.js';
 import { checkDraft, draftFooter, MAX_BODY_WORDS, parseDraftOutput } from './draft-rules.js';
@@ -39,10 +39,12 @@ function brief(lead: Lead, services: ServiceKey[]) {
 async function publishDraft(draftId: string) {
   const draft = await prisma.draft.findUnique({
     where: { id: draftId },
-    include: { lead: { select: { id: true, name: true, institution: true, email: true, paperTitle: true, isDemo: true } } },
+    include: { lead: { select: DRAFT_LEAD_SELECT } },
   });
-  if (draft) bus.publish({ kind: 'draft', payload: serializeDraft(draft) });
-  return draft;
+  if (!draft) return null;
+  const payload = serializeDraft(draft);
+  bus.publish({ kind: 'draft', payload });
+  return payload;
 }
 
 /** Agent 4: stream a draft for a QUALIFIED lead. The draft waits for human review. */

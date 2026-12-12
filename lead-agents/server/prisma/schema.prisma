@@ -120,6 +120,7 @@ model Lead {
   // Phone / WhatsApp outreach needs explicit consent; a listed number is not consent.
   phoneOptIn        Boolean            @default(false)
   repliedAt         DateTime?
+  whatsappSentAt    DateTime?          // last WhatsApp template message accepted by Meta
 
   // Analyst output
   relevantServices  String[]           @default([])
@@ -136,6 +137,7 @@ model Lead {
   updatedAt         DateTime           @updatedAt
 
   drafts            Draft[]
+  whatsappMessages  WhatsAppMessage[]
 
   @@index([email])
   @@index([phone])
@@ -256,4 +258,77 @@ model NoContactAuthor {
   checkedAt DateTime @default(now())
 
   @@map("no_contact_authors")
+}
+
+/// People who may sign in to the dashboard. Created with `pnpm --filter @macwill/lead-server user:create`
+/// or, on first start, from ADMIN_EMAIL / ADMIN_PASSWORD.
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  name         String?
+  // scrypt$<N>$<r>$<p>$<salt b64>$<hash b64>
+  passwordHash String
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  sessions     Session[]
+
+  @@map("users")
+}
+
+/// A signed-in browser. The cookie carries a random token; only its SHA-256 is stored here,
+/// so a leaked database row cannot be replayed as a cookie.
+model Session {
+  id         String   @id // sha256(token), hex
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt  DateTime
+  userAgent  String?
+  ip         String?
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+// WhatsApp Business (Meta Cloud API). One row, id "default". Business-initiated messages must use a
+// template approved in WhatsApp Manager, and go only to authors who opted in or replied.
+model WhatsAppSettings {
+  id                String    @id @default("default")
+  enabled           Boolean   @default(false)
+  phoneNumberId     String?
+  businessAccountId String?
+  accessTokenEnc    String?   // AES-256-GCM, see src/lib/secret.ts
+  apiVersion        String    @default("v21.0")
+  templateName      String?
+  templateLanguage  String    @default("en")
+  bodyParams        String[]  @default(["firstName", "paperTitle"])
+  dailyLimit        Int       @default(250)
+  displayPhone      String?
+  verifiedName      String?
+  lastTestedAt      DateTime?
+  lastError         String?
+  lastErrorAt       DateTime?
+  updatedAt         DateTime  @updatedAt
+
+  @@map("whatsapp_settings")
+}
+
+model WhatsAppMessage {
+  id          String   @id @default(cuid())
+  leadId      String?
+  lead        Lead?    @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  draftId     String?
+  to          String
+  template    String
+  waMessageId String?
+  status      String   // SENT | FAILED
+  error       String?
+  createdAt   DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([leadId])
+  @@map("whatsapp_messages")
 }

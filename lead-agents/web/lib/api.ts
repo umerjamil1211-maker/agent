@@ -21,17 +21,51 @@ export class ApiError extends Error {
   }
 }
 
+/** Sent with every request; the API refuses state-changing requests without it (CSRF guard). */
+const CLIENT_HEADERS = { 'x-requested-with': 'lead-agents' };
+
+/** Send the browser to the sign-in page, coming back here afterwards. */
+export function redirectToLogin() {
+  if (typeof window === 'undefined' || window.location.pathname === '/login') return;
+  const next = window.location.pathname + window.location.search + window.location.hash;
+  window.location.replace(`/login?next=${encodeURIComponent(next)}`);
+}
+
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(`${API_URL}${path}`, {
     ...init,
-    headers: { ...(init.body ? { 'content-type': 'application/json' } : {}), ...init.headers },
+    credentials: 'include',
+    headers: { ...CLIENT_HEADERS, ...(init.body ? { 'content-type': 'application/json' } : {}), ...init.headers },
     cache: 'no-store',
   });
   const text = await response.text();
-  const data = text ? JSON.parse(text) : null;
-  if (!response.ok) throw new ApiError((data && typeof data.error === 'string' && data.error) || `Request failed (${response.status})`, response.status);
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    /* not JSON */
+  }
+  // Signed out, or the session expired: everything else on the page is stale too.
+  if (response.status === 401 && !path.startsWith('/api/auth/')) redirectToLogin();
+  if (!response.ok) {
+    const message = data && typeof data === 'object' && 'error' in data && typeof data.error === 'string' ? data.error : `Request failed (${response.status})`;
+    throw new ApiError(message, response.status);
+  }
   return data as T;
 }
+
+export interface SessionUser {
+  id: string;
+  email: string;
+  name: string | null;
+}
+
+export const auth = {
+  me: () => api<{ user: SessionUser }>('/api/auth/me'),
+  login: (email: string, password: string, remember: boolean) =>
+    api<{ user: SessionUser; expiresAt: string }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password, remember }) }),
+  logout: () => api<{ ok: true }>('/api/auth/logout', { method: 'POST' }),
+};
 
 export const post = <T>(path: string, body?: unknown) => api<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
 export const patch = <T>(path: string, body: unknown) => api<T>(path, { method: 'PATCH', body: JSON.stringify(body) });

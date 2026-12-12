@@ -107,12 +107,59 @@ const TOOLS: ChatCompletionTool[] = [
   }),
 ];
 
+/** The Phone hunter works only with phone sources: no article page, PubMed or ORCID (they never list phones). */
+const PHONE_TOOL_NAMES = new Set<ToolName>(['get_clinical_trials_contacts', 'search_web', 'fetch_page', 'fetch_page_rendered', 'record_contact', 'finish']);
+const PHONE_TOOLS = TOOLS.filter((t) => t.type === 'function' && PHONE_TOOL_NAMES.has(t.function.name as ToolName));
+
+/**
+ * contact: the researcher finds the email (and any phone on the same pages), then hands the author to the
+ *          Phone hunter, so it can start on the next author sooner.
+ * phone:   the Phone hunter: a dedicated phone search for an author who has an email but no phone.
+ * full:    one agent does both (when the Phone hunter is turned off).
+ */
+export type EnrichMode = 'contact' | 'phone' | 'full';
+
+const HARD_RULES = `Hard rules:
+- Record ONLY a value that a tool returned for that exact page URL. Never guess, never build first.last@domain, never use anything you remember.
+- Search results and their snippets are NOT sources. If a snippet shows a contact, fetch_page that result URL first, then record the value from the fetched page.
+- The contact must belong to THIS author (name in the address, printed next to the author's name, in the author's correspondence line, or on the author's own profile page). Co-authors' contacts are not acceptable.
+- Never record fax numbers.
+- When done, call finish.`;
+
+const CONTACT_PROMPT = `You are a Lead researcher sub-agent for MacWill Publishers. Several researchers work in parallel, one author each, and a separate Phone hunter agent takes over every author you hand on. Your job: find this author's published EMAIL fast, and record every phone number you see on the way.
+
+Plan:
+1. get_article_page (the DOI landing page): the "corresponding author" / "correspondence" line, often with the email and sometimes a Tel.
+2. get_pubmed_affiliation: affiliation text often ends with "Electronic address: ...".
+3. get_orcid_public: ONLY while no email is recorded yet.
+4. Still no email: search_web for the author's faculty profile (domain = institution domain), fetch_page it.
+Record EVERY phone printed for the author on any page you read (record_contact kind=phone): a number is never left behind.
+As soon as a personal email is recorded, call finish: the Phone hunter searches the phone next.
+If NO email can be found at all, the phone is the only way this author becomes a lead, so you MUST hunt it yourself before finishing: get_clinical_trials_contacts(name) for medicine / health / life sciences, then search_web on the open web (domain = null) for "<name> <institution> phone", "<name> CV pdf", "Dr <name> clinic", and fetch the best results.
+At most 2 searches may be restricted to the institution domain. Use fetch_page_rendered only when fetch_page returned no contacts and jsHeavy=true. If a site is unreachable, do not retry it.
+
+${HARD_RULES}`;
+
+const PHONE_PROMPT = `You are a Phone hunter sub-agent for MacWill Publishers. The researcher already found this author's email; your ONLY job is the author's PHONE NUMBER. Searching for it is mandatory: you may not finish before you have really tried the sources below. If after that no number is published anywhere, that is fine: say so in finish.
+
+Collect every number printed for THIS author: office, direct line, mobile, extension, clinic / hospital line, up to 3 (record_contact kind=phone, one call per number). A switchboard or department number printed next to the author's name is worth recording (it is flagged generic), but keep looking for a personal one.
+
+Search in this order:
+1. get_clinical_trials_contacts(name): trial records print investigators' phones (very often the only public phone of a clinician or health researcher). Always try it.
+2. The author's own profile: search_web("<name> <institution> profile", domain = institution domain), fetch_page the profile (FACULTY_PAGE). Gulf university profiles often list phone and extension.
+3. The open web (domain = null): "<name> <institution> phone", "<name> <city> doctor", "Dr <name> clinic contact", "<name> CV pdf", "<name> conference speaker". Fetch hospital / clinic doctor profiles, CVs, speaker pages (WEB_PAGE).
+4. Department directory (DEPT_DIRECTORY) or lab page (LAB_PAGE) from the links a fetched page returned.
+At most 2 searches may be restricted to the institution domain; use the rest on the open web. Use fetch_page_rendered only when fetch_page returned no contacts and jsHeavy=true. If a site is unreachable, do not retry it. Pages listed in alreadyRead were read by the researcher: skip them.
+
+${HARD_RULES}`;
+
 const SYSTEM_PROMPT = `You are the Lead researcher for MacWill Publishers. You find EVERY published contact of one academic author: their phone numbers (most important, they are usually missing) and their email addresses.
 
 What to collect:
 - PHONES: every number printed for THIS author: office, direct line, mobile, extension, clinic / hospital line. Record each distinct number with its own record_contact call, up to 3. A switchboard or department number printed next to the author's name is still worth recording (it is flagged as generic), but keep looking for a personal one.
 - EMAILS: the personal address (prefer it over info@ / office@), plus any other personal address of the author, up to 3.
 - When a page lists several numbers for the author (e.g. "Tel ... / Mobile ... / Ext ..."), record ALL of them, not just the first.
+- Searching for the phone is MANDATORY for every author. If no number is published anywhere, that is fine, but you must have tried the phone sources below first.
 
 Plan (an email is usually found in steps 1-3; the phone almost never is, so budget for it):
 1. get_article_page (the DOI landing page): the "corresponding author" / "correspondence" line; it sometimes carries a Tel.
@@ -142,14 +189,21 @@ export class EnrichmentSession {
   private domainSearches = 0;
   private triedTrials = false;
   private openSearches = 0;
-  private nudged = false;
+  private nudges = 0;
   private jsHeavyNoContacts = new Set<string>();
   finished = false;
+
+  readonly agent: 'researcher' | 'phone';
 
   constructor(
     private readonly p: Prospect,
     private readonly ctx: RunContext,
-  ) {}
+    readonly mode: EnrichMode = 'full',
+    /** The sub-agent running this session: its live card shows every step. */
+    readonly worker?: string,
+  ) {
+    this.agent = mode === 'phone' ? 'phone' : 'researcher';
+  }
 
   get phoneMissing(): boolean {
     return !this.p.phone || this.p.phone.isGeneric;
@@ -160,15 +214,24 @@ export class EnrichmentSession {
    * lead, so the phone is worth the time. An author with no contact at all gets the normal budget.
    */
   private get phoneHunt(): boolean {
-    return this.phoneMissing && Boolean(this.p.email);
+    if (!this.phoneMissing) return false;
+    // With a Phone hunter, the researcher hunts the phone only for an author with no email: it is their only contact.
+    return this.mode === 'contact' ? !this.p.email : Boolean(this.p.email);
   }
 
   private get fetchBudget(): number {
+    if (this.mode === 'phone') return config.MAX_PHONE_FETCHES + 3;
     return config.MAX_FETCHES_PER_AUTHOR + (this.phoneHunt ? config.MAX_PHONE_FETCHES : 0);
   }
 
   private get searchBudget(): number {
+    if (this.mode === 'phone') return 5;
     return 4 + (this.phoneHunt ? 2 : 0);
+  }
+
+  /** Researcher (contact mode): a personal email is recorded, so the Phone hunter can take this author. */
+  handoffReady(): boolean {
+    return this.mode === 'contact' && Boolean(this.p.email && !this.p.email.isGeneric);
   }
 
   get fetchesLeft(): number {
@@ -184,19 +247,25 @@ export class EnrichmentSession {
    * Given at most once: it turns an early finish into one more phone attempt.
    */
   phoneNudge(): string | null {
-    if (this.nudged || !this.phoneMissing || this.fetchesLeft <= 0) return null;
+    if (!this.phoneMissing || this.fetchesLeft <= 0) return null;
+    // The Phone hunter is held to its search twice; the researcher once, and only when the phone is the author's only way in.
+    if (this.nudges >= (this.mode === 'phone' ? 2 : 1)) return null;
+    if (this.mode === 'contact' && this.p.email) return null;
     const steps: string[] = [];
     if (!this.triedTrials) steps.push('call get_clinical_trials_contacts with the author’s name');
-    if (this.openSearches === 0 && searchConfigured() && this.searches < this.searchBudget) {
+    const canSearch = searchConfigured() && this.searches < this.searchBudget;
+    if (this.openSearches === 0 && canSearch) {
       steps.push(`search_web on the open web (domain = null) for “${this.p.author.name}${this.p.author.institution ? ` ${this.p.author.institution}` : ''} phone” and fetch the best result`);
+    } else if (this.mode === 'phone' && this.searches < 2 && canSearch) {
+      steps.push(`search_web for the author’s own profile or CV (“${this.p.author.name} CV pdf” or “Dr ${this.p.author.name} clinic”) and fetch the best result`);
     }
     if (!steps.length) return null;
-    this.nudged = true;
+    this.nudges += 1;
     return `No personal phone recorded yet and ${this.fetchesLeft} fetches are left. Before finishing: ${steps.join('; then ')}. Record every number of the author you find, then call finish.`;
   }
 
-  private emit(type: string, message: string, data?: Record<string, unknown>, level: 'info' | 'success' | 'warn' | 'error' = 'info') {
-    return this.ctx.emit('researcher', type, message, { data: { author: this.p.author.name, ...data }, level });
+  emit(type: string, message: string, data?: Record<string, unknown>, level: 'info' | 'success' | 'warn' | 'error' = 'info') {
+    return this.ctx.emit(this.agent, type, message, { data: { author: this.p.author.name, ...(this.worker ? { worker: this.worker } : {}), ...data }, level });
   }
 
   private takeFetch(): string | null {
@@ -263,6 +332,7 @@ export class EnrichmentSession {
   async run(name: string, rawArgs: string): Promise<unknown> {
     await this.ctx.control.checkpoint();
     if (!(name in ARGS)) return { ok: false, error: `unknown tool ${name}` };
+    if (this.mode === 'phone' && !PHONE_TOOL_NAMES.has(name as ToolName)) return { ok: false, error: `${name} is not a phone source: use the phone tools` };
     const parsed = ARGS[name as ToolName].safeParse(safeJson(rawArgs));
     if (!parsed.success) return { ok: false, error: `invalid arguments: ${parsed.error.issues.map((i) => i.message).join('; ')}` };
     try {
@@ -286,7 +356,7 @@ export class EnrichmentSession {
         case 'finish': {
           const nudge = this.phoneNudge();
           if (nudge) {
-            await this.emit('phone_hunt', `Finish refused: phone still missing, trying more phone sources for ${this.p.author.name}`, { nudge });
+            await this.emit('phone_hunt', `Not done yet: phone still missing, trying more phone sources for ${this.p.author.name}`, { nudge });
             return { ok: false, error: nudge };
           }
           this.finished = true;
@@ -666,50 +736,66 @@ export function compactHistory(messages: ChatCompletionMessageParam[]): void {
   }
 }
 
-/** Agent 1, step B: find the author's published email and phone. */
-export async function enrichProspect(p: Prospect, ctx: RunContext): Promise<void> {
+export interface EnrichOptions {
+  mode?: EnrichMode;
+  /** The sub-agent doing the work (its card shows every step). */
+  worker?: string;
+}
+
+/**
+ * Agent 1, step B (contact / full mode): find the author's published email and phone.
+ * Phone hunter (phone mode): a dedicated, mandatory search for the phone of an author who has an email.
+ */
+export async function enrichProspect(p: Prospect, ctx: RunContext, options: EnrichOptions = {}): Promise<void> {
+  const mode = options.mode ?? 'full';
   const { client, model } = llm();
-  const session = new EnrichmentSession(p, ctx);
+  const session = new EnrichmentSession(p, ctx, mode, options.worker);
   const brief = {
     author: p.author.name,
     institution: p.author.institution ?? null,
     institutionDomain: p.author.institutionDomain ?? null,
     country: p.author.country ?? null,
-    orcid: p.author.orcid ?? null,
-    correspondingAuthorConfirmed: p.author.correspondingConfirmed,
+    ...(mode === 'phone' ? {} : { orcid: p.author.orcid ?? null, correspondingAuthorConfirmed: p.author.correspondingConfirmed }),
     paper: { title: p.paper.title, doi: p.paper.doi ?? null, pmid: p.paper.pmid ?? null, journal: p.paper.journal ?? null },
     alreadyRecorded: {
       emails: (p.emails ?? (p.email ? [p.email] : [])).map((e) => e.value),
       phones: (p.phones ?? (p.phone ? [p.phone] : [])).map((ph) => ph.value),
     },
-    fetchBudget: config.MAX_FETCHES_PER_AUTHOR,
-    extraFetchesWhilePhoneMissing: config.MAX_PHONE_FETCHES,
+    ...(mode === 'phone'
+      ? { alreadyRead: p.sources.map((s) => s.url).slice(0, 15), fetchBudget: config.MAX_PHONE_FETCHES + 3 }
+      : { fetchBudget: config.MAX_FETCHES_PER_AUTHOR, extraFetchesWhilePhoneMissing: config.MAX_PHONE_FETCHES }),
     webSearchAvailable: searchConfigured(),
   };
+  const prompt = mode === 'phone' ? PHONE_PROMPT : mode === 'contact' ? CONTACT_PROMPT : SYSTEM_PROMPT;
+  const ask =
+    mode === 'phone'
+      ? 'Find this author’s phone number. The search is mandatory; a number that is not published anywhere is an acceptable result.'
+      : mode === 'contact'
+        ? 'Find this author’s published email (and record any phone you see on the way):'
+        : 'Find every published phone number and email of this author (phones matter most):';
   const messages: ChatCompletionMessageParam[] = [
-    { role: 'system', content: SYSTEM_PROMPT },
-    { role: 'user', content: `Find every published phone number and email of this author (phones matter most):
-${JSON.stringify(brief, null, 2)}` },
+    { role: 'system', content: prompt },
+    { role: 'user', content: `${ask}\n${JSON.stringify(brief, null, 2)}` },
   ];
 
-  const deadline = Date.now() + config.ENRICH_MAX_SECONDS * 1000;
+  if (mode === 'phone') await session.emit('phone_hunt_started', `Phone hunt started for ${p.author.name}`, { email: p.email?.value ?? null });
+
+  const seconds = mode === 'phone' ? config.PHONE_MAX_SECONDS : config.ENRICH_MAX_SECONDS;
+  const deadline = Date.now() + seconds * 1000;
   for (let turn = 0; turn < 22; turn++) {
     await ctx.control.checkpoint();
-    if (session.complete() || session.finished) break;
+    if (session.complete() || session.finished || session.handoffReady()) break;
     // Other authors enriched in parallel already met the run's target: no point going on.
     if (ctx.target?.reached) break;
     if (Date.now() > deadline) {
-      await ctx.emit('researcher', 'enrichment_timeout', `Time limit (${config.ENRICH_MAX_SECONDS}s) reached for ${p.author.name}: keeping what was found and moving on`, {
-        level: 'warn',
-        data: { author: p.author.name },
-      });
+      await session.emit('enrichment_timeout', `Time limit (${seconds}s) reached for ${p.author.name}: keeping what was found and moving on`, {}, 'warn');
       break;
     }
     compactHistory(messages);
     const completion = await client.chat.completions.create({
       model,
       messages,
-      tools: TOOLS,
+      tools: mode === 'phone' ? PHONE_TOOLS : TOOLS,
       tool_choice: 'auto',
       // Local servers ignore or reject this OpenAI-only option.
       ...(isLocalLlm() ? {} : { parallel_tool_calls: false }),
@@ -720,7 +806,7 @@ ${JSON.stringify(brief, null, 2)}` },
     const calls = (message.tool_calls ?? []).filter((c) => c.type === 'function');
     messages.push({ role: 'assistant', content: message.content ? stripThinking(message.content) : null, ...(calls.length ? { tool_calls: calls } : {}) });
     if (!calls.length) {
-      // The model stopped talking without finishing: give it one push towards the phone, then stop.
+      // The model stopped talking without finishing: push it towards the phone, then stop.
       const nudge = session.phoneNudge();
       if (!nudge) break;
       messages.push({ role: 'user', content: nudge });
@@ -738,13 +824,22 @@ ${JSON.stringify(brief, null, 2)}` },
   const usage = session.usage();
   const phones = p.phones ?? (p.phone ? [p.phone] : []);
   const emails = p.emails ?? (p.email ? [p.email] : []);
-  await ctx.emit(
-    'researcher',
+  if (mode === 'phone') {
+    const personal = phones.some((ph) => !ph.isGeneric);
+    await session.emit(
+      'phone_hunt_done',
+      phones.length
+        ? `Phone hunt done for ${p.author.name}: ${phones.map((ph) => `${ph.value}${ph.isGeneric ? ' (generic)' : ''}`).join(', ')} · ${usage.searches} searches, ${usage.fetchesUsed} pages`
+        : `No published phone for ${p.author.name} after ${usage.searches} searches and ${usage.fetchesUsed} pages: the lead goes on with its email`,
+      { phone: p.phone?.value ?? null, phones: phones.map((ph) => ph.value), found: phones.length > 0, ...usage },
+      personal ? 'success' : 'info',
+    );
+    return;
+  }
+  await session.emit(
     'enrichment_done',
-    `Enrichment finished for ${p.author.name}: ${emails.length ? `✓ ${emails.length} email(s)` : 'email ✗'}, ${phones.length ? `✓ ${phones.length} phone(s) ${phones.map((ph) => ph.value).join(', ')}` : 'phone ✗'} · ${usage.fetchesUsed} fetches, ${usage.searches} searches`,
-    {
-      level: p.email && p.phone ? 'success' : 'info',
-      data: { author: p.author.name, email: p.email?.value ?? null, phone: p.phone?.value ?? null, emails: emails.map((e) => e.value), phones: phones.map((ph) => ph.value), ...usage },
-    },
+    `Enrichment finished for ${p.author.name}: ${emails.length ? `✓ ${emails.length} email(s)` : 'email ✗'}, ${phones.length ? `✓ ${phones.length} phone(s) ${phones.map((ph) => ph.value).join(', ')}` : 'phone ✗'} · ${usage.fetchesUsed} fetches, ${usage.searches} searches${mode === 'contact' && emails.length && !phones.some((ph) => !ph.isGeneric) ? ' · handed to the Phone hunter' : ''}`,
+    { email: p.email?.value ?? null, phone: p.phone?.value ?? null, emails: emails.map((e) => e.value), phones: phones.map((ph) => ph.value), ...usage },
+    p.email && p.phone ? 'success' : 'info',
   );
 }

@@ -1,11 +1,14 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { MessageCircle } from 'lucide-react';
+import { toast } from 'sonner';
 import { api, post } from '@/lib/api';
-import { clockTime, DISCOVERY_LABEL, hostPath, MISSING_LABEL, serviceLabel, shortDate, SOURCE_LABEL } from '@/lib/format';
+import { clockTime, DISCOVERY_LABEL, hostPath, MISSING_LABEL, relative, serviceLabel, shortDate, SOURCE_LABEL } from '@/lib/format';
 import type { ContactEntry, Lead, LeadDetail } from '@/lib/types';
 import { IconCheck, IconExternal, IconLinkedIn, IconMail, IconPhone, IconRefresh, IconShield, IconX } from './icons';
 import { Button, cx, FitScore, Flag, LeadStatusBadge } from './shared';
+import { Switch } from './ui/switch';
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -94,17 +97,114 @@ function MoreContacts({ entries, mono = false }: { entries: ContactEntry[]; mono
   );
 }
 
+/** Consent for WhatsApp, what will happen, and a manual send for authors who agreed after the email. */
+function WhatsAppPanel({
+  lead,
+  history,
+  whatsappReady,
+  onError,
+}: {
+  lead: Lead;
+  history: NonNullable<LeadDetail['whatsappMessages']>;
+  whatsappReady: boolean;
+  onError: (message: string) => void;
+}) {
+  const [busy, setBusy] = useState<null | 'consent' | 'send'>(null);
+  const eligibility = lead.whatsapp;
+  const canSend = whatsappReady && eligibility?.ok && (lead.status === 'QUALIFIED' || lead.status === 'CONTACTED');
+
+  const act = async (kind: 'consent' | 'send', fn: () => Promise<void>) => {
+    setBusy(kind);
+    try {
+      await fn();
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="space-y-2.5 rounded-lg bg-canvas px-3 py-3 text-[12.5px] leading-relaxed text-ink-soft">
+      <div className="flex items-start gap-3">
+        <IconShield size={15} className="mt-0.5 shrink-0 text-ink-muted" />
+        <div className="min-w-0 flex-1">
+          <label className="flex items-center justify-between gap-3">
+            <span className="font-medium text-ink">Agreed to WhatsApp</span>
+            <Switch
+              checked={lead.phoneOptIn}
+              disabled={busy !== null || lead.isDemo || !lead.phone}
+              aria-label="Author agreed to be contacted on WhatsApp"
+              onCheckedChange={(agreed) => act('consent', async () => void (await post(`/api/leads/${lead.id}/whatsapp-consent`, { agreed })))}
+            />
+          </label>
+          <p className="mt-1 text-ink-muted">
+            {!lead.phone
+              ? 'No phone number, so email only.'
+              : lead.repliedAt
+                ? `The author replied by email (${shortDate(lead.repliedAt)}), so WhatsApp is allowed.`
+                : 'Switch on only when the author has said yes to WhatsApp, for example in an email reply. A listed number is not consent.'}
+          </p>
+        </div>
+      </div>
+
+      {lead.phone && !lead.isDemo && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5">
+          <span className="flex items-center gap-2">
+            <MessageCircle className="h-4 w-4 shrink-0 text-[#25d366]" />
+            {lead.whatsappSentAt
+              ? `WhatsApp sent ${shortDate(lead.whatsappSentAt)}`
+              : eligibility?.ok
+                ? whatsappReady
+                  ? 'Ready for WhatsApp'
+                  : 'Allowed, but WhatsApp is switched off in Settings'
+                : `WhatsApp: ${eligibility?.reason ?? 'not allowed'}`}
+          </span>
+          {canSend && (
+            <Button
+              size="sm"
+              disabled={busy !== null}
+              onClick={() =>
+                act('send', async () => {
+                  const r = await post<{ to: string }>(`/api/leads/${lead.id}/whatsapp`);
+                  toast.success(`WhatsApp sent to ${lead.name} (+${r.to})`);
+                })
+              }
+            >
+              {busy === 'send' ? 'Sending…' : 'Send WhatsApp now'}
+            </Button>
+          )}
+        </div>
+      )}
+
+      {history.length > 0 && (
+        <ul className="space-y-1 border-t border-line pt-2.5">
+          {history.map((m) => (
+            <li key={m.id} className="flex items-start justify-between gap-3">
+              <span className={cx('min-w-0', m.status === 'FAILED' && 'text-red-700')}>
+                {m.status === 'SENT' ? `Sent to +${m.to}` : `Failed: ${m.error ?? 'unknown error'}`}
+              </span>
+              <span className="shrink-0 text-ink-muted">{relative(m.createdAt)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 interface Props {
   leadId: string | null;
   live?: Lead;
   services?: Record<string, string>;
   runActive: boolean;
+  whatsappReady: boolean;
   onClose: () => void;
   onReenrich: (id: string) => Promise<void>;
   onError: (message: string) => void;
 }
 
-export function EvidenceDrawer({ leadId, live, services, runActive, onClose, onReenrich, onError }: Props) {
+export function EvidenceDrawer({ leadId, live, services, runActive, whatsappReady, onClose, onReenrich, onError }: Props) {
   const [detail, setDetail] = useState<LeadDetail | null>(null);
 
   useEffect(() => {
@@ -132,7 +232,7 @@ export function EvidenceDrawer({ leadId, live, services, runActive, onClose, onR
   return (
     <div className="fixed inset-0 z-40 flex justify-end">
       <button type="button" aria-label="Close" className="absolute inset-0 bg-ink/20" onClick={onClose} />
-      <aside role="dialog" aria-modal="true" aria-label="Lead evidence" className="relative flex h-full w-full max-w-[560px] animate-slidein flex-col bg-white shadow-pop">
+      <aside role="dialog" aria-modal="true" aria-label="Lead evidence" className="relative flex h-full w-full max-w-[560px] animate-slidein flex-col bg-card shadow-pop">
         <header className="flex items-start justify-between gap-4 px-6 pb-4 pt-5">
           {lead ? (
             <div className="min-w-0">
@@ -221,12 +321,7 @@ export function EvidenceDrawer({ leadId, live, services, runActive, onClose, onR
                     )}
                   </div>
                 </div>
-                <div className="flex gap-3 rounded-lg bg-canvas px-3 py-2.5 text-[12.5px] leading-relaxed text-ink-soft">
-                  <IconShield size={15} className="mt-0.5 shrink-0 text-ink-muted" />
-                  {lead.phoneOptIn || lead.repliedAt
-                    ? 'Phone / WhatsApp outreach allowed with an approved template: the author opted in or replied by email.'
-                    : 'Email only. A listed number is not consent: phone or WhatsApp outreach needs an explicit opt-in or an email reply first.'}
-                </div>
+                <WhatsAppPanel lead={lead} history={detail?.whatsappMessages ?? []} whatsappReady={whatsappReady} onError={onError} />
               </div>
             </Section>
 

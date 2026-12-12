@@ -12,7 +12,10 @@
     "db:migrate": "prisma migrate deploy",
     "db:migrate:dev": "prisma migrate dev",
     "db:generate": "prisma generate",
-    "postinstall": "prisma generate"
+    "postinstall": "prisma generate",
+    "user:create": "tsx src/cli/user.ts create",
+    "user:list": "tsx src/cli/user.ts list",
+    "user:delete": "tsx src/cli/user.ts delete"
   },
   "dependencies": {
     "@fastify/cors": "^11.1.0",

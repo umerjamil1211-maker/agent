@@ -19,6 +19,7 @@ const accountBody = z.object({
   enabled: z.boolean().optional(),
 });
 
+
 const updateBody = accountBody.partial().extend({ position: z.number().int().min(0).max(1000).optional() });
 const reorderBody = z.object({ ids: z.array(z.string()).max(MAX_SMTP_ACCOUNTS) });
 

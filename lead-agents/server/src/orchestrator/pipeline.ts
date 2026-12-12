@@ -1,6 +1,7 @@
 import type { Lead } from '@prisma/client';
 import { qualifyProspect } from '../agents/qualifier.js';
-import { updateAgent, type Assignment } from '../events/agents.js';
+import { configureWorkers, updateAgent, workerEnd, workerStart, type Assignment } from '../events/agents.js';
+import { config } from '../config.js';
 import type { AgentKey } from '../events/bus.js';
 import { errorMessage, truncate } from '../lib/util.js';
 import { StopSignal } from './control.js';
@@ -21,6 +22,13 @@ export function failRun(ctx: RunContext, error: unknown): void {
 export interface PipelineHandlers {
   /** Agent 1: discover authors (or take seeds) and enrich each; call `handOff` per prospect. */
   research(ctx: RunContext, handOff: (p: Prospect) => void): Promise<void>;
+  /**
+   * Phone hunter, between the researcher and the analyst: a dedicated phone search for every author
+   * who has no personal phone yet. Optional (demo runs have none).
+   */
+  findPhone?(p: Prospect, ctx: RunContext, worker: string): Promise<void>;
+  /** How many Phone hunter sub-agents work in parallel (default PHONE_CONCURRENCY). */
+  phoneWorkers?: number;
   /** Agent 2 */
   analyze(p: Prospect, ctx: RunContext): Promise<Analysis>;
   /** Agent 4 */
@@ -31,59 +39,89 @@ function assignments<T>(items: readonly T[], label: (item: T) => string, id: (it
   return items.slice(0, 12).map((item) => ({ id: id(item), label: truncate(label(item), 80) }));
 }
 
-/** Drain a queue with one agent, keeping its card (status, task, assignments) current. */
+/** The author has no personal phone yet: the Phone hunter searches for one. */
+export function needsPhone(p: Prospect): boolean {
+  return !p.phone || p.phone.isGeneric;
+}
+
+/**
+ * Drain a queue with an agent's sub-agents: `size` workers take items from the same queue in parallel,
+ * each on its own live card. The agent card (status, task, assignments) stays current.
+ */
 async function consume<T>(
   agent: AgentKey,
   queue: AsyncQueue<T>,
   ctx: RunContext,
+  size: number,
   describe: (item: T) => { id: string; label: string; task: string },
-  handle: (item: T) => Promise<void>,
+  handle: (item: T, worker: string | undefined) => Promise<void>,
 ): Promise<void> {
   let processed = 0;
   let errors = 0;
+  let busy = 0;
+  const workers = size > 1 ? Array.from({ length: size }, (_, i) => `${agent}-${i + 1}`) : [undefined];
+  if (size > 1) configureWorkers(agent, size);
   updateAgent(agent, { status: 'waiting', currentTask: 'Waiting for work from the previous agent' });
-  for await (const item of queue) {
-    await ctx.control.checkpoint();
-    const d = describe(item);
-    updateAgent(agent, { status: 'running', currentTask: d.task, active: { id: d.id, label: d.label } });
-    try {
-      await handle(item);
-      processed += 1;
+
+  const idleTask = () => (queue.pending.length ? 'Picking up the next item' : busy ? `${busy} of ${size} sub-agents working` : 'Waiting for work from the previous agent');
+
+  const loop = async (worker: string | undefined) => {
+    for await (const item of queue) {
+      await ctx.control.checkpoint();
+      const d = describe(item);
+      busy += 1;
+      if (worker) workerStart(agent, worker, d.label, d.task);
       updateAgent(agent, {
-        status: queue.pending.length ? 'running' : 'waiting',
-        currentTask: queue.pending.length ? 'Picking up the next item' : 'Waiting for work from the previous agent',
-        active: null,
-        processed,
+        status: 'running',
+        currentTask: size > 1 ? `${busy} of ${size} sub-agents working · ${d.task}` : d.task,
+        active: { id: d.id, label: d.label },
       });
-    } catch (error) {
-      if (error instanceof StopSignal) throw error;
-      if (isFatalError(error)) {
-        updateAgent(agent, { status: 'error', currentTask: 'Stopped: OpenAI key rejected or out of credits', active: null, lastError: errorMessage(error) });
-        failRun(ctx, error);
-        throw new StopSignal();
+      try {
+        await handle(item, worker);
+        processed += 1;
+        busy -= 1;
+        updateAgent(agent, { status: busy || queue.pending.length ? 'running' : 'waiting', currentTask: idleTask(), active: null, processed });
+      } catch (error) {
+        busy -= 1;
+        if (error instanceof StopSignal) throw error;
+        if (isFatalError(error)) {
+          updateAgent(agent, { status: 'error', currentTask: 'Stopped: OpenAI key rejected or out of credits', active: null, lastError: errorMessage(error) });
+          failRun(ctx, error);
+          throw new StopSignal();
+        }
+        errors += 1;
+        ctx.stats.errors += 1;
+        updateAgent(agent, { status: 'error', currentTask: `Failed on ${d.label}`, active: null, errors, lastError: errorMessage(error) });
+        await ctx.emit(agent, 'agent_error', `${d.label}: ${errorMessage(error)}`, { level: 'error', data: { item: d.label, ...(worker ? { worker } : {}) } });
+      } finally {
+        if (worker) workerEnd(agent, worker);
       }
-      errors += 1;
-      ctx.stats.errors += 1;
-      updateAgent(agent, { status: 'error', currentTask: `Failed on ${d.label}`, active: null, errors, lastError: errorMessage(error) });
-      await ctx.emit(agent, 'agent_error', `${d.label}: ${errorMessage(error)}`, { level: 'error', data: { item: d.label } });
     }
-  }
+  };
+
+  const results = await Promise.allSettled(workers.map(loop));
+  const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failure) throw failure.reason;
   updateAgent(agent, { status: 'waiting', currentTask: 'Done for this run', active: null, queued: [] });
 }
 
 export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): Promise<void> {
+  const phoneWorkers = handlers.findPhone ? (handlers.phoneWorkers ?? config.PHONE_CONCURRENCY) : 0;
   const prospectInfo = (p: Prospect) => ({ id: p.key, label: prospectLabel(p) });
+  const toPhone = new AsyncQueue<Prospect>((items) => updateAgent('phone', { queued: assignments(items, prospectLabel, (p) => p.key) }));
   const toAnalyst = new AsyncQueue<Prospect>((items) => updateAgent('analyst', { queued: assignments(items, prospectLabel, (p) => p.key) }));
   const toQualifier = new AsyncQueue<Prospect>((items) => updateAgent('qualifier', { queued: assignments(items, prospectLabel, (p) => p.key) }));
   const toOutreach = new AsyncQueue<Lead>((items) => updateAgent('outreach', { queued: assignments(items, (l) => l.name, (l) => l.id) }));
-  const queues = [toAnalyst, toQualifier, toOutreach];
+  const queues = [toPhone, toAnalyst, toQualifier, toOutreach];
   ctx.control.onStop(() => queues.forEach((q) => q.close()));
 
   const research = (async () => {
     updateAgent('researcher', { status: 'running', currentTask: 'Starting discovery' });
     try {
       await handlers.research(ctx, (p) => {
-        toAnalyst.push(p);
+        // No personal phone yet: the Phone hunter searches for it while the researcher moves on.
+        if (phoneWorkers > 0 && needsPhone(p)) toPhone.push(p);
+        else toAnalyst.push(p);
       });
       updateAgent('researcher', { status: 'waiting', currentTask: 'Done for this run', active: null, queued: [] });
     } catch (error) {
@@ -95,17 +133,49 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
       }
       throw error;
     } finally {
-      toAnalyst.close();
+      toPhone.close();
     }
   })();
+
+  const phoneHunter = (
+    phoneWorkers > 0
+      ? consume(
+          'phone',
+          toPhone,
+          ctx,
+          phoneWorkers,
+          (p) => ({ ...prospectInfo(p), task: `Hunting the phone of ${p.author.name}` }),
+          async (p, worker) => {
+            try {
+              await handlers.findPhone!(p, ctx, worker ?? 'phone-1');
+              if (!needsPhone(p)) ctx.stats.withPhone += 1;
+            } catch (error) {
+              if (error instanceof StopSignal || isFatalError(error)) throw error;
+              // The phone is a bonus: the author goes on with their email whatever happened here.
+              ctx.stats.errors += 1;
+              await ctx.emit('phone', 'agent_error', `Phone hunt for ${p.author.name} stopped early: ${errorMessage(error)}`, {
+                level: 'warn',
+                data: { author: p.author.name, ...(worker ? { worker } : {}) },
+              });
+            }
+            toAnalyst.push(p);
+          },
+        )
+      : (async () => {
+          updateAgent('phone', { status: 'idle', currentTask: 'Off for this run: the researcher hunts phones itself' });
+          for await (const p of toPhone) toAnalyst.push(p);
+        })()
+  ).finally(() => toAnalyst.close());
 
   const analyst = consume(
     'analyst',
     toAnalyst,
     ctx,
+    config.ANALYST_CONCURRENCY,
     (p) => ({ ...prospectInfo(p), task: `Matching services for ${p.author.name}` }),
-    async (p) => {
-      await ctx.emit('analyst', 'analysis_started', `Analysing fit for ${p.author.name}`, { data: { author: p.author.name, paper: p.paper.title } });
+    async (p, worker) => {
+      const w = worker ? { worker } : {};
+      await ctx.emit('analyst', 'analysis_started', `Analysing fit for ${p.author.name}`, { data: { author: p.author.name, paper: p.paper.title, ...w } });
       try {
         p.analysis = await handlers.analyze(p, ctx);
       } catch (error) {
@@ -116,16 +186,18 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
         'analyst',
         'analysis_done',
         `${p.author.name}: fit ${p.analysis.fitScore} · ${p.analysis.relevantServices.join(', ') || 'no service fits'}`,
-        { level: 'success', data: { author: p.author.name, ...p.analysis } },
+        { level: 'success', data: { author: p.author.name, ...p.analysis, ...w } },
       );
       toQualifier.push(p);
     },
   ).finally(() => toQualifier.close());
 
+  // One qualifier only: dedupe must see every earlier lead before it saves the next.
   const qualifier = consume(
     'qualifier',
     toQualifier,
     ctx,
+    1,
     (p) => ({ ...prospectInfo(p), task: `Dedupe and qualify ${p.author.name}` }),
     async (p) => {
       let lead: Lead | null = null;
@@ -151,11 +223,12 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
     'outreach',
     toOutreach,
     ctx,
+    config.OUTREACH_CONCURRENCY,
     (lead) => ({ id: lead.id, label: lead.name, task: `Writing a draft for ${lead.name}` }),
     (lead) => handlers.draft(lead, ctx),
   );
 
-  const results = await Promise.allSettled([research, analyst, qualifier, outreach]);
+  const results = await Promise.allSettled([research, phoneHunter, analyst, qualifier, outreach]);
   const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
   if (failure) throw failure.reason;
 }

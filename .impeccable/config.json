@@ -1,0 +1,14 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "arial",
+        "createdAt": "2026-12-11T16:31:51.249Z",
+        "reason": "Claude: HTML email body; mail clients only render web-safe system fonts, so Arial is the domain-appropriate choice"
+      }
+    ]
+  }
+}

@@ -7,7 +7,9 @@ import { logger } from './lib/logger.js';
 import { errorMessage } from './lib/util.js';
 import { runManager } from './orchestrator/run-manager.js';
 import { apiRoutes } from './routes/api.js';
+import { ensureAdminUser, installAuth } from './routes/auth.js';
 import { smtpRoutes } from './routes/smtp.js';
+import { whatsappRoutes } from './routes/whatsapp.js';
 import { streamRoutes } from './routes/stream.js';
 
 const app = Fastify({ loggerInstance: logger, logController: new LogController({ disableRequestLogging: true }) });
@@ -19,10 +21,17 @@ const LOCAL_DASHBOARD = /^http:\/\/(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192
 await app.register(cors, {
   origin: (origin, callback) => callback(null, !origin || allowedOrigins.includes(origin) || LOCAL_DASHBOARD.test(origin)),
   methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+  // The session cookie rides along with the dashboard's requests.
+  credentials: true,
 });
+// Every route below needs a signed-in session (except /api/health and /api/auth/login).
+await installAuth(app);
 await app.register(streamRoutes);
 await app.register(apiRoutes);
 await app.register(smtpRoutes);
+await app.register(whatsappRoutes);
+
+await ensureAdminUser();
 
 const readiness = liveReadiness();
 if (readiness.ready) logger.info('live mode available');

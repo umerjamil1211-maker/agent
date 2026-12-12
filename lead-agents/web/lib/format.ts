@@ -21,7 +21,9 @@ export const STATUS_LABEL: Record<LeadStatus, string> = {
 
 export const AGENT_LABEL: Record<EventAgent, string> = {
   linkedin: 'LinkedIn agent',
+  scout: 'Lead scout',
   researcher: 'Lead researcher',
+  phone: 'Phone hunter',
   analyst: 'Research analyst',
   qualifier: 'CRM qualification',
   outreach: 'Outreach agent',
@@ -30,15 +32,17 @@ export const AGENT_LABEL: Record<EventAgent, string> = {
 
 /** One restrained identity colour per agent, used for dots and initials only. */
 export const AGENT_TONE: Record<EventAgent, { dot: string; chip: string; text: string }> = {
-  linkedin: { dot: 'bg-[#0a66c2]', chip: 'bg-[#e8f1fb] text-[#0a66c2] ring-[#b9d4f1]', text: 'text-[#0a66c2]' },
-  researcher: { dot: 'bg-brand-500', chip: 'bg-brand-50 text-brand-700 ring-brand-200', text: 'text-brand-700' },
+  linkedin: { dot: 'bg-[#3b8de0]', chip: 'bg-[#0d2238] text-[#7db4ec] ring-[#1d3d60]', text: 'text-[#7db4ec]' },
+  scout: { dot: 'bg-[#3fb8a8]', chip: 'bg-[#0e2522] text-[#6fd3c5] ring-[#1d443f]', text: 'text-[#6fd3c5]' },
+  researcher: { dot: 'bg-brand-400', chip: 'bg-brand-50 text-brand-700 ring-brand-200', text: 'text-brand-700' },
+  phone: { dot: 'bg-[#e8875b]', chip: 'bg-[#2a1810] text-[#f0a37f] ring-[#4a2a1c]', text: 'text-[#f0a37f]' },
   analyst: { dot: 'bg-sky-500', chip: 'bg-sky-50 text-sky-700 ring-sky-200', text: 'text-sky-700' },
   qualifier: { dot: 'bg-amber-500', chip: 'bg-amber-50 text-amber-800 ring-amber-200', text: 'text-amber-800' },
   outreach: { dot: 'bg-violet-500', chip: 'bg-violet-50 text-violet-700 ring-violet-200', text: 'text-violet-700' },
   system: { dot: 'bg-slate-400', chip: 'bg-slate-100 text-slate-600 ring-slate-200', text: 'text-slate-600' },
 };
 
-export const AGENT_ORDER: AgentKey[] = ['linkedin', 'researcher', 'analyst', 'qualifier', 'outreach'];
+export const AGENT_ORDER: AgentKey[] = ['linkedin', 'scout', 'researcher', 'phone', 'analyst', 'qualifier', 'outreach'];
 
 export const DISCOVERY_LABEL: Record<string, string> = { openalex: 'OpenAlex', crossref: 'Crossref', pubmed: 'PubMed', linkedin: 'LinkedIn agent' };
 

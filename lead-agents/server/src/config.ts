@@ -69,12 +69,28 @@ const schema = z.object({
   // Extra fetches the researcher may spend only while the author's phone is still missing:
   // the email is usually found in the first sources, the phone needs its own budget.
   MAX_PHONE_FETCHES: z.coerce.number().int().min(0).default(5),
-  // How many authors the researcher enriches at the same time.
+  // Sub-agents per agent (how many authors each agent works on at the same time). A run can pick
+  // its own researcher count from the dashboard; this is the default.
+  // Lead scout sub-agents: source searches (topic x OpenAlex / Crossref / PubMed) run this many at once.
+  SCOUT_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(4),
   RESEARCH_CONCURRENCY: z.coerce.number().int().min(1).max(10).default(4),
+  PHONE_CONCURRENCY: z.coerce.number().int().min(0).max(10).default(3),
+  ANALYST_CONCURRENCY: z.coerce.number().int().min(1).max(6).default(2),
+  OUTREACH_CONCURRENCY: z.coerce.number().int().min(1).max(6).default(2),
+  // Time limit per author for the Phone hunter. PHONE_CONCURRENCY=0 turns the Phone hunter off
+  // (the researcher then hunts the phone itself, as before).
+  PHONE_MAX_SECONDS: z.coerce.number().int().min(20).default(90),
   // Time limit per author: after it the researcher keeps what it found and moves on.
   ENRICH_MAX_SECONDS: z.coerce.number().int().min(30).default(120),
   // An author with no published email or phone is not searched again for this many days.
   NO_CONTACT_RETRY_DAYS: z.coerce.number().int().min(0).default(30),
+  // Dashboard sign-in. When the users table is empty, the first start creates this account.
+  ADMIN_EMAIL: optionalString.pipe(z.email().optional()),
+  ADMIN_PASSWORD: optionalString,
+  // How long a sign-in lasts: "keep me signed in" sessions, and ordinary ones.
+  SESSION_DAYS: z.coerce.number().int().min(1).max(365).default(30),
+  SESSION_HOURS: z.coerce.number().int().min(1).max(168).default(12),
+
   // Logo shown at the top of every outreach email (HTML part). Empty = no logo.
   EMAIL_LOGO_URL: z.string().default('https://macwillpublishers.com/assets/img/resource/logo%20of%20Macwill%20Publishers%202.webp'),
 });

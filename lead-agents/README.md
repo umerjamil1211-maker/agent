@@ -79,7 +79,17 @@ pnpm db:migrate     # prisma migrate deploy
 pnpm dev
 ```
 
-Open http://localhost:3000.
+Open http://localhost:3000 and sign in.
+
+### Sign-in
+
+The dashboard and every API route need a signed-in account; only `GET /api/health` and `POST /api/auth/login` are open.
+
+- **First account:** set `ADMIN_EMAIL` and `ADMIN_PASSWORD` (at least 10 characters) in `server/.env`. When the users table is empty, the next API start creates that account. You can remove `ADMIN_PASSWORD` from `.env` afterwards.
+- **More accounts, or a password reset:** `pnpm --filter @macwill/lead-server user:create someone@example.com "Their Name"` (asks for the password; a reset signs that account out everywhere). `user:list` and `user:delete <email>` list and remove accounts.
+- **Sessions:** an HttpOnly, `SameSite=Lax` cookie (`mw_session`) holding a random token; the database stores only its SHA-256. "Keep me signed in" lasts `SESSION_DAYS` (30), otherwise `SESSION_HOURS` (12). Passwords are hashed with scrypt.
+- **Protection:** state-changing requests must carry `X-Requested-With: lead-agents` (blocks cross-site form posts), and failed sign-ins are throttled per IP and per email (15-minute lockout).
+- Open the dashboard and the API on the same host name (as `lib/api.ts` does by default): the cookie set by port 4000 is what lets port 3000 serve pages.
 
 Production build: `pnpm build`, then `pnpm --filter @macwill/lead-server start` and `pnpm --filter @macwill/lead-web start`.
 
@@ -89,7 +99,7 @@ Checks: `pnpm typecheck` and `pnpm test`.
 
 If `OPENAI_API_KEY`, `OPENAI_MODEL` or `CONTACT_EMAIL` is missing (or `DEMO_MODE=true`), runs use demo mode. Demo mode replays fictional authors at fictional institutions (reserved `.example` domains) through the real pipeline: the dedupe and qualification rules really run against the database, the cards, feed, table, drawer and review queue all work, and one author deliberately shows up twice so you can see a duplicate being skipped. Demo leads are marked "demo", and approving a demo draft never sends an email. Only Postgres is needed.
 
-Remove demo data: `curl -X POST http://localhost:4000/api/demo/reset`.
+Remove demo data: `POST /api/demo/reset` while signed in (the request needs the session cookie and the `X-Requested-With: lead-agents` header).
 
 ### Live mode
 
@@ -101,11 +111,42 @@ Set in `server/.env`:
 - `SMTP_*`: needed for **Approve & send**. Without SMTP, drafts stay pending.
 - `BANNED_NAMES`: comma-separated names from the "Our Authors" section of macwillpublishers.com. Drafts containing any of them are blocked.
 
+### WhatsApp Business (optional)
+
+Settings → **WhatsApp** connects a WhatsApp Business number through Meta's Cloud API. When it is switched on,
+approving a draft sends the email and then a WhatsApp message to the same author.
+
+1. In Meta for Developers, create an app with the WhatsApp product, and note the **phone number ID** (and the
+   WhatsApp Business account ID, which lets *Test connection* check the template).
+2. Create a **permanent System User token** with `whatsapp_business_messaging` (the temporary token expires in 24 hours).
+3. In WhatsApp Manager, create a **template** (category Marketing) with `{{1}}`, `{{2}}`… variables and wait for approval.
+   Map each variable to a lead field (first name, paper title, journal…) on the settings page.
+4. Save, *Test connection*, *Send a test message* to your own number, then switch **Send on WhatsApp** on.
+
+WhatsApp only goes to authors who agreed: a reviewer switches on **Agreed to WhatsApp** in the lead's details, or the
+author replied by email. A number printed on a web page is not an opt-in, and messaging people who did not agree gets
+the business number blocked. Everyone else gets the email only. A WhatsApp failure never undoes the email; it is shown
+in Activity and on the settings page. The token is stored encrypted like SMTP passwords.
+
 ## How the agents work
+
+**Sub-agents.** Each agent can run several sub-agents in parallel, each on its own live card in the dashboard (author, current action, elapsed time, last steps, contacts found):
+
+| Agent | Sub-agents | Setting |
+| --- | --- | --- |
+| Lead scout | runs every topic × source search (OpenAlex, Crossref, PubMed) in parallel and searches the next page ahead while researchers work. Emails printed in a PubMed record become verified contacts on the spot (MX check, no generic mailboxes): every such author of the paper is a lead, and goes straight to the Phone hunter without any researcher search ("fast lane") | `SCOUT_CONCURRENCY` (default 4) |
+| Lead researcher | finds the email of authors the scout could not contact (and records any phone it sees) | `RESEARCH_CONCURRENCY` (default 4), or per run in **Start run** |
+| Phone hunter | searches every author who has no personal phone: ClinicalTrials.gov, the author's profile, the open web (CVs, clinic pages). It may not finish before trying those sources; when no number is published, the lead goes on with its email | `PHONE_CONCURRENCY` (default 3), per run in **Start run**; `0` = researchers hunt phones themselves |
+| Research analyst | scores fit and matches services | `ANALYST_CONCURRENCY` (default 2) |
+| CRM qualification | one only, so dedupe sees every earlier lead | — |
+| Outreach agent | writes drafts | `OUTREACH_CONCURRENCY` (default 2) |
+
+More sub-agents find leads faster but send more requests to the model at once; with a local model, keep the total near the number of parallel slots your server has.
+
 
 ### 1. Lead researcher
 
-**Step A: discovery.** For each topic, recent papers from OpenAlex (uses the `is_corresponding` flag), Crossref (first author with an affiliation) and PubMed (the author whose affiliation carries an email, otherwise the last author). Captures author name, institution, institution domain (OpenAlex institution homepage or ROR), country, ORCID, OpenAlex ID, paper title, DOI, journal and date. Papers are de-duplicated by DOI. Authors already in the CRM are skipped before any page is fetched.
+**Step A: discovery (Lead scout).** For each topic, recent papers from OpenAlex (uses the `is_corresponding` flag), Crossref (first author with an affiliation) and PubMed (every author whose own affiliation prints an email, up to 4 per paper, otherwise the last author), all searched in parallel. The same paper + author found by several sources is merged into one record. Captures author name, institution, institution domain (OpenAlex institution homepage or ROR), country, ORCID, OpenAlex ID, paper title, DOI, journal and date. Authors are de-duplicated by paper + author. Authors already in the CRM are skipped before any page is fetched.
 
 **Step B: contact enrichment.** An OpenAI tool-calling loop with `search_web`, `fetch_page`, `fetch_page_rendered`, `get_orcid_public`, `get_pubmed_affiliation`, `get_article_page`, `get_clinical_trials_contacts`, `record_contact` and `finish`. Source priority: article page via DOI (corresponding-author line), PubMed affiliation, public ORCID record, faculty profile (at most two searches restricted to the institution domain), department directory and lab page. If the phone is still missing, it then tries ClinicalTrials.gov (registry API: trial records print the investigator's phone next to their name) and the open web (hospital profiles, CVs, conference pages). PDFs are read as text (`unpdf`). A site that cannot be reached is reported as unreachable, not as a robots.txt refusal. It stops once a personal email and phone are both recorded.
 
@@ -153,6 +194,9 @@ Runs only for `QUALIFIED` leads that have an email (phone-only leads get no draf
 
 | Method | Path | |
 | --- | --- | --- |
+| POST | `/api/auth/login` | `{ email, password, remember? }`: sets the session cookie. Open. |
+| GET | `/api/auth/me` · POST `/api/auth/logout` | signed-in account; sign out |
+| POST | `/api/auth/password` | `{ current, next }`: change password, signs out other browsers |
 | GET | `/api/stream` | SSE: `hello`, `event`, `agent`, `run`, `lead`, `draft`, `token`. Supports `Last-Event-ID`. |
 | GET | `/api/state` | agent cards, current run, live readiness, defaults |
 | POST | `/api/runs/start` | `{ mode?, topics?, countries?, maxLeads?, sinceDays? }`: in live mode `maxLeads` (default 20) is the lead target. The run keeps reading more result pages until that many leads are qualified, then stops by itself. Authors with neither email nor phone are skipped. |
@@ -167,7 +211,7 @@ Runs only for `QUALIFIED` leads that have an email (phone-only leads get no draf
 | POST | `/api/drafts/:id/approve` · `/reject` | approve & send, or reject |
 | POST | `/api/demo/reset` | delete demo runs, leads and events |
 
-The API binds to `127.0.0.1` and has no login. Put it behind authentication before exposing it on a network.
+Every route except `/api/health` and `/api/auth/login` returns `401` without a valid session. Over a network, serve both ports behind HTTPS so the cookie gets the `Secure` flag.
 
 ## Notes
 

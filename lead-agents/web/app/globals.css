@@ -2,34 +2,38 @@
 @tailwind components;
 @tailwind utilities;
 
+/*
+ * Dark theme after qoder.com: near-black warm greys, one bright green accent.
+ * Hex values are noted next to each token.
+ */
 @layer base {
   :root {
-    --background: 80 11% 96%;
-    --foreground: 143 14% 11%;
-    --card: 0 0% 100%;
-    --card-foreground: 143 14% 11%;
-    --popover: 0 0% 100%;
-    --popover-foreground: 143 14% 11%;
-    --primary: 147 61% 29%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 100 12% 93%;
-    --secondary-foreground: 143 14% 15%;
-    --muted: 100 12% 94%;
-    --muted-foreground: 142 5% 46%;
-    --accent: 100 12% 93%;
-    --accent-foreground: 143 14% 11%;
-    --destructive: 0 72% 46%;
-    --destructive-foreground: 0 0% 100%;
-    --border: 100 11% 88%;
-    --input: 100 11% 85%;
-    --ring: 144 38% 48%;
-    --radius: 0.625rem;
-
-    --sidebar: 148 45% 11%;
-    --sidebar-foreground: 120 20% 96%;
-    --sidebar-muted: 140 12% 65%;
-    --sidebar-accent: 148 35% 18%;
-    --sidebar-border: 148 30% 17%;
+    --background: 0 0% 7%; /* #121212 */
+    --foreground: 60 8% 93%; /* #eeeeeb */
+    --card: 60 2% 9%; /* #171716 */
+    --card-foreground: 60 8% 93%; /* #eeeeeb */
+    --popover: 60 6% 10%; /* #1a1a17 */
+    --popover-foreground: 60 8% 93%; /* #eeeeeb */
+    --primary: 121 59% 63%; /* #6ad86c */
+    --primary-foreground: 120 3% 6%; /* #0f100f */
+    --secondary: 60 4% 13%; /* #232320 */
+    --secondary-foreground: 60 8% 93%; /* #eeeeeb */
+    --muted: 60 4% 11%; /* #1d1d1b */
+    --muted-foreground: 60 2% 57%; /* #959590 */
+    --accent: 60 4% 13%; /* #232320 */
+    --accent-foreground: 60 8% 93%; /* #eeeeeb */
+    --destructive: 4 64% 61%; /* #db655c */
+    --destructive-foreground: 120 3% 6%; /* #0f100f */
+    --border: 45 5% 16%; /* #2a2926 */
+    --input: 48 5% 22%; /* #3a3935 */
+    --ring: 121 59% 63%; /* #6ad86c */
+    --sidebar: 120 3% 6%; /* #0e0f0e */
+    --sidebar-foreground: 60 8% 93%; /* #eeeeeb */
+    --sidebar-muted: 60 2% 57%; /* #959590 */
+    --sidebar-accent: 60 4% 11%; /* #1d1d1b */
+    --sidebar-border: 60 3% 12%; /* #1f1f1d */
+    --radius: 0.5rem;
+    color-scheme: dark;
   }
 
   * {
@@ -42,10 +46,25 @@
   }
   body {
     @apply bg-background text-foreground;
-    font-feature-settings: 'cv11', 'ss01';
   }
   ::selection {
-    @apply bg-brand-100 text-brand-900;
+    background: hsl(var(--primary) / 0.28);
+    color: hsl(var(--foreground));
+  }
+  input {
+    caret-color: hsl(var(--primary));
+  }
+  /* Browser autofill keeps the dark field instead of turning it pale yellow. */
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus {
+    -webkit-text-fill-color: hsl(var(--foreground));
+    -webkit-box-shadow: 0 0 0 1000px hsl(var(--card)) inset;
+    transition: background-color 9999s ease-out 0s;
+  }
+  * {
+    scrollbar-color: #3a3935 transparent;
+    scrollbar-width: thin;
   }
 }
 

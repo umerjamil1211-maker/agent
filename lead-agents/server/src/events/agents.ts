@@ -1,10 +1,36 @@
-import { bus, type AgentKey } from './bus.js';
+import { bus, type AgentKey, type EventLevel } from './bus.js';
 
 export type AgentStatus = 'idle' | 'running' | 'waiting' | 'error';
 
 export interface Assignment {
   id: string;
   label: string;
+}
+
+/** One action of a sub-agent, as shown on its live card. */
+export interface WorkerStep {
+  at: string;
+  kind: string;
+  text: string;
+  level: EventLevel;
+}
+
+/** A sub-agent: one of several parallel workers of an agent (Researcher 1, Phone hunter 2 ...). */
+export interface WorkerState {
+  id: string;
+  name: string;
+  status: 'idle' | 'working';
+  /** The author (or lead) it works on now. */
+  label: string | null;
+  /** Its latest action, e.g. “Web search: …”. */
+  task: string | null;
+  startedAt: string | null;
+  /** Newest first, at most MAX_STEPS. */
+  steps: WorkerStep[];
+  /** Contacts found for the current item. */
+  found: { emails: number; phones: number };
+  /** Items finished by this worker in this run. */
+  done: number;
 }
 
 export interface AgentState {
@@ -20,23 +46,30 @@ export interface AgentState {
   processed: number;
   errors: number;
   lastError: string | null;
+  /** Parallel sub-agents of this agent (empty for single-worker agents). */
+  workers: WorkerState[];
   updatedAt: string;
 }
 
-const DEFINITIONS: Record<AgentKey, { name: string; role: string }> = {
-  linkedin: { name: 'LinkedIn agent', role: 'Finds authors in your niche on LinkedIn and matches every lead to a public LinkedIn profile' },
-  researcher: { name: 'Lead researcher', role: 'Finds recent papers and the corresponding author’s published contact details' },
-  analyst: { name: 'Research analyst', role: 'Checks the evidence and matches MacWill services to each author' },
-  qualifier: { name: 'CRM qualification', role: 'Removes duplicates and applies the qualification rules' },
-  outreach: { name: 'Outreach agent', role: 'Writes a personalised draft for human review' },
+const DEFINITIONS: Record<AgentKey, { name: string; role: string; worker: string }> = {
+  linkedin: { name: 'LinkedIn agent', role: 'Finds authors in your niche on LinkedIn and matches every lead to a public LinkedIn profile', worker: 'LinkedIn' },
+  scout: { name: 'Lead scout', role: 'Searches every source in parallel and turns emails printed in paper records into instant leads', worker: 'Scout' },
+  researcher: { name: 'Lead researcher', role: 'Searches the open web for the published email of authors the scout could not contact', worker: 'Researcher' },
+  phone: { name: 'Phone hunter', role: 'Searches trial registries, faculty profiles and the open web for every author’s phone number', worker: 'Phone hunter' },
+  analyst: { name: 'Research analyst', role: 'Checks the evidence and matches MacWill services to each author', worker: 'Analyst' },
+  qualifier: { name: 'CRM qualification', role: 'Removes duplicates and applies the qualification rules', worker: 'Qualifier' },
+  outreach: { name: 'Outreach agent', role: 'Writes a personalised draft for human review', worker: 'Writer' },
 };
 
-const AGENT_KEYS: AgentKey[] = ['linkedin', 'researcher', 'analyst', 'qualifier', 'outreach'];
+export const AGENT_KEYS: AgentKey[] = ['linkedin', 'scout', 'researcher', 'phone', 'analyst', 'qualifier', 'outreach'];
+
+const MAX_STEPS = 6;
 
 function initial(key: AgentKey): AgentState {
+  const { worker: _worker, ...definition } = DEFINITIONS[key];
   return {
     key,
-    ...DEFINITIONS[key],
+    ...definition,
     status: 'idle',
     currentTask: null,
     active: null,
@@ -44,6 +77,7 @@ function initial(key: AgentKey): AgentState {
     processed: 0,
     errors: 0,
     lastError: null,
+    workers: [],
     updatedAt: new Date().toISOString(),
   };
 }
@@ -57,7 +91,79 @@ export function agentStates(): AgentState[] {
 export function updateAgent(key: AgentKey, patch: Partial<Omit<AgentState, 'key' | 'name' | 'role'>>): void {
   const next: AgentState = { ...states.get(key)!, ...patch, updatedAt: new Date().toISOString() };
   states.set(key, next);
+  pending.delete(key);
   bus.publish({ kind: 'agent', payload: next });
+}
+
+// Sub-agent steps arrive in bursts (several per second across workers): publish each agent at most
+// every PUBLISH_MS, always with its latest state.
+const PUBLISH_MS = 120;
+const pending = new Map<AgentKey, ReturnType<typeof setTimeout>>();
+
+function publishSoon(key: AgentKey) {
+  if (pending.has(key)) return;
+  pending.set(
+    key,
+    setTimeout(() => {
+      pending.delete(key);
+      bus.publish({ kind: 'agent', payload: states.get(key) });
+    }, PUBLISH_MS),
+  );
+}
+
+function patchWorker(key: AgentKey, id: string, patch: (w: WorkerState) => WorkerState, immediate = false) {
+  const state = states.get(key)!;
+  const index = state.workers.findIndex((w) => w.id === id);
+  if (index < 0) return;
+  const workers = state.workers.slice();
+  workers[index] = patch(workers[index]!);
+  states.set(key, { ...state, workers, updatedAt: new Date().toISOString() });
+  if (immediate) {
+    pending.delete(key);
+    bus.publish({ kind: 'agent', payload: states.get(key) });
+  } else publishSoon(key);
+}
+
+/** Give an agent `count` idle sub-agents for this run. */
+export function configureWorkers(key: AgentKey, count: number): void {
+  const prefix = DEFINITIONS[key].worker;
+  const workers: WorkerState[] = Array.from({ length: count }, (_, i) => ({
+    id: `${key}-${i + 1}`,
+    name: `${prefix} ${i + 1}`,
+    status: 'idle',
+    label: null,
+    task: null,
+    startedAt: null,
+    steps: [],
+    found: { emails: 0, phones: 0 },
+    done: 0,
+  }));
+  updateAgent(key, { workers });
+}
+
+export function workerStart(key: AgentKey, id: string, label: string, task: string): void {
+  patchWorker(
+    key,
+    id,
+    (w) => ({ ...w, status: 'working', label, task, startedAt: new Date().toISOString(), steps: [], found: { emails: 0, phones: 0 } }),
+    true,
+  );
+}
+
+export function workerStep(key: AgentKey, id: string, kind: string, text: string, level: EventLevel = 'info'): void {
+  patchWorker(key, id, (w) => ({
+    ...w,
+    task: text,
+    steps: [{ at: new Date().toISOString(), kind, text, level }, ...w.steps].slice(0, MAX_STEPS),
+    found: {
+      emails: w.found.emails + (kind === 'email_found' ? 1 : 0),
+      phones: w.found.phones + (kind === 'phone_found' ? 1 : 0),
+    },
+  }));
+}
+
+export function workerEnd(key: AgentKey, id: string): void {
+  patchWorker(key, id, (w) => ({ ...w, status: 'idle', task: null, done: w.done + 1 }), true);
 }
 
 /** Counters are per run: reset every agent when a run starts. */
@@ -74,5 +180,14 @@ export function setAllAgents(status: AgentStatus, currentTask: string | null = n
     // An agent in error keeps showing the error until the next run.
     if (state.status === 'error' && status !== 'idle') continue;
     updateAgent(key, { status, currentTask: currentTask ?? (status === 'idle' ? null : state.currentTask) });
+  }
+}
+
+/** When a run ends: every sub-agent goes idle (their finished counts stay visible). */
+export function idleWorkers(): void {
+  for (const key of AGENT_KEYS) {
+    const state = states.get(key)!;
+    if (!state.workers.some((w) => w.status === 'working')) continue;
+    updateAgent(key, { workers: state.workers.map((w) => ({ ...w, status: 'idle', task: null })) });
   }
 }
