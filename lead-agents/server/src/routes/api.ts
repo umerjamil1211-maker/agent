@@ -1,15 +1,16 @@
 import type { Prisma } from '@prisma/client';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
-import { checkDraft } from '../agents/draft-rules.js';
-import { publishDraft } from '../agents/outreach.js';
+import { checkBrandDraft, publishDraft } from '../agents/outreach.js';
+import { BrandNotFound, getBrand, resolveBrandId } from '../lib/brands.js';
+import { anyCountryName } from '../lib/regions.js';
 import { config, liveReadiness } from '../config.js';
 import { agentStates } from '../events/agents.js';
 import { bus, serializeEvent } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
 import { MailerError, mailerConfigured, sendEmail } from '../lib/mailer.js';
 import { DRAFT_LEAD_SELECT, serializeDraft, serializeLead, serializeRun } from '../lib/serialize.js';
-import { DEFAULT_TOPICS, SERVICES } from '../lib/services.js';
+import { DEFAULT_TOPICS } from '../lib/services.js';
 import { errorMessage } from '../lib/util.js';
 import { TARGET_COUNTRIES } from '../lib/regions.js';
 import { RunConfigError, RunConflictError, runManager } from '../orchestrator/run-manager.js';
@@ -29,25 +30,31 @@ import { appliedStrategy } from '../agents/strategist.js';
 import { SOURCE_CATALOG } from './sources.js';
 
 const startBody = z.object({
+  brandId: z.string().min(1).max(60).optional(),
   mode: z.enum(['live', 'demo']).optional(),
   topics: z.array(z.string().min(2).max(80)).max(10).optional(),
+  queries: z.array(z.string().min(3).max(160)).max(20).optional(),
   countries: z.array(z.string().length(2)).max(30).optional(),
   maxLeads: z.number().int().min(1).max(100).optional(),
   sinceDays: z.number().int().min(7).max(365).optional(),
-  source: z.enum(['papers', 'linkedin']).optional(),
+  source: z.enum(['papers', 'linkedin', 'web']).optional(),
   researchers: z.number().int().min(1).max(10).optional(),
   phoneHunters: z.number().int().min(0).max(10).optional(),
   sources: z.array(z.enum(SOURCE_KEYS)).max(SOURCE_KEYS.length).optional(),
 });
 
 const approveBody = z.object({ whatsapp: z.boolean().optional() });
+const brandBody = z.object({ brandId: z.string().min(1).max(60).optional() });
+const brandQuery = z.object({ brandId: z.string().min(1).max(60).optional() });
 
 const leadsQuery = z.object({
+  brandId: z.string().min(1).max(60).optional(),
   status: z.enum(['NEW', 'NEEDS_CONTACT', 'QUALIFIED', 'REJECTED', 'CONTACTED']).optional(),
   limit: z.coerce.number().int().min(1).max(1000).default(500),
 });
 
 const eventsQuery = z.object({
+  brandId: z.string().min(1).max(60).optional(),
   agent: z.enum(['linkedin', 'scout', 'researcher', 'phone', 'analyst', 'qualifier', 'outreach', 'system']).optional(),
   limit: z.coerce.number().int().min(1).max(1000).default(300),
   before: z.string().regex(/^\d+$/).optional(),
@@ -55,7 +62,7 @@ const eventsQuery = z.object({
 
 const draftEdit = z.object({ subject: z.string().min(1).max(200), body: z.string().min(1).max(5000) });
 const rejectBody = z.object({ note: z.string().max(500).optional() });
-const linkedinBackfillBody = z.object({ recheck: z.boolean().default(false), limit: z.number().int().min(1).max(1000).default(200) });
+const linkedinBackfillBody = z.object({ brandId: z.string().min(1).max(60).optional(), recheck: z.boolean().default(false), limit: z.number().int().min(1).max(1000).default(200) });
 const suppressBody = z.object({ reason: z.string().max(300).default('Do not contact'), scope: z.enum(['email', 'domain']).default('email') });
 
 function fail(reply: FastifyReply, error: unknown) {
@@ -64,20 +71,22 @@ function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof RunConfigError) return reply.code(400).send({ error: error.message });
   if (error instanceof LinkedInJobConflict) return reply.code(409).send({ error: error.message });
   if (error instanceof LinkedInNotConfigured) return reply.code(400).send({ error: error.message });
+  if (error instanceof BrandNotFound) return reply.code(404).send({ error: error.message });
   return reply.code(500).send({ error: errorMessage(error) });
 }
 
-async function stats() {
+async function stats(brandId: string) {
+  const lead = (where: Prisma.LeadWhereInput = {}): Prisma.LeadWhereInput => ({ brandId, ...where });
   const [byStatus, total, withEmail, withPhone, withBoth, verified, drafts, withLinkedIn, linkedinChecked] = await Promise.all([
-    prisma.lead.groupBy({ by: ['status'], _count: { _all: true } }),
-    prisma.lead.count(),
-    prisma.lead.count({ where: { email: { not: null } } }),
-    prisma.lead.count({ where: { phone: { not: null } } }),
-    prisma.lead.count({ where: { email: { not: null }, phone: { not: null } } }),
-    prisma.lead.count({ where: { emailVerified: true } }),
-    prisma.draft.groupBy({ by: ['status'], _count: { _all: true } }),
-    prisma.lead.count({ where: { linkedinUrl: { not: null } } }),
-    prisma.lead.count({ where: { linkedinCheckedAt: { not: null } } }),
+    prisma.lead.groupBy({ by: ['status'], where: lead(), _count: { _all: true } }),
+    prisma.lead.count({ where: lead() }),
+    prisma.lead.count({ where: lead({ email: { not: null } }) }),
+    prisma.lead.count({ where: lead({ phone: { not: null } }) }),
+    prisma.lead.count({ where: lead({ email: { not: null }, phone: { not: null } }) }),
+    prisma.lead.count({ where: lead({ emailVerified: true }) }),
+    prisma.draft.groupBy({ by: ['status'], where: { lead: { brandId } }, _count: { _all: true } }),
+    prisma.lead.count({ where: lead({ linkedinUrl: { not: null } }) }),
+    prisma.lead.count({ where: lead({ linkedinCheckedAt: { not: null } }) }),
   ]);
   const pct = (n: number) => (total ? Math.round((n / total) * 1000) / 10 : 0);
   return {
@@ -92,32 +101,44 @@ async function stats() {
 export async function apiRoutes(app: FastifyInstance) {
   app.get('/api/health', async () => ({ ok: true }));
 
-  app.get('/api/state', async () => {
-    const readiness = liveReadiness();
-    const lastRun = await prisma.run.findFirst({ orderBy: { startedAt: 'desc' } });
-    const strategy = await appliedStrategy();
-    return {
-      agents: agentStates(),
-      run: runManager.current(),
-      lastRun: lastRun ? serializeRun(lastRun) : null,
-      live: readiness,
-      mailer: await mailerConfigured(),
-      whatsapp: await getWhatsAppSettings().then((w) => ({ enabled: w.enabled, ready: w.enabled && whatsappConfigured(w) })),
-      linkedin: { enabled: linkedinEnabled(), job: linkedinJobState() },
-      defaultMode: readiness.ready ? 'live' : 'demo',
-      defaults: {
-        topics: strategy?.topics.length ? strategy.topics : DEFAULT_TOPICS,
-        sources: strategy?.sources.length ? strategy.sources : SOURCE_KEYS,
-        strategyApplied: Boolean(strategy),
-        countries: TARGET_COUNTRIES,
-        maxLeads: 20,
-        sinceDays: 60,
-        fitThreshold: config.FIT_THRESHOLD,
-        team: { scouts: config.SCOUT_CONCURRENCY, researchers: config.RESEARCH_CONCURRENCY, phoneHunters: config.PHONE_CONCURRENCY, analysts: config.ANALYST_CONCURRENCY, writers: config.OUTREACH_CONCURRENCY },
-      },
-      services: SERVICES,
-      sourceCatalog: SOURCE_CATALOG,
-    };
+  app.get('/api/state', async (request, reply) => {
+    try {
+      const brandId = await resolveBrandId(brandQuery.parse(request.query).brandId);
+      const brand = await getBrand(brandId);
+      const readiness = liveReadiness();
+      const lastRun = await prisma.run.findFirst({ where: { brandId }, orderBy: { startedAt: 'desc' } });
+      const strategy = await appliedStrategy(brandId);
+      const web = brand.engine === 'web';
+      const marketCountries = (strategy?.countries ?? []).map((code) => ({ code, name: anyCountryName(code) ?? code }));
+      return {
+        brand: { id: brand.id, name: brand.name, websiteUrl: brand.websiteUrl, engine: brand.engine, categoryId: brand.categoryId, categoryName: brand.categoryName },
+        agents: agentStates(brandId),
+        run: runManager.current(brandId),
+        activeRuns: runManager.all(),
+        lastRun: lastRun ? serializeRun(lastRun) : null,
+        live: readiness,
+        mailer: await mailerConfigured(),
+        whatsapp: await getWhatsAppSettings().then((w) => ({ enabled: w.enabled, ready: w.enabled && whatsappConfigured(w) })),
+        linkedin: { enabled: linkedinEnabled() && !web, job: linkedinJobState() },
+        defaultMode: readiness.ready ? 'live' : 'demo',
+        defaults: {
+          topics: web ? [] : strategy?.topics.length ? strategy.topics : DEFAULT_TOPICS,
+          queries: strategy?.queries ?? [],
+          sources: web ? [] : strategy?.sources.length ? strategy.sources : SOURCE_KEYS,
+          strategyApplied: Boolean(strategy),
+          countries: web ? marketCountries : TARGET_COUNTRIES,
+          selectedCountries: web ? marketCountries.map((c) => c.code) : undefined,
+          maxLeads: 20,
+          sinceDays: 60,
+          fitThreshold: config.FIT_THRESHOLD,
+          team: { scouts: config.SCOUT_CONCURRENCY, researchers: config.RESEARCH_CONCURRENCY, phoneHunters: config.PHONE_CONCURRENCY, analysts: config.ANALYST_CONCURRENCY, writers: config.OUTREACH_CONCURRENCY },
+        },
+        services: Object.fromEntries(brand.services.map((s) => [s.key, s.name])),
+        sourceCatalog: SOURCE_CATALOG,
+      };
+    } catch (error) {
+      return fail(reply, error);
+    }
   });
 
   // ---------------------------------------------------------------- runs
@@ -128,35 +149,49 @@ export async function apiRoutes(app: FastifyInstance) {
       return fail(reply, error);
     }
   });
-  app.post('/api/runs/pause', async (_request, reply) => {
+  app.post('/api/runs/pause', async (request, reply) => {
     try {
-      return await runManager.pause();
+      return await runManager.pause(await resolveBrandId(brandBody.parse(request.body ?? {}).brandId));
     } catch (error) {
       return fail(reply, error);
     }
   });
-  app.post('/api/runs/resume', async (_request, reply) => {
+  app.post('/api/runs/resume', async (request, reply) => {
     try {
-      return await runManager.resume();
+      return await runManager.resume(await resolveBrandId(brandBody.parse(request.body ?? {}).brandId));
     } catch (error) {
       return fail(reply, error);
     }
   });
-  app.post('/api/runs/stop', async (_request, reply) => {
+  app.post('/api/runs/stop', async (request, reply) => {
     try {
-      return await runManager.stop();
+      return await runManager.stop(await resolveBrandId(brandBody.parse(request.body ?? {}).brandId));
     } catch (error) {
       return fail(reply, error);
     }
   });
-  app.get('/api/runs', async () => (await prisma.run.findMany({ orderBy: { startedAt: 'desc' }, take: 20 })).map(serializeRun));
+  app.get('/api/runs', async (request, reply) => {
+    try {
+      const brandId = await resolveBrandId(brandQuery.parse(request.query).brandId);
+      return (await prisma.run.findMany({ where: { brandId }, orderBy: { startedAt: 'desc' }, take: 20 })).map(serializeRun);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+  app.get('/api/runs/active', async () => runManager.all());
 
   // ---------------------------------------------------------------- events
   app.get('/api/events', async (request, reply) => {
     try {
       const q = eventsQuery.parse(request.query);
+      const brandId = await resolveBrandId(q.brandId);
       const rows = await prisma.agentEvent.findMany({
-        where: { ...(q.agent ? { agent: q.agent } : {}), ...(q.before ? { id: { lt: BigInt(q.before) } } : {}) },
+        where: {
+          // The brand's own events, and settings events that concern every brand.
+          OR: [{ brandId }, { brandId: null }],
+          ...(q.agent ? { agent: q.agent } : {}),
+          ...(q.before ? { id: { lt: BigInt(q.before) } } : {}),
+        },
         orderBy: { id: 'desc' },
         take: q.limit,
       });
@@ -170,7 +205,8 @@ export async function apiRoutes(app: FastifyInstance) {
   app.get('/api/leads', async (request, reply) => {
     try {
       const q = leadsQuery.parse(request.query);
-      const rows = await prisma.lead.findMany({ where: q.status ? { status: q.status } : {}, orderBy: { updatedAt: 'desc' }, take: q.limit });
+      const brandId = await resolveBrandId(q.brandId);
+      const rows = await prisma.lead.findMany({ where: { brandId, ...(q.status ? { status: q.status } : {}) }, orderBy: { updatedAt: 'desc' }, take: q.limit });
       return rows.map(serializeLead);
     } catch (error) {
       return fail(reply, error);
@@ -223,7 +259,13 @@ export async function apiRoutes(app: FastifyInstance) {
     }
   });
 
-  app.get('/api/stats', async () => stats());
+  app.get('/api/stats', async (request, reply) => {
+    try {
+      return await stats(await resolveBrandId(brandQuery.parse(request.query).brandId));
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
 
   // ---------------------------------------------------------------- LinkedIn connector
   app.post<{ Params: { id: string } }>('/api/leads/:id/linkedin', async (request, reply) => {
@@ -239,7 +281,8 @@ export async function apiRoutes(app: FastifyInstance) {
   app.get('/api/linkedin', async () => ({ enabled: linkedinEnabled(), job: linkedinJobState() }));
   app.post('/api/linkedin/backfill', async (request, reply) => {
     try {
-      return await startLinkedInBackfill(linkedinBackfillBody.parse(request.body ?? {}));
+      const body = linkedinBackfillBody.parse(request.body ?? {});
+      return await startLinkedInBackfill({ ...body, brandId: await resolveBrandId(body.brandId) });
     } catch (error) {
       return fail(reply, error);
     }
@@ -247,10 +290,16 @@ export async function apiRoutes(app: FastifyInstance) {
   app.post('/api/linkedin/stop', async () => stopLinkedInBackfill());
 
   // ---------------------------------------------------------------- drafts (review queue)
-  app.get('/api/drafts', async (request) => {
+  app.get('/api/drafts', async (request, reply) => {
     const status = z.enum(['GENERATING', 'PENDING_REVIEW', 'SENT', 'REJECTED', 'FAILED']).optional().parse((request.query as { status?: string }).status);
+    let brandId: string;
+    try {
+      brandId = await resolveBrandId(brandQuery.parse(request.query).brandId);
+    } catch (error) {
+      return fail(reply, error);
+    }
     const drafts = await prisma.draft.findMany({
-      where: status ? { status } : {},
+      where: { lead: { brandId }, ...(status ? { status } : {}) },
       orderBy: { createdAt: 'desc' },
       take: 200,
       include: { lead: { select: DRAFT_LEAD_SELECT } },
@@ -264,7 +313,7 @@ export async function apiRoutes(app: FastifyInstance) {
       const draft = await prisma.draft.findUnique({ where: { id: request.params.id }, include: { lead: true } });
       if (!draft) return reply.code(404).send({ error: 'Draft not found' });
       if (draft.status !== 'PENDING_REVIEW') return reply.code(409).send({ error: `Draft is ${draft.status}, not pending review` });
-      const flags = checkDraft({ ...body, paperTitle: draft.lead.paperTitle, address: config.macwillAddress, bannedNames: config.bannedNames });
+      const flags = checkBrandDraft(await getBrand(await resolveBrandId(draft.lead.brandId)), draft.lead, body);
       await prisma.draft.update({ where: { id: draft.id }, data: { ...body, flags } });
       await bus.event({ agent: 'outreach', type: 'draft_edited', leadId: draft.leadId, message: `Draft for ${draft.lead.name} edited by reviewer`, data: { draftId: draft.id, flags } });
       return await publishDraft(draft.id);
@@ -282,7 +331,7 @@ export async function apiRoutes(app: FastifyInstance) {
       const lead = draft.lead;
       if (lead.status !== 'QUALIFIED') return reply.code(409).send({ error: `Lead is ${lead.status}; only QUALIFIED leads can be emailed` });
       if (!lead.email) return reply.code(409).send({ error: 'Lead has no email' });
-      const flags = checkDraft({ subject: draft.subject, body: draft.body, paperTitle: lead.paperTitle, address: config.macwillAddress, bannedNames: config.bannedNames });
+      const flags = checkBrandDraft(await getBrand(await resolveBrandId(lead.brandId)), lead, draft);
       if (flags.length) {
         await prisma.draft.update({ where: { id: draft.id }, data: { flags } });
         await publishDraft(draft.id);
@@ -350,7 +399,7 @@ export async function apiRoutes(app: FastifyInstance) {
 
   // ---------------------------------------------------------------- demo data
   app.post('/api/demo/reset', async (_request, reply) => {
-    if (runManager.current()) return reply.code(409).send({ error: 'Stop the current run first' });
+    if (runManager.anyActive()) return reply.code(409).send({ error: 'Stop the running runs first' });
     const demoRuns = await prisma.run.findMany({ where: { mode: 'DEMO' }, select: { id: true } });
     const ids = demoRuns.map((r) => r.id);
     const where: Prisma.AgentEventWhereInput = { runId: { in: ids } };

@@ -84,15 +84,16 @@ export class LinkedInJobConflict extends Error {}
  * Look up every lead that has not been checked yet (or `recheck` = all leads without a profile),
  * one at a time, in the background. Returns at once with the job state.
  */
-export function startLinkedInBackfill(options: { recheck?: boolean; limit?: number } = {}): Promise<LinkedInJobState> {
+export function startLinkedInBackfill(options: { recheck?: boolean; limit?: number; brandId?: string } = {}): Promise<LinkedInJobState> {
   if (job.running) throw new LinkedInJobConflict('A LinkedIn lookup is already running');
   if (!linkedinEnabled()) throw new LinkedInNotConfigured();
-  const where: Prisma.LeadWhereInput = options.recheck ? { linkedinUrl: null, isDemo: false } : { linkedinCheckedAt: null, isDemo: false };
+  const brand: Prisma.LeadWhereInput = options.brandId ? { brandId: options.brandId } : {};
+  const where: Prisma.LeadWhereInput = options.recheck ? { ...brand, linkedinUrl: null, isDemo: false } : { ...brand, linkedinCheckedAt: null, isDemo: false };
   return (async () => {
     const leads = await prisma.lead.findMany({ where, orderBy: { updatedAt: 'desc' }, take: options.limit ?? 200 });
     Object.assign(job, { running: true, total: leads.length, done: 0, found: 0, failed: 0, startedAt: new Date().toISOString(), endedAt: null, error: null, stop: false });
     publishJob();
-    await bus.event({ agent: 'linkedin', type: 'linkedin_backfill_started', message: `Looking up LinkedIn profiles for ${leads.length} leads` });
+    await bus.event({ brandId: options.brandId ?? null, agent: 'linkedin', type: 'linkedin_backfill_started', message: `Looking up LinkedIn profiles for ${leads.length} leads` });
 
     void (async () => {
       try {
@@ -117,6 +118,7 @@ export function startLinkedInBackfill(options: { recheck?: boolean; limit?: numb
         job.endedAt = new Date().toISOString();
         publishJob();
         await bus.event({
+          brandId: options.brandId ?? null,
           agent: 'linkedin',
           type: 'linkedin_backfill_done',
           level: job.error ? 'error' : 'success',

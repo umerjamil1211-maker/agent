@@ -11,6 +11,7 @@ import { ensureAdminUser, installAuth } from './routes/auth.js';
 import { smtpRoutes } from './routes/smtp.js';
 import { whatsappRoutes } from './routes/whatsapp.js';
 import { sourceRoutes } from './routes/sources.js';
+import { brandRoutes } from './routes/brands.js';
 import { recoverStrategy } from './agents/strategist.js';
 import { streamRoutes } from './routes/stream.js';
 
@@ -22,7 +23,7 @@ const LOCAL_DASHBOARD = /^http:\/\/(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192
 
 await app.register(cors, {
   origin: (origin, callback) => callback(null, !origin || allowedOrigins.includes(origin) || LOCAL_DASHBOARD.test(origin)),
-  methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   // The session cookie rides along with the dashboard's requests.
   credentials: true,
 });
@@ -33,6 +34,7 @@ await app.register(apiRoutes);
 await app.register(smtpRoutes);
 await app.register(whatsappRoutes);
 await app.register(sourceRoutes);
+await app.register(brandRoutes);
 
 await ensureAdminUser();
 

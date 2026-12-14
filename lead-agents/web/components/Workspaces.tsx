@@ -1,0 +1,746 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import { ArrowRight, ExternalLink, Globe, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '@/lib/api';
+import { brandColor, CATEGORY_ICONS, categoryIcon, COLOR_KEYS, ENGINE_LABEL } from '@/lib/brands';
+import type { BrandEngine, BrandSummary, CategorySummary, RunInfo, Workspaces as WorkspacesData } from '@/lib/types';
+import { cn } from '@/lib/utils';
+import { BrandMark, LiveDot } from './BrandSwitcher';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from './ui/alert-dialog';
+import { Badge } from './ui/badge';
+import { Button } from './ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from './ui/dropdown-menu';
+import { Input } from './ui/input';
+import { Label } from './ui/label';
+import { Skeleton } from './ui/skeleton';
+import { Textarea } from './ui/textarea';
+
+function message(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+const call = <T,>(path: string, method: string, body?: unknown) => api<T>(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+
+const PLAN_LABEL: Record<BrandSummary['plan'], { text: string; tone: 'success' | 'warning' | 'muted' | 'danger' | 'info' }> = {
+  none: { text: 'Not analysed', tone: 'muted' },
+  analysing: { text: 'AI reading website', tone: 'info' },
+  ready: { text: 'Plan ready to apply', tone: 'warning' },
+  applied: { text: 'Plan in use', tone: 'success' },
+  failed: { text: 'Analysis failed', tone: 'danger' },
+};
+
+const selectClass =
+  'h-9 w-full rounded-md border border-input bg-background px-3 text-[13px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
+function host(url: string) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return url;
+  }
+}
+
+// ---------------------------------------------------------------- dialogs
+
+/** Add a brand: a category, a name and the website. The AI reads the site as soon as it is saved. */
+export function AddBrandDialog({
+  open,
+  onOpenChange,
+  categories,
+  defaultCategoryId,
+  onCreated,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  categories: CategorySummary[];
+  defaultCategoryId?: string;
+  onCreated: (brand: { id: string; name: string }) => void;
+}) {
+  const [categoryId, setCategoryId] = useState('');
+  const [name, setName] = useState('');
+  const [website, setWebsite] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setCategoryId(defaultCategoryId ?? categories[0]?.id ?? '');
+    setName('');
+    setWebsite('');
+  }, [open, defaultCategoryId, categories]);
+
+  // A name from the address when none is typed: "digitalgravity.ae" -> "Digitalgravity".
+  const suggested = (() => {
+    const h = host(/^https?:\/\//.test(website) ? website : `https://${website}`).split('.')[0] ?? '';
+    return h ? h.charAt(0).toUpperCase() + h.slice(1) : '';
+  })();
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      const brand = await call<{ id: string; name: string }>('/api/brands', 'POST', { categoryId, name: name.trim() || suggested, websiteUrl: website.trim() });
+      toast.success(`${brand.name} added: the AI is reading its website to plan the lead sources`);
+      onOpenChange(false);
+      onCreated(brand);
+    } catch (error) {
+      toast.error(message(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Add a brand</DialogTitle>
+          <DialogDescription>
+            Give the brand&apos;s website. The Source strategist reads it, works out who buys from this brand, and plans where its agents look for leads.
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          id="add-brand"
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (website.trim() && categoryId) void save();
+          }}
+        >
+          <div className="space-y-1.5">
+            <Label htmlFor="brand-website">Website</Label>
+            <div className="relative">
+              <Globe className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input id="brand-website" autoFocus inputMode="url" placeholder="example.com" value={website} onChange={(e) => setWebsite(e.target.value)} className="pl-9" />
+            </div>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="brand-name">Brand name</Label>
+              <Input id="brand-name" placeholder={suggested || 'e.g. Pixel Forge'} value={name} onChange={(e) => setName(e.target.value)} maxLength={80} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="brand-category">Category</Label>
+              <select id="brand-category" className={selectClass} value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </form>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button type="submit" form="add-brand" disabled={busy || !website.trim() || !categoryId || (!name.trim() && !suggested)}>
+            {busy ? <Loader2 className="animate-spin" /> : <Sparkles />} Add and analyse
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function CategoryDialog({ open, onOpenChange, category, onSaved }: { open: boolean; onOpenChange: (o: boolean) => void; category: CategorySummary | null; onSaved: () => void }) {
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [icon, setIcon] = useState('folder');
+  const [color, setColor] = useState('emerald');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setName(category?.name ?? '');
+    setDescription(category?.description ?? '');
+    setIcon(category?.icon ?? 'briefcase');
+    setColor(category?.color ?? 'sky');
+  }, [open, category]);
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      const body = { name: name.trim(), description: description.trim() || undefined, icon, color };
+      if (category) await call(`/api/categories/${category.id}`, 'PATCH', body);
+      else await call('/api/categories', 'POST', body);
+      toast.success(category ? 'Category saved' : `Category “${body.name}” added`);
+      onOpenChange(false);
+      onSaved();
+    } catch (error) {
+      toast.error(message(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{category ? 'Edit category' : 'New category'}</DialogTitle>
+          <DialogDescription>A line of business, such as Trade or IT services. Its brands each get their own agents and leads.</DialogDescription>
+        </DialogHeader>
+        <form
+          id="category-form"
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (name.trim().length >= 2) void save();
+          }}
+        >
+          <div className="space-y-1.5">
+            <Label htmlFor="category-name">Name</Label>
+            <Input id="category-name" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Real estate" maxLength={60} />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="category-description">Description</Label>
+            <Input id="category-description" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional" maxLength={200} />
+          </div>
+          <fieldset className="space-y-1.5">
+            <legend className="text-sm font-medium">Icon</legend>
+            <div className="flex flex-wrap gap-1.5">
+              {Object.entries(CATEGORY_ICONS).map(([key, Icon]) => (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={icon === key}
+                  aria-label={key.replace('-', ' ')}
+                  onClick={() => setIcon(key)}
+                  className={cn(
+                    'grid h-9 w-9 place-items-center rounded-md border text-muted-foreground transition-colors hover:text-foreground',
+                    icon === key && 'border-primary bg-primary/10 text-primary',
+                  )}
+                >
+                  <Icon className="h-4 w-4" />
+                </button>
+              ))}
+            </div>
+          </fieldset>
+          <ColorPicker value={color} onChange={setColor} />
+        </form>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button type="submit" form="category-form" disabled={busy || name.trim().length < 2}>
+            {busy && <Loader2 className="animate-spin" />} {category ? 'Save' : 'Add category'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ColorPicker({ value, onChange }: { value: string; onChange: (c: string) => void }) {
+  return (
+    <fieldset className="space-y-1.5">
+      <legend className="text-sm font-medium">Colour</legend>
+      <div className="flex flex-wrap gap-2">
+        {COLOR_KEYS.map((key) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={value === key}
+            aria-label={key}
+            onClick={() => onChange(key)}
+            className={cn('h-7 w-7 rounded-full ring-offset-2 ring-offset-card transition-shadow', value === key && 'ring-2 ring-foreground')}
+            style={{ background: brandColor(key).mark }}
+          />
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+/** Everything the agents use about a brand: name, site, category, how leads are found, services, signature. */
+function EditBrandDialog({
+  open,
+  onOpenChange,
+  brand,
+  categories,
+  onSaved,
+}: {
+  open: boolean;
+  onOpenChange: (o: boolean) => void;
+  brand: BrandSummary | null;
+  categories: CategorySummary[];
+  onSaved: () => void;
+}) {
+  const [form, setForm] = useState({ name: '', websiteUrl: '', categoryId: '', color: 'emerald', engine: 'web' as BrandEngine, senderName: '', address: '' });
+  const [services, setServices] = useState<string[]>([]);
+  const [newService, setNewService] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open || !brand) return;
+    setForm({
+      name: brand.name,
+      websiteUrl: brand.websiteUrl,
+      categoryId: brand.categoryId,
+      color: brand.color,
+      engine: brand.engine,
+      senderName: brand.senderName ?? '',
+      address: brand.address ?? '',
+    });
+    setServices(brand.services.map((s) => s.name));
+    setNewService('');
+  }, [open, brand]);
+
+  if (!brand) return null;
+  const set = <K extends keyof typeof form>(key: K, value: (typeof form)[K]) => setForm((f) => ({ ...f, [key]: value }));
+  const addService = () => {
+    const s = newService.trim();
+    if (s.length < 2 || services.includes(s) || services.length >= 12) return;
+    setServices([...services, s]);
+    setNewService('');
+  };
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      await call(`/api/brands/${brand.id}`, 'PATCH', {
+        ...form,
+        senderName: form.senderName.trim() || null,
+        address: form.address.trim() || null,
+        services,
+      });
+      toast.success(`${form.name} saved`);
+      onOpenChange(false);
+      onSaved();
+    } catch (error) {
+      toast.error(message(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-xl">
+        <DialogHeader>
+          <DialogTitle>Edit {brand.name}</DialogTitle>
+          <DialogDescription>The analyst matches these services to every lead, and the outreach agent signs and addresses emails with them.</DialogDescription>
+        </DialogHeader>
+        <form
+          id="edit-brand"
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void save();
+          }}
+        >
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="eb-name">Name</Label>
+              <Input id="eb-name" value={form.name} onChange={(e) => set('name', e.target.value)} maxLength={80} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="eb-site">Website</Label>
+              <Input id="eb-site" value={form.websiteUrl} onChange={(e) => set('websiteUrl', e.target.value)} inputMode="url" />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="eb-category">Category</Label>
+              <select id="eb-category" className={selectClass} value={form.categoryId} onChange={(e) => set('categoryId', e.target.value)}>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="eb-engine">Leads come from</Label>
+              <select id="eb-engine" className={selectClass} value={form.engine} onChange={(e) => set('engine', e.target.value as BrandEngine)}>
+                <option value="web">Web search (businesses, people)</option>
+                <option value="papers">Research papers (academic authors)</option>
+              </select>
+            </div>
+          </div>
+
+          <fieldset className="space-y-1.5">
+            <legend className="text-sm font-medium">Services</legend>
+            <div className="flex flex-wrap gap-1.5">
+              {services.length === 0 && <span className="text-[13px] text-muted-foreground">None yet: the AI fills these in when it reads the website.</span>}
+              {services.map((s) => (
+                <span key={s} className="inline-flex h-7 items-center gap-1 rounded-full bg-secondary pl-3 pr-1 text-xs">
+                  {s}
+                  <button type="button" onClick={() => setServices(services.filter((x) => x !== s))} className="grid h-5 w-5 place-items-center rounded-full hover:bg-accent" aria-label={`Remove ${s}`}>
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <Input
+                aria-label="Add a service"
+                value={newService}
+                onChange={(e) => setNewService(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    addService();
+                  }
+                }}
+                placeholder="Add a service"
+                maxLength={80}
+              />
+              <Button type="button" variant="outline" onClick={addService} disabled={newService.trim().length < 2}>
+                <Plus /> Add
+              </Button>
+            </div>
+          </fieldset>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="eb-sender">Email sign-off</Label>
+              <Input id="eb-sender" value={form.senderName} onChange={(e) => set('senderName', e.target.value)} placeholder={`The ${form.name} team`} maxLength={80} />
+            </div>
+            <ColorPicker value={form.color} onChange={(c) => set('color', c)} />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="eb-address">Postal address in the email footer</Label>
+            <Textarea id="eb-address" rows={2} value={form.address} onChange={(e) => set('address', e.target.value)} placeholder="Leave empty to use the server's address" maxLength={200} />
+          </div>
+        </form>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button type="submit" form="edit-brand" disabled={busy || form.name.trim().length < 2}>
+            {busy && <Loader2 className="animate-spin" />} Save
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// ---------------------------------------------------------------- page
+
+function BrandRow({
+  brand,
+  run,
+  current,
+  onOpen,
+  onEdit,
+  onAnalyse,
+  onDelete,
+}: {
+  brand: BrandSummary;
+  run?: RunInfo;
+  current: boolean;
+  onOpen: () => void;
+  onEdit: () => void;
+  onAnalyse: () => void;
+  onDelete: () => void;
+}) {
+  const plan = PLAN_LABEL[brand.plan];
+  const target = run?.stats?.target ?? 0;
+  return (
+    <li className="group flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 transition-colors hover:bg-muted/40 sm:flex-nowrap">
+      <BrandMark name={brand.name} color={brand.color} />
+      <div className="min-w-0 flex-1 basis-48">
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={onOpen} className="truncate text-[13.5px] font-medium hover:underline hover:underline-offset-4">
+            {brand.name}
+          </button>
+          {current && <span className="rounded-full bg-muted px-1.5 py-px text-[10.5px] font-medium text-muted-foreground">Open now</span>}
+        </div>
+        <a
+          href={brand.websiteUrl}
+          target="_blank"
+          rel="noreferrer noopener"
+          className="mt-0.5 inline-flex max-w-full items-center gap-1 truncate text-xs text-muted-foreground hover:text-foreground"
+        >
+          {host(brand.websiteUrl)} <ExternalLink className="h-3 w-3 shrink-0" />
+        </a>
+      </div>
+      <div className="hidden w-32 shrink-0 text-xs text-muted-foreground md:block">{ENGINE_LABEL[brand.engine]}</div>
+      <div className="w-36 shrink-0">
+        {run ? (
+          <span className="inline-flex items-center gap-2 text-xs font-medium text-brand-700">
+            <LiveDot paused={run.status === 'PAUSED' || run.paused} />
+            {run.status === 'PAUSED' || run.paused ? 'Paused' : 'Running'}
+            {target ? <span className="tabular-nums text-muted-foreground">{Math.min(run.stats.qualified, target)}/{target}</span> : null}
+          </span>
+        ) : (
+          <Badge variant={plan.tone} className="font-normal">
+            {brand.plan === 'analysing' && <Loader2 className="h-3 w-3 animate-spin" />}
+            {plan.text}
+          </Badge>
+        )}
+      </div>
+      <div className="w-28 shrink-0 text-right text-xs tabular-nums text-muted-foreground">
+        <span className="text-[13px] font-medium text-foreground">{brand.qualified}</span> qualified
+        <div>{brand.leads} leads</div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1">
+        <Button size="sm" variant="outline" onClick={onOpen}>
+          Open <ArrowRight />
+        </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button size="icon" variant="ghost" className="h-8 w-8" aria-label={`More for ${brand.name}`}>
+              <MoreHorizontal />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={onEdit}>
+              <Pencil className="h-4 w-4" /> Edit brand
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={onAnalyse} disabled={brand.plan === 'analysing'}>
+              <RefreshCw className="h-4 w-4" /> Analyse website again
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={onDelete} className="text-red-600 focus:text-red-600" disabled={Boolean(run)}>
+              <Trash2 className="h-4 w-4" /> Delete brand
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    </li>
+  );
+}
+
+export function Workspaces({
+  data,
+  currentBrandId,
+  activeRuns,
+  onOpenBrand,
+  onChanged,
+  addBrandOpen,
+  setAddBrandOpen,
+}: {
+  data: WorkspacesData | null;
+  currentBrandId: string | null;
+  activeRuns: Record<string, RunInfo>;
+  onOpenBrand: (id: string, view?: 'overview' | 'sources') => void;
+  onChanged: () => Promise<void> | void;
+  addBrandOpen: boolean;
+  setAddBrandOpen: (open: boolean) => void;
+}) {
+  const [addIn, setAddIn] = useState<string | undefined>(undefined);
+  const [categoryDialog, setCategoryDialog] = useState<{ open: boolean; category: CategorySummary | null }>({ open: false, category: null });
+  const [editing, setEditing] = useState<BrandSummary | null>(null);
+  const [deleting, setDeleting] = useState<BrandSummary | null>(null);
+  const [deletingCategory, setDeletingCategory] = useState<CategorySummary | null>(null);
+
+  // A brand being analysed: refresh until the AI is done.
+  const analysing = data?.categories.some((c) => c.brands.some((b) => b.plan === 'analysing'));
+  useEffect(() => {
+    if (!analysing) return;
+    const t = setInterval(() => void onChanged(), 4000);
+    return () => clearInterval(t);
+  }, [analysing, onChanged]);
+
+  if (!data) {
+    return (
+      <div className="space-y-4">
+        <Skeleton className="h-10 w-72" />
+        <Skeleton className="h-48 w-full" />
+        <Skeleton className="h-32 w-full" />
+      </div>
+    );
+  }
+
+  const categories = data.categories;
+  const brandCount = categories.reduce((n, c) => n + c.brands.length, 0);
+  const runningCount = Object.keys(activeRuns).length;
+
+  const analyse = async (b: BrandSummary) => {
+    try {
+      await call('/api/sources/analyze', 'POST', { brandId: b.id });
+      toast.success(`The AI is reading ${host(b.websiteUrl)} again`);
+      await onChanged();
+    } catch (error) {
+      toast.error(message(error));
+    }
+  };
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="max-w-2xl">
+          <h2 className="text-lg font-semibold tracking-[-0.01em]">Categories and brands</h2>
+          <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
+            Each brand has its own agent team, lead sources, leads and review queue, and brands run at the same time.{' '}
+            <span className="tabular-nums">
+              {brandCount} brand{brandCount === 1 ? '' : 's'} in {categories.length} categories{runningCount ? ` · ${runningCount} running now` : ''}.
+            </span>
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <Button variant="outline" onClick={() => setCategoryDialog({ open: true, category: null })}>
+            <Plus /> New category
+          </Button>
+          <Button
+            onClick={() => {
+              setAddIn(undefined);
+              setAddBrandOpen(true);
+            }}
+          >
+            <Sparkles /> Add a brand
+          </Button>
+        </div>
+      </div>
+
+      {categories.map((c) => {
+        const Icon = categoryIcon(c.icon);
+        const color = brandColor(c.color);
+        return (
+          <section key={c.id} aria-labelledby={`cat-${c.id}`} className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg" style={{ background: color.soft, color: color.text }}>
+                  <Icon className="h-[18px] w-[18px]" />
+                </span>
+                <div className="min-w-0">
+                  <h3 id={`cat-${c.id}`} className="truncate text-[15px] font-semibold tracking-[-0.01em]">
+                    {c.name}
+                  </h3>
+                  {c.description && <p className="truncate text-xs text-muted-foreground">{c.description}</p>}
+                </div>
+              </div>
+              <div className="flex items-center gap-1">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setAddIn(c.id);
+                    setAddBrandOpen(true);
+                  }}
+                >
+                  <Plus /> Brand
+                </Button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="icon" variant="ghost" className="h-8 w-8" aria-label={`More for ${c.name}`}>
+                      <MoreHorizontal />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuItem onSelect={() => setCategoryDialog({ open: true, category: c })}>
+                      <Pencil className="h-4 w-4" /> Edit category
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setDeletingCategory(c)} disabled={c.brands.length > 0} className="text-red-600 focus:text-red-600">
+                      <Trash2 className="h-4 w-4" /> Delete category
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+            </div>
+
+            {c.brands.length ? (
+              <ul className="divide-y overflow-hidden rounded-xl border bg-card">
+                {c.brands.map((b) => (
+                  <BrandRow
+                    key={b.id}
+                    brand={b}
+                    run={activeRuns[b.id]}
+                    current={b.id === currentBrandId}
+                    onOpen={() => onOpenBrand(b.id, b.plan === 'ready' || b.plan === 'none' || b.plan === 'failed' ? 'sources' : 'overview')}
+                    onEdit={() => setEditing(b)}
+                    onAnalyse={() => void analyse(b)}
+                    onDelete={() => setDeleting(b)}
+                  />
+                ))}
+              </ul>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setAddIn(c.id);
+                  setAddBrandOpen(true);
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-6 text-[13px] text-muted-foreground transition-colors hover:border-input hover:bg-muted/30 hover:text-foreground"
+              >
+                <Plus className="h-4 w-4" /> Add the first {c.name} brand: paste its website and the AI plans its lead sources
+              </button>
+            )}
+          </section>
+        );
+      })}
+
+      <AddBrandDialog
+        open={addBrandOpen}
+        onOpenChange={setAddBrandOpen}
+        categories={categories}
+        defaultCategoryId={addIn}
+        onCreated={async (b) => {
+          await onChanged();
+          onOpenBrand(b.id, 'sources');
+        }}
+      />
+      <CategoryDialog open={categoryDialog.open} onOpenChange={(open) => setCategoryDialog((d) => ({ ...d, open }))} category={categoryDialog.category} onSaved={() => void onChanged()} />
+      <EditBrandDialog open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)} brand={editing} categories={categories} onSaved={() => void onChanged()} />
+
+      <AlertDialog open={Boolean(deleting)} onOpenChange={(o) => !o && setDeleting(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {deleting?.name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Its {deleting?.leads ?? 0} leads, their drafts, its runs and its activity are deleted with it. This cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep it</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              onClick={async () => {
+                const b = deleting;
+                if (!b) return;
+                try {
+                  await call(`/api/brands/${b.id}`, 'DELETE');
+                  toast.success(`${b.name} deleted`);
+                  await onChanged();
+                } catch (error) {
+                  toast.error(message(error));
+                }
+              }}
+            >
+              Delete brand
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={Boolean(deletingCategory)} onOpenChange={(o) => !o && setDeletingCategory(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete the {deletingCategory?.name} category?</AlertDialogTitle>
+            <AlertDialogDescription>It has no brands, so nothing else is removed.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep it</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={async () => {
+                const c = deletingCategory;
+                if (!c) return;
+                try {
+                  await call(`/api/categories/${c.id}`, 'DELETE');
+                  await onChanged();
+                } catch (error) {
+                  toast.error(message(error));
+                }
+              }}
+            >
+              Delete category
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}

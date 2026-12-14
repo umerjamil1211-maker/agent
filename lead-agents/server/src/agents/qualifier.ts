@@ -2,6 +2,7 @@ import type { Lead, Prisma } from '@prisma/client';
 import { config } from '../config.js';
 import { bus } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
+import { currentBrandId } from '../lib/brand-context.js';
 import { serializeLead } from '../lib/serialize.js';
 import { daysAgo, normalizeDoi, normalizeName, surnameOf } from '../lib/util.js';
 import type { Prospect, RunContext } from '../orchestrator/types.js';
@@ -16,8 +17,9 @@ export interface DuplicateMatch {
  * Dedupe on: lowercase email, normalized phone, ORCID, OpenAlex author ID, DOI + author,
  * and fuzzy name + institution (Levenshtein similarity >= 0.92).
  */
-export async function findDuplicate(p: Prospect, excludeId?: string): Promise<DuplicateMatch | null> {
-  const notSelf: Prisma.LeadWhereInput = excludeId ? { id: { not: excludeId } } : {};
+export async function findDuplicate(p: Prospect, excludeId?: string, brandId: string | null = currentBrandId()): Promise<DuplicateMatch | null> {
+  // A person can be a lead of several brands (a researcher may also need a website): dedupe within the brand.
+  const notSelf: Prisma.LeadWhereInput = { ...(excludeId ? { id: { not: excludeId } } : {}), ...(brandId ? { brandId } : {}) };
   const select = { id: true, name: true, institution: true, status: true } as const;
   const checks: { where: Prisma.LeadWhereInput; reason: string }[] = [];
   if (p.email) checks.push({ where: { email: p.email.value.toLowerCase() }, reason: `same email ${p.email.value}` });
@@ -26,6 +28,9 @@ export async function findDuplicate(p: Prospect, excludeId?: string): Promise<Du
   if (p.author.openalexId) checks.push({ where: { openalexId: p.author.openalexId }, reason: `same OpenAlex author ${p.author.openalexId}` });
   const doi = normalizeDoi(p.paper.doi);
   if (doi) checks.push({ where: { doi, nameNormalized: normalizeName(p.author.name) }, reason: `same DOI + author (${doi})` });
+  if (p.leadType === 'business' && p.author.institutionDomain) {
+    checks.push({ where: { institutionDomain: p.author.institutionDomain, leadType: 'business' }, reason: `same company website ${p.author.institutionDomain}` });
+  }
 
   for (const check of checks) {
     const lead = await prisma.lead.findFirst({ where: { ...check.where, ...notSelf }, select });
@@ -81,18 +86,22 @@ async function isSuppressed(p: Prospect): Promise<boolean> {
   return (await prisma.suppression.count({ where: { OR: or } })) > 0;
 }
 
-async function contactedRecently(p: Prospect): Promise<boolean> {
+async function contactedRecently(p: Prospect, brandId: string): Promise<boolean> {
   const or: Prisma.LeadWhereInput[] = [];
   if (p.existingLeadId) or.push({ id: p.existingLeadId });
   if (p.email) or.push({ email: p.email.value.toLowerCase() });
   if (p.author.orcid) or.push({ orcid: p.author.orcid });
   if (!or.length) return false;
-  return (await prisma.lead.count({ where: { OR: or, contactedAt: { gte: daysAgo(config.RECONTACT_DAYS) } } })) > 0;
+  return (await prisma.lead.count({ where: { OR: or, brandId, contactedAt: { gte: daysAgo(config.RECONTACT_DAYS) } } })) > 0;
 }
 
 function leadData(p: Prospect, decision: QualificationResult, ctx: RunContext): Prisma.LeadUncheckedCreateInput {
   const analysis = p.analysis;
   return {
+    brandId: ctx.brand.id,
+    leadType: p.leadType ?? 'author',
+    website: p.website ?? null,
+    jobTitle: p.jobTitle ?? null,
     runId: ctx.runId,
     isDemo: ctx.demo,
     name: p.author.name,
@@ -154,7 +163,7 @@ function linkedinData(p: Prospect): Partial<Prisma.LeadUncheckedCreateInput> {
  * (duplicates are logged and never inserted).
  */
 export async function qualifyProspect(p: Prospect, ctx: RunContext): Promise<Lead | null> {
-  const duplicate = await findDuplicate(p, p.existingLeadId);
+  const duplicate = await findDuplicate(p, p.existingLeadId, ctx.brand.id);
   if (duplicate) {
     ctx.stats.duplicates += 1;
     await ctx.emit('qualifier', 'duplicate_skipped', `Duplicate skipped: ${p.author.name} matches existing lead ${duplicate.lead.name} (${duplicate.reason})`, {
@@ -170,7 +179,7 @@ export async function qualifyProspect(p: Prospect, ctx: RunContext): Promise<Lea
     phone: p.phone,
     fitScore: p.analysis?.fitScore ?? 0,
     suppressed: await isSuppressed(p),
-    contactedRecently: await contactedRecently(p),
+    contactedRecently: await contactedRecently(p, ctx.brand.id),
     fitThreshold: config.FIT_THRESHOLD,
     recontactDays: config.RECONTACT_DAYS,
   });

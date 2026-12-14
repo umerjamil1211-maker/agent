@@ -29,9 +29,11 @@ const searxngResponse = z.object({
 });
 
 /** SearXNG: a free metasearch engine you run yourself (Docker). Needs `json` in its search.formats setting. */
-async function searchSearxng(query: string, max: number): Promise<SearchResult[]> {
+async function searchSearxng(query: string, max: number, page = 1, recent = false): Promise<SearchResult[]> {
   const url = new URL('/search', config.SEARXNG_URL);
   url.searchParams.set('q', query);
+  if (recent) url.searchParams.set('time_range', 'year');
+  if (page > 1) url.searchParams.set('pageno', String(page));
   url.searchParams.set('format', 'json');
   const response = await fetch(url, { signal: AbortSignal.timeout(20_000), headers: { accept: 'application/json' } });
   if (!response.ok) throw new Error(`SearXNG search failed: HTTP ${response.status}${response.status === 403 ? ' (enable the json format in settings.yml)' : ''}`);
@@ -76,15 +78,19 @@ async function searchOpenAI(query: string, domain: string | undefined, max: numb
   return results.slice(0, max);
 }
 
-/** Web search through Tavily, Serper or OpenAI. `domain` restricts results to that site. */
-export async function searchWeb(query: string, options: { domain?: string; max?: number } = {}): Promise<SearchResult[]> {
+/**
+ * Web search through Tavily, Serper, SearXNG or OpenAI. `domain` restricts results to that site;
+ * `page` (Serper and SearXNG) reads further result pages of the same search.
+ */
+export async function searchWeb(query: string, options: { domain?: string; max?: number; page?: number; recent?: boolean } = {}): Promise<SearchResult[]> {
   const max = options.max ?? 6;
+  const page = Math.max(1, options.page ?? 1);
   let results: SearchResult[];
 
   if (config.SEARCH_PROVIDER === 'openai') {
     results = await searchOpenAI(query, options.domain, max);
   } else if (config.SEARCH_PROVIDER === 'searxng') {
-    results = (await searchSearxng(options.domain ? `${query} site:${options.domain}` : query, max)).filter(
+    results = (await searchSearxng(options.domain ? `${query} site:${options.domain}` : query, max, page, options.recent)).filter(
       (r) => !options.domain || hostOf(r.url).endsWith(options.domain.replace(/^www\./, '')),
     );
   } else if (!config.SEARCH_API_KEY) {
@@ -109,7 +115,7 @@ export async function searchWeb(query: string, options: { domain?: string; max?:
     const response = await fetch('https://google.serper.dev/search', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': config.SEARCH_API_KEY! },
-      body: JSON.stringify({ q: options.domain ? `${query} site:${options.domain}` : query, num: max }),
+      body: JSON.stringify({ q: options.domain ? `${query} site:${options.domain}` : query, num: max, ...(page > 1 ? { page } : {}), ...(options.recent ? { tbs: 'qdr:y' } : {}) }),
       signal: AbortSignal.timeout(20_000),
     });
     if (!response.ok) throw new Error(`Serper search failed: HTTP ${response.status}`);

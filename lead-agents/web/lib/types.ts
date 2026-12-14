@@ -32,6 +32,7 @@ export interface WorkerState {
 }
 
 export interface AgentState {
+  brandId?: string | null;
   key: AgentKey;
   name: string;
   role: string;
@@ -48,6 +49,7 @@ export interface AgentState {
 
 export interface AgentEvent {
   id: string;
+  brandId?: string | null;
   runId: string | null;
   agent: EventAgent;
   type: string;
@@ -76,6 +78,8 @@ export interface RunStats {
 
 export interface RunInfo {
   id: string;
+  brandId?: string | null;
+  brandName?: string;
   mode: 'LIVE' | 'DEMO';
   status: 'RUNNING' | 'PAUSED' | 'STOPPED' | 'COMPLETED' | 'FAILED';
   params: Record<string, unknown>;
@@ -109,6 +113,11 @@ export interface ContactEntry {
 
 export interface Lead {
   id: string;
+  brandId: string | null;
+  /** author = academic author found through a paper; business = company / person found on the web */
+  leadType: 'author' | 'business';
+  website: string | null;
+  jobTitle: string | null;
   runId: string | null;
   isDemo: boolean;
   name: string;
@@ -165,6 +174,7 @@ export interface Lead {
 
 export interface Draft {
   id: string;
+  brandId?: string | null;
   leadId: string;
   subject: string;
   body: string;
@@ -178,6 +188,7 @@ export interface Draft {
   sentAt: string | null;
   lead?: {
     id: string;
+    leadType?: 'author' | 'business';
     name: string;
     institution: string | null;
     email: string | null;
@@ -208,16 +219,20 @@ export interface LinkedInJob {
   error: string | null;
 }
 
+export type BrandEngine = 'papers' | 'web';
+
 export interface ServerState {
+  brand: { id: string; name: string; websiteUrl: string; engine: BrandEngine; categoryId: string; categoryName: string };
   agents: AgentState[];
   run: RunInfo | null;
+  activeRuns?: RunInfo[];
   lastRun: RunInfo | null;
   live: { ready: boolean; missing: string[]; warnings: string[] };
   mailer: boolean;
   whatsapp?: { enabled: boolean; ready: boolean };
   linkedin?: { enabled: boolean; job: LinkedInJob };
   defaultMode: 'live' | 'demo';
-  defaults: { topics: string[]; sources?: string[]; strategyApplied?: boolean; countries?: { code: string; name: string }[]; maxLeads: number; sinceDays: number; fitThreshold: number; team?: { scouts?: number; researchers: number; phoneHunters: number; analysts: number; writers: number } };
+  defaults: { topics: string[]; queries?: string[]; selectedCountries?: string[]; sources?: string[]; strategyApplied?: boolean; countries?: { code: string; name: string }[]; maxLeads: number; sinceDays: number; fitThreshold: number; team?: { scouts?: number; researchers: number; phoneHunters: number; analysts: number; writers: number } };
   services: Record<string, string>;
   sourceCatalog?: SourceCatalogEntry[];
 }
@@ -309,12 +324,22 @@ export interface SourceIdea {
   leads: string;
 }
 
+export interface PlannedQuery {
+  query: string;
+  why: string;
+  results: number | null;
+  sample: { title: string; url: string }[];
+}
+
 export interface SourceStrategyInfo {
   websiteUrl: string;
   status: 'idle' | 'running' | 'ready' | 'failed';
-  profile: { businessName: string; summary: string; offerings: string[]; idealCustomers: string[]; buyingSignals: string[] } | null;
+  engine: BrandEngine;
+  profile: { businessName: string; summary: string; offerings: string[]; idealCustomers: string[]; buyingSignals: string[]; engineReason?: string } | null;
   topics: string[];
-  countries: string[];
+  countries: { code: string; name: string }[];
+  queries: PlannedQuery[] | null;
+  appliedQueries: string[];
   sources: SourceVerdict[] | null;
   ideas: SourceIdea[] | null;
   pagesRead: { url: string; title: string }[] | null;
@@ -329,5 +354,39 @@ export interface SourceStrategyInfo {
 export interface SourcesResponse {
   catalog: SourceCatalogEntry[];
   busy: boolean;
+  brand: { id: string; name: string; websiteUrl: string; engine: BrandEngine; services: { key: string; name: string }[] };
   strategy: SourceStrategyInfo;
+}
+
+export interface BrandSummary {
+  id: string;
+  categoryId: string;
+  name: string;
+  slug: string;
+  websiteUrl: string;
+  description: string | null;
+  color: string;
+  engine: BrandEngine;
+  services: { key: string; name: string }[];
+  senderName: string | null;
+  address: string | null;
+  leads: number;
+  qualified: number;
+  pendingReview: number;
+  plan: 'none' | 'analysing' | 'ready' | 'applied' | 'failed';
+  run: { id: string; status: RunInfo['status']; paused?: boolean; stopping?: boolean; qualified: number; target: number; startedAt: string } | null;
+}
+
+export interface CategorySummary {
+  id: string;
+  name: string;
+  slug: string;
+  description: string | null;
+  icon: string;
+  color: string;
+  brands: BrandSummary[];
+}
+
+export interface Workspaces {
+  categories: CategorySummary[];
 }

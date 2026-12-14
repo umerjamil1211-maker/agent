@@ -12,7 +12,11 @@ import { DEFAULT_TOPICS } from '../lib/services.js';
 import { pickSources } from '../agents/researcher/discovery.js';
 import { appliedStrategy } from '../agents/strategist.js';
 import { errorMessage } from '../lib/util.js';
-import { normalizeTargetCountries } from '../lib/regions.js';
+import { normalizeCountryCodes, normalizeTargetCountries } from '../lib/regions.js';
+import { currentBrandId, withBrand } from '../lib/brand-context.js';
+import { getBrand, resolveBrandId, type BrandInfo } from '../lib/brands.js';
+import { searchConfigured } from '../lib/search.js';
+import { webHandlers } from './web.js';
 import { RunControl, StopSignal } from './control.js';
 import { LeadTarget } from './target.js';
 import { linkedinHandlers, liveHandlers } from './live.js';
@@ -21,13 +25,20 @@ import { runPipeline, type PipelineHandlers } from './pipeline.js';
 import { emptyStats, type Prospect, type RunContext, type SourceRecord } from './types.js';
 
 export interface StartParams {
+  /** The brand to find leads for (default: the first brand). */
+  brandId?: string;
   mode?: 'live' | 'demo';
   topics?: string[];
   countries?: string[];
   maxLeads?: number;
   sinceDays?: number;
-  /** papers = OpenAlex / Crossref / PubMed (default); linkedin = the LinkedIn agent finds the authors. */
-  source?: 'papers' | 'linkedin';
+  /**
+   * papers = OpenAlex / Crossref / PubMed (default for a papers brand); linkedin = the LinkedIn agent
+   * finds the authors; web = web searches find businesses and people (always, for a web brand).
+   */
+  source?: 'papers' | 'linkedin' | 'web';
+  /** Web brands: the searches to run (default: the applied plan's). */
+  queries?: string[];
   /** Sub-agents for this run: parallel researchers and phone hunters. */
   researchers?: number;
   phoneHunters?: number;
@@ -69,6 +80,9 @@ function prospectFromLead(lead: Lead): Prospect {
   const p: Prospect = {
     key: randomUUID(),
     existingLeadId: lead.id,
+    leadType: lead.leadType === 'business' ? 'business' : 'author',
+    website: lead.website ?? undefined,
+    jobTitle: lead.jobTitle ?? undefined,
     author: {
       name: lead.name,
       orcid: lead.orcid ?? undefined,
@@ -132,18 +146,34 @@ function prospectFromLead(lead: Lead): Prospect {
 }
 
 class RunManager {
-  private active: ActiveRun | null = null;
-  /** The process is exiting: the active run keeps its RUNNING / PAUSED status so the next start continues it. */
+  /** One run per brand at a time; runs of different brands work in parallel. */
+  private readonly active = new Map<string, ActiveRun>();
+  /** Brands whose run is being created (guards against a double click starting two). */
+  private readonly starting = new Set<string>();
+  /** The process is exiting: active runs keep their RUNNING / PAUSED status so the next start continues them. */
   private exiting = false;
 
-  current() {
-    if (!this.active) return null;
+  /** The active run of a brand (default: the brand of the work running now). */
+  current(brandId: string | null = currentBrandId()) {
+    const active = brandId ? this.active.get(brandId) : undefined;
+    if (!active) return null;
     return {
-      ...serializeRun(this.active.run),
-      stats: this.active.ctx.stats,
-      paused: this.active.control.paused,
-      stopping: this.active.control.stopped,
+      ...serializeRun(active.run),
+      brandId: active.ctx.brand.id,
+      brandName: active.ctx.brand.name,
+      stats: active.ctx.stats,
+      paused: active.control.paused,
+      stopping: active.control.stopped,
     };
+  }
+
+  /** Every brand's active run. */
+  all() {
+    return [...this.active.keys()].map((id) => this.current(id)!).filter(Boolean);
+  }
+
+  anyActive(): boolean {
+    return this.active.size > 0;
   }
 
   private resolveMode(requested?: 'live' | 'demo'): 'LIVE' | 'DEMO' {
@@ -155,57 +185,105 @@ class RunManager {
     return readiness.ready ? 'LIVE' : 'DEMO';
   }
 
+  private claim(brand: BrandInfo) {
+    if (this.active.has(brand.id) || this.starting.has(brand.id)) throw new RunConflictError(`A run is already in progress for ${brand.name}`);
+    this.starting.add(brand.id);
+  }
+
   async start(params: StartParams, options: LaunchOptions = {}): Promise<ReturnType<RunManager['current']>> {
-    if (this.active) throw new RunConflictError('A run is already in progress');
+    const brandId = await resolveBrandId(params.brandId);
+    const brand = await getBrand(brandId);
+    return withBrand(brandId, async () => {
+      this.claim(brand);
+      try {
+        return await this.startFor(brand, params, options);
+      } finally {
+        this.starting.delete(brandId);
+      }
+    });
+  }
+
+  private async startFor(brand: BrandInfo, params: StartParams, options: LaunchOptions) {
     const mode = this.resolveMode(params.mode);
-    const strategy = await appliedStrategy();
+    const strategy = await appliedStrategy(brand.id);
+    const maxLeads = Math.max(1, Math.min(100, params.maxLeads ?? 20));
+    const researchers = Math.max(1, Math.min(10, params.researchers ?? config.RESEARCH_CONCURRENCY));
+
+    if (brand.engine === 'web' || params.source === 'web') {
+      if (mode !== 'LIVE') throw new RunConfigError('Web lead hunting needs live mode: it searches the real web with the model');
+      if (!searchConfigured()) throw new RunConfigError('Web lead hunting needs web search: set SEARCH_PROVIDER and SEARCH_API_KEY (or SEARXNG_URL) in server/.env');
+      const queries = [...new Set((params.queries?.length ? params.queries : (strategy?.queries ?? [])).map((q) => q.trim()).filter(Boolean))].slice(0, 20);
+      if (!queries.length) {
+        throw new RunConfigError(`No web searches are planned for ${brand.name} yet: open Lead sources, let the AI analyse the website, then press “Use for next runs”`);
+      }
+      const normalized = {
+        queries,
+        countries: normalizeCountryCodes(params.countries?.length ? params.countries : strategy?.countries),
+        maxLeads,
+        researchers,
+      };
+      const runParams = { kind: 'discovery', source: 'web', ...normalized, ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
+      return this.launch(brand, mode, runParams, webHandlers(normalized), maxLeads, options);
+    }
+
     const sources = pickSources(params.sources?.length ? params.sources : strategy?.sources).map((s) => s.key);
     const normalized = {
       topics: (params.topics?.length ? params.topics : strategy?.topics.length ? strategy.topics : DEFAULT_TOPICS).map((t) => t.trim()).filter(Boolean).slice(0, 10),
       countries: normalizeTargetCountries(params.countries),
-      maxLeads: Math.max(1, Math.min(100, params.maxLeads ?? 20)),
+      maxLeads,
       sinceDays: Math.max(7, Math.min(365, params.sinceDays ?? 60)),
-      researchers: Math.max(1, Math.min(10, params.researchers ?? config.RESEARCH_CONCURRENCY)),
+      researchers,
       phoneHunters: Math.max(0, Math.min(10, params.phoneHunters ?? config.PHONE_CONCURRENCY)),
       sources,
     };
-    const source = params.source ?? 'papers';
+    const source = params.source === 'linkedin' ? 'linkedin' : 'papers';
     if (source === 'linkedin') {
       if (mode !== 'LIVE') throw new RunConfigError('The LinkedIn agent needs live mode: it searches real profiles');
       if (!linkedinEnabled()) throw new RunConfigError('The LinkedIn agent needs web search (OPENAI_API_KEY with SEARCH_PROVIDER=openai, or SEARCH_API_KEY) and LINKEDIN_LOOKUP not false');
     }
     const handlers = mode === 'DEMO' ? demoHandlers(normalized.maxLeads) : source === 'linkedin' ? linkedinHandlers(normalized) : liveHandlers(normalized);
     const runParams = { kind: 'discovery', source, ...normalized, ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
-    return this.launch(mode, runParams, handlers, mode === 'LIVE' ? normalized.maxLeads : 0, options);
+    return this.launch(brand, mode, runParams, handlers, mode === 'LIVE' ? normalized.maxLeads : 0, options);
   }
 
   async reenrich(leadId: string): Promise<ReturnType<RunManager['current']>> {
-    if (this.active) throw new RunConflictError('Wait for the current run to finish before re-enriching');
     const lead = await prisma.lead.findUnique({ where: { id: leadId } });
     if (!lead) throw new RunConfigError('Lead not found');
-    if (lead.status !== 'NEEDS_CONTACT') throw new RunConfigError('Only NEEDS_CONTACT leads can be re-enriched');
-    const seed = prospectFromLead(lead);
-    let handlers: PipelineHandlers;
-    let mode: 'LIVE' | 'DEMO';
-    if (lead.isDemo) {
-      mode = 'DEMO';
-      handlers = demoHandlers(1, [demoSeedFromLead(lead, seed)]);
-    } else {
-      mode = this.resolveMode('live');
-      handlers = liveHandlers({ topics: [], countries: [], maxLeads: 1, sinceDays: 60 }, [seed]);
-    }
-    return this.launch(mode, { kind: 'reenrich', leadId, name: lead.name }, handlers);
+    const brand = await getBrand(await resolveBrandId(lead.brandId));
+    return withBrand(brand.id, async () => {
+      this.claim(brand);
+      try {
+        if (lead.status !== 'NEEDS_CONTACT') throw new RunConfigError('Only NEEDS_CONTACT leads can be re-enriched');
+        const seed = prospectFromLead(lead);
+        let handlers: PipelineHandlers;
+        let mode: 'LIVE' | 'DEMO';
+        if (lead.isDemo) {
+          mode = 'DEMO';
+          handlers = demoHandlers(1, [demoSeedFromLead(lead, seed)]);
+        } else if (seed.leadType === 'business') {
+          mode = this.resolveMode('live');
+          handlers = webHandlers({ queries: [], countries: [], maxLeads: 1, researchers: 1 }, [seed]);
+        } else {
+          mode = this.resolveMode('live');
+          handlers = liveHandlers({ topics: [], countries: [], maxLeads: 1, sinceDays: 60 }, [seed]);
+        }
+        return await this.launch(brand, mode, { kind: 'reenrich', leadId, name: lead.name }, handlers);
+      } finally {
+        this.starting.delete(brand.id);
+      }
+    });
   }
 
-  private async launch(mode: 'LIVE' | 'DEMO', params: Record<string, unknown>, handlers: PipelineHandlers, targetLeads = 0, options: LaunchOptions = {}) {
+  private async launch(brand: BrandInfo, mode: 'LIVE' | 'DEMO', params: Record<string, unknown>, handlers: PipelineHandlers, targetLeads = 0, options: LaunchOptions = {}) {
     const run = await prisma.run.create({
-      data: { mode, params: params as Prisma.InputJsonValue, ...(options.startPaused ? { status: 'PAUSED' as const } : {}) },
+      data: { brandId: brand.id, mode, params: params as Prisma.InputJsonValue, ...(options.startPaused ? { status: 'PAUSED' as const } : {}) },
     });
     const control = new RunControl();
     if (options.startPaused) control.pause();
     const stats = emptyStats(targetLeads);
     const ctx: RunContext = {
       runId: run.id,
+      brand,
       demo: mode === 'DEMO',
       fatalError: null,
       target: targetLeads
@@ -225,6 +303,7 @@ class RunManager {
         const worker = options.data?.worker;
         if (agent !== 'system' && typeof worker === 'string') workerStep(agent, worker, type, message, options.level);
         await bus.event({
+          brandId: brand.id,
           runId: run.id,
           agent,
           type,
@@ -233,27 +312,35 @@ class RunManager {
           leadId: options.leadId,
           data: isDemo ? { ...options.data, demo: true } : options.data,
         });
-        this.publishRunSoon();
+        this.publishRunSoon(brand.id);
       },
     };
-    this.active = { run, control, ctx };
+    this.active.set(brand.id, { run, control, ctx });
     resetAgents('waiting');
     // The LinkedIn agent only works in LinkedIn runs: in any other run it stays off.
-    if (params.source !== 'linkedin') updateAgent('linkedin', { status: 'idle', currentTask: 'Off for this run: pick LinkedIn under “Find authors on” to use it' });
-    this.publishRun();
+    if (params.source !== 'linkedin') {
+      updateAgent('linkedin', {
+        status: 'idle',
+        currentTask: brand.engine === 'web' ? 'Off for web lead hunting' : 'Off for this run: pick LinkedIn under “Find authors on” to use it',
+      });
+    }
+    this.publishRun(brand.id);
 
+    const queries = Array.isArray(params.queries) ? (params.queries as string[]) : [];
     await ctx.emit(
       'system',
       'run_started',
       options.continuesRunId
-        ? `Run continued after a server restart · target ${String(params.maxLeads)} more qualified leads · authors already found are skipped`
+        ? `${brand.name}: run continued after a server restart · target ${String(params.maxLeads)} more qualified leads · leads already found are skipped`
         : params.kind === 'reenrich'
-        ? `Re-enrich run started for ${String(params.name)} (${mode === 'DEMO' ? 'demo' : 'live'})`
-        : params.source === 'linkedin'
-          ? `LinkedIn run started · the LinkedIn agent searches “${(params.topics as string[]).join('”, “')}” · target ${String(params.maxLeads)} qualified leads`
+        ? `${brand.name}: re-enrich run started for ${String(params.name)} (${mode === 'DEMO' ? 'demo' : 'live'})`
+        : params.source === 'web'
+          ? `${brand.name}: web lead hunt started · ${queries.length} AI-planned searches · target ${String(params.maxLeads)} leads with an email or phone`
+          : params.source === 'linkedin'
+          ? `${brand.name}: LinkedIn run started · the LinkedIn agent searches “${(params.topics as string[]).join('”, “')}” · target ${String(params.maxLeads)} qualified leads`
           : mode === 'LIVE'
-          ? `Live run started on ${pickSources(params.sources as string[] | undefined).map((s) => s.label).join(', ')} · target ${String(params.maxLeads)} leads with an email or phone · last ${String(params.sinceDays)} days`
-          : `Demo run started · up to ${String(params.maxLeads)} leads`,
+          ? `${brand.name}: live run started on ${pickSources(params.sources as string[] | undefined).map((s) => s.label).join(', ')} · target ${String(params.maxLeads)} leads with an email or phone · last ${String(params.sinceDays)} days`
+          : `${brand.name}: demo run started · up to ${String(params.maxLeads)} leads`,
       { level: 'info', data: params },
     );
 
@@ -262,10 +349,11 @@ class RunManager {
       await ctx.emit('system', 'run_paused', 'Run paused, as it was before the server restarted: press Resume to carry on', { level: 'warn' });
     }
     void this.execute(ctx, handlers);
-    return this.current();
+    return this.current(brand.id);
   }
 
   private async execute(ctx: RunContext, handlers: PipelineHandlers) {
+    const brandId = ctx.brand.id;
     let status: 'COMPLETED' | 'STOPPED' | 'FAILED' = 'COMPLETED';
     let error: string | null = null;
     try {
@@ -279,7 +367,7 @@ class RunManager {
       else {
         status = 'FAILED';
         error = errorMessage(err);
-        logger.error({ err }, 'run failed');
+        logger.error({ err, brandId }, 'run failed');
       }
     }
 
@@ -292,15 +380,20 @@ class RunManager {
         : ctx.fatalError;
     }
     if (this.exiting) return;
-    const base = this.active?.run ?? ({ id: ctx.runId } as Run);
+    const active = this.active.get(brandId);
+    const base = active?.run ?? ({ id: ctx.runId } as Run);
     const run = await saveRun(base, { status, error, endedAt: new Date(), stats: ctx.stats as unknown as Prisma.InputJsonValue });
-    if (this.active) this.active.run = run;
+    if (active) active.run = run;
     const s = ctx.stats;
     if (ctx.target && status === 'COMPLETED' && !ctx.target.reached) {
-      await ctx.emit('system', 'target_short', `Ran out of new authors: ${ctx.target.accepted} of ${ctx.target.goal} leads found. Try more topics, more countries or a longer date range.`, {
-        level: 'warn',
-        data: { target: ctx.target.goal, accepted: ctx.target.accepted },
-      });
+      await ctx.emit(
+        'system',
+        'target_short',
+        ctx.brand.engine === 'web'
+          ? `Ran out of new leads: ${ctx.target.accepted} of ${ctx.target.goal} found. Analyse the website again for more searches, or add your own on Lead sources.`
+          : `Ran out of new authors: ${ctx.target.accepted} of ${ctx.target.goal} leads found. Try more topics, more countries or a longer date range.`,
+        { level: 'warn', data: { target: ctx.target.goal, accepted: ctx.target.accepted } },
+      );
     }
     await ctx.emit(
       'system',
@@ -310,63 +403,78 @@ class RunManager {
         : `Run ${status === 'STOPPED' ? 'stopped' : 'completed'} · ${s.qualified} qualified, ${s.needsContact} need contact, ${s.rejected} rejected, ${s.duplicates} duplicates, ${s.drafts} drafts`,
       { level: status === 'FAILED' ? 'error' : status === 'STOPPED' ? 'warn' : 'success', data: { ...s } },
     );
-    this.active = null;
+    this.active.delete(brandId);
     setAllAgents('idle');
     idleWorkers();
     for (const key of AGENT_KEYS) updateAgent(key, { active: null, queued: [] });
-    bus.publish({ kind: 'run', payload: { ...serializeRun(run), active: false } });
+    bus.publish({ kind: 'run', payload: { ...serializeRun(run), brandId, active: false }, brandId });
   }
 
-  private publishTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly publishTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   /** Live counters (e.g. 12 / 20 leads) in the header: republish the run at most twice a second. */
-  private publishRunSoon() {
-    if (this.publishTimer) return;
-    this.publishTimer = setTimeout(() => {
-      this.publishTimer = null;
-      if (this.active) this.publishRun();
-    }, 500);
+  private publishRunSoon(brandId: string) {
+    if (this.publishTimers.has(brandId)) return;
+    this.publishTimers.set(
+      brandId,
+      setTimeout(() => {
+        this.publishTimers.delete(brandId);
+        if (this.active.has(brandId)) this.publishRun(brandId);
+      }, 500),
+    );
   }
 
-  private publishRun() {
-    const current = this.current();
-    if (current) bus.publish({ kind: 'run', payload: { ...current, active: true } });
+  private publishRun(brandId: string) {
+    const current = this.current(brandId);
+    if (current) bus.publish({ kind: 'run', payload: { ...current, active: true }, brandId });
   }
 
-  async pause() {
-    if (!this.active) throw new RunConflictError('No run in progress');
-    if (this.active.control.paused) return this.current();
-    this.active.control.pause();
-    this.active.run = await saveRun(this.active.run, { status: 'PAUSED' });
-    setAllAgents('waiting', 'Paused by operator');
-    await this.active.ctx.emit('system', 'run_paused', 'Run paused: agents finish their current step and wait', { level: 'warn' });
-    this.publishRun();
-    return this.current();
+  private activeFor(brandId: string): ActiveRun {
+    const active = this.active.get(brandId);
+    if (!active) throw new RunConflictError('No run in progress for this brand');
+    return active;
   }
 
-  async resume() {
-    if (!this.active) throw new RunConflictError('No run in progress');
-    this.active.control.resume();
-    this.active.run = await saveRun(this.active.run, { status: 'RUNNING' });
-    await this.active.ctx.emit('system', 'run_resumed', 'Run resumed', {});
-    this.publishRun();
-    return this.current();
+  async pause(brandId: string) {
+    return withBrand(brandId, async () => {
+      const active = this.activeFor(brandId);
+      if (active.control.paused) return this.current(brandId);
+      active.control.pause();
+      active.run = await saveRun(active.run, { status: 'PAUSED' });
+      setAllAgents('waiting', 'Paused by operator');
+      await active.ctx.emit('system', 'run_paused', 'Run paused: agents finish their current step and wait', { level: 'warn' });
+      this.publishRun(brandId);
+      return this.current(brandId);
+    });
   }
 
-  async stop() {
-    if (!this.active) throw new RunConflictError('No run in progress');
-    if (this.active.control.stopped) return this.current(); // already stopping
-    this.active.control.stop();
-    this.publishRun();
-    await this.active.ctx.emit('system', 'run_stopping', 'Stop requested: agents finish their current step, then stop', { level: 'warn' });
-    return this.current();
+  async resume(brandId: string) {
+    return withBrand(brandId, async () => {
+      const active = this.activeFor(brandId);
+      active.control.resume();
+      active.run = await saveRun(active.run, { status: 'RUNNING' });
+      await active.ctx.emit('system', 'run_resumed', 'Run resumed', {});
+      this.publishRun(brandId);
+      return this.current(brandId);
+    });
+  }
+
+  async stop(brandId: string) {
+    return withBrand(brandId, async () => {
+      const active = this.activeFor(brandId);
+      if (active.control.stopped) return this.current(brandId); // already stopping
+      active.control.stop();
+      this.publishRun(brandId);
+      await active.ctx.emit('system', 'run_stopping', 'Stop requested: agents finish their current step, then stop', { level: 'warn' });
+      return this.current(brandId);
+    });
   }
 
   /**
-   * After a restart, close runs the old process left RUNNING or PAUSED and carry the latest one on.
-   * A restart is not a failure of the run: leads found so far are saved, so the run is closed as
-   * STOPPED with its counts, and a discovery run with leads still to find continues as a new run
-   * (paused if it was paused). Authors already saved are skipped by the duplicate check.
+   * After a restart, close runs the old process left RUNNING or PAUSED and carry the latest one of
+   * each brand on. A restart is not a failure of the run: leads found so far are saved, so the run is
+   * closed as STOPPED with its counts, and a discovery run with leads still to find continues as a new
+   * run (paused if it was paused). Leads already saved are skipped by the duplicate check.
    */
   async recover() {
     let interrupted: Run[] = [];
@@ -384,6 +492,7 @@ class RunManager {
           data: { status: 'STOPPED', error: null, endedAt: new Date(), stats: stats as Prisma.InputJsonValue },
         });
         await bus.event({
+          brandId: run.brandId,
           runId: run.id,
           agent: 'system',
           type: 'run_interrupted',
@@ -400,8 +509,13 @@ class RunManager {
       return;
     }
 
-    const latest = interrupted[0];
-    if (latest) await this.continueInterrupted(latest, qualifiedSoFar.get(latest.id) ?? 0);
+    // The latest interrupted run of every brand carries on.
+    const latest = new Map<string, Run>();
+    for (const run of interrupted) {
+      const key = run.brandId ?? '';
+      if (!latest.has(key)) latest.set(key, run);
+    }
+    for (const run of latest.values()) await this.continueInterrupted(run, qualifiedSoFar.get(run.id) ?? 0);
   }
 
   /** Start a new run with an interrupted discovery run's settings and the leads it still had to find. */
@@ -413,22 +527,25 @@ class RunManager {
     try {
       await this.start(
         {
+          brandId: old.brandId ?? undefined,
           mode: 'live',
           topics: params.topics as string[] | undefined,
           countries: params.countries as string[] | undefined,
           maxLeads: remaining,
           sinceDays: params.sinceDays as number | undefined,
-          source: params.source === 'linkedin' ? 'linkedin' : 'papers',
+          source: params.source === 'linkedin' ? 'linkedin' : params.source === 'web' ? 'web' : 'papers',
           researchers: typeof params.researchers === 'number' ? params.researchers : undefined,
           phoneHunters: typeof params.phoneHunters === 'number' ? params.phoneHunters : undefined,
           sources: Array.isArray(params.sources) ? (params.sources as string[]) : undefined,
+          queries: Array.isArray(params.queries) ? (params.queries as string[]) : undefined,
         },
         { continuesRunId: old.id, startPaused: old.status === 'PAUSED' },
       );
-      logger.info({ runId: old.id, remaining, paused: old.status === 'PAUSED' }, 'continued the run interrupted by the restart');
+      logger.info({ runId: old.id, brandId: old.brandId, remaining, paused: old.status === 'PAUSED' }, 'continued the run interrupted by the restart');
     } catch (error) {
       logger.error({ err: errorMessage(error), runId: old.id }, 'could not continue the interrupted run');
       await bus.event({
+        brandId: old.brandId,
         runId: old.id,
         agent: 'system',
         type: 'run_continue_failed',
@@ -440,7 +557,7 @@ class RunManager {
 
   shutdown() {
     this.exiting = true;
-    this.active?.control.stop();
+    for (const active of this.active.values()) active.control.stop();
   }
 }
 

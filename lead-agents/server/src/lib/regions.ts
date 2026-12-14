@@ -25,3 +25,26 @@ export function normalizeTargetCountries(input: string[] | undefined): string[] 
 export function countryName(code: string): string {
   return TARGET_COUNTRIES.find((c) => c.code === code)?.name ?? code;
 }
+
+const displayNames = new Intl.DisplayNames(['en'], { type: 'region' });
+
+/** English name of any ISO2 country code, or undefined when it is not a country. */
+export function anyCountryName(code: string): string | undefined {
+  const upper = code.trim().toUpperCase();
+  // Two letters, and not a user-assigned / grouping code (AA, QM-QZ, XA-XZ, ZZ, EU, UN, EZ).
+  if (!/^[A-Z]{2}$/.test(upper) || /^(AA|Q[M-Z]|X[A-Z]|ZZ|EU|UN|EZ)$/.test(upper)) return undefined;
+  try {
+    const name = displayNames.of(upper);
+    return name && name !== upper ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Countries of a web brand's market: any real ISO2 code (a visa or IT business may sell anywhere).
+ * Unlike the paper search, an empty list stays empty: the searches then run without a country.
+ */
+export function normalizeCountryCodes(input: readonly string[] | null | undefined): string[] {
+  return [...new Set((input ?? []).map((c) => c.trim().toUpperCase()))].filter((c) => anyCountryName(c)).slice(0, 12);
+}

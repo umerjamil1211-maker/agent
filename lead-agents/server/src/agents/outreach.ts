@@ -4,36 +4,84 @@ import { bus } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
 import { llm, localExtras, stripThinking } from '../lib/llm.js';
 import { DRAFT_LEAD_SELECT, serializeDraft } from '../lib/serialize.js';
-import { SERVICES, type ServiceKey } from '../lib/services.js';
+import type { BrandInfo, BrandService } from '../lib/brands.js';
+import { DEFAULT_BRAND_ID } from '../lib/brand-context.js';
 import type { RunContext } from '../orchestrator/types.js';
 import { checkDraft, draftFooter, MAX_BODY_WORDS, parseDraftOutput } from './draft-rules.js';
 
-  const SYSTEM_PROMPT = `You are the Outreach agent at MacWill Publishers (macwillpublishers.com). You write ONE short, personal first email to an academic author.
+const AUTHOR_RULES = `- Open with the author's name and mention their paper by its exact title.
+- Use ONLY the facts provided (paper, journal, date, analyst evidence). Do not invent achievements, citations or details.
+- Offer 1-2 of the provided services and explain briefly why they fit this paper.
+- Never claim partnership or affiliation with Wiley, Elsevier, Scopus, Springer, Taylor & Francis or any other publisher or index. Do not name any of them.
+- Never promise acceptance or publication. Never name other clients or authors.`;
 
+const BUSINESS_RULES = `- Greet the person by name if one is given, else the organisation's team ("Dear <organisation> team").
+- Mention, in your own words, the signal that surfaced them (what the page said about them) so it is clear why you are writing.
+- Use ONLY the facts provided (signal, analyst evidence). Do not invent details, numbers or past work.
+- Offer 1-2 of the provided services and explain briefly how they help with that signal.
+- Never promise results or guarantees. Never name other clients.`;
+
+/** The outreach agent's instructions for one brand and kind of lead. */
+export function outreachPrompt(brand: BrandInfo, leadType: 'author' | 'business'): string {
+  return `You are the Outreach agent at ${brand.name} (${brand.websiteUrl}). You write ONE short, personal first email to ${leadType === 'author' ? 'an academic author' : 'a prospective customer'}.
+${brand.summary ? `
+About ${brand.name}: ${brand.summary}
+` : ''}
 Rules:
 - Output format exactly:
 Subject: <subject line>
 
 <email body>
 - Body max ${MAX_BODY_WORDS - 10} words. Plain text, no markdown, no placeholders like [Name].
-- Open with the author's name and mention their paper by its exact title.
-- Use ONLY the facts provided (paper, journal, date, analyst evidence). Do not invent achievements, citations or details.
-- Offer 1-2 of the provided MacWill services and explain briefly why they fit this paper.
-- Never claim partnership or affiliation with Wiley, Elsevier, Scopus, Springer, Taylor & Francis or any other publisher or index. Do not name any of them.
-- Never promise acceptance or publication. Never name other MacWill authors.
-- End with a simple, low-pressure question and sign off as "The MacWill Publishers team".
+${leadType === 'author' ? AUTHOR_RULES : BUSINESS_RULES}
+- End with a simple, low-pressure question and sign off as "${brand.senderName}".
 - Do NOT add an address or unsubscribe line: it is appended automatically.`;
+}
 
-function brief(lead: Lead, services: ServiceKey[]) {
+function brief(lead: Lead, services: BrandService[]) {
   const evidence = Array.isArray(lead.evidence) ? (lead.evidence as { claim: string; sourceUrl: string }[]) : [];
+  if (lead.leadType === 'business') {
+    return {
+      organisation: lead.institution ?? lead.name,
+      person: lead.name !== lead.institution ? lead.name : null,
+      role: lead.jobTitle,
+      website: lead.website,
+      signal: lead.paperTitle,
+      offer: services.map((s) => ({ key: s.key, name: s.name })),
+      analystEvidence: evidence.map((e) => e.claim),
+      analystReasoning: lead.reasoning,
+    };
+  }
   return {
     authorName: lead.name,
     institution: lead.institution,
     paper: { title: lead.paperTitle, journal: lead.journal, publishedAt: lead.publishedAt?.toISOString().slice(0, 10) ?? null },
-    offer: services.map((s) => ({ key: s, name: SERVICES[s] })),
+    offer: services.map((s) => ({ key: s.key, name: s.name })),
     analystEvidence: evidence.map((e) => e.claim),
     analystReasoning: lead.reasoning,
   };
+}
+
+/** The postal address under a brand's emails ('' when the brand has none yet: the draft is then flagged). */
+export function brandAddress(brand: BrandInfo): string {
+  return brand.address ?? (brand.id === DEFAULT_BRAND_ID ? config.macwillAddress : '');
+}
+
+/** The rule check of a draft for this brand and lead. */
+export function checkBrandDraft(brand: BrandInfo, lead: Pick<Lead, 'paperTitle' | 'leadType'>, draft: { subject: string; body: string }): string[] {
+  if (!brandAddress(brand)) {
+    return [
+      `${brand.name} has no postal address for the email footer: add it under Categories and brands → Edit brand, then edit this draft`,
+      ...checkDraft({ ...draft, paperTitle: lead.leadType === 'business' ? '' : lead.paperTitle, address: draft.body, bannedNames: config.bannedNames, publishingRules: brand.engine === 'papers' }),
+    ];
+  }
+  return checkDraft({
+    ...draft,
+    paperTitle: lead.leadType === 'business' ? '' : lead.paperTitle,
+    address: brandAddress(brand),
+    bannedNames: config.bannedNames,
+    publishingRules: brand.engine === 'papers',
+  });
 }
 
 async function publishDraft(draftId: string) {
@@ -51,10 +99,12 @@ async function publishDraft(draftId: string) {
 export async function writeDraft(lead: Lead, ctx: RunContext): Promise<Draft> {
   if (lead.status !== 'QUALIFIED') throw new Error('outreach only runs for QUALIFIED leads');
   const { client, model } = llm();
-  const services = (lead.relevantServices.filter((s): s is ServiceKey => s in SERVICES).slice(0, 2) as ServiceKey[]);
-  const footer = draftFooter(config.macwillAddress);
+  const brand = ctx.brand;
+  const services = lead.relevantServices.map((key) => brand.services.find((s) => s.key === key)).filter((s): s is BrandService => Boolean(s)).slice(0, 2);
+  const footer = draftFooter(brandAddress(brand), brand);
+  const leadType = lead.leadType === 'business' ? 'business' : 'author';
 
-  const created = await prisma.draft.create({ data: { leadId: lead.id, services, status: 'GENERATING' } });
+  const created = await prisma.draft.create({ data: { leadId: lead.id, services: services.map((s) => s.key), status: 'GENERATING' } });
   await publishDraft(created.id);
   await ctx.emit('outreach', 'draft_started', `Drafting email to ${lead.name}`, { leadId: lead.id, data: { draftId: created.id } });
 
@@ -71,7 +121,7 @@ export async function writeDraft(lead: Lead, ctx: RunContext): Promise<Draft> {
       stream: true,
       ...localExtras(),
       messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: outreachPrompt(brand, leadType) },
         { role: 'user', content: JSON.stringify(brief(lead, services), null, 2) + feedback },
       ],
     });
@@ -86,7 +136,7 @@ export async function writeDraft(lead: Lead, ctx: RunContext): Promise<Draft> {
     const parsed = parseDraftOutput(stripThinking(raw));
     subject = parsed.subject;
     body = `${parsed.body}\n\n${footer}`;
-    issues = checkDraft({ subject, body, paperTitle: lead.paperTitle, address: config.macwillAddress, bannedNames: config.bannedNames });
+    issues = checkBrandDraft(brand, lead, { subject, body });
     if (!issues.length) break;
     feedback = `\n\nYour previous draft broke these rules, fix them all:\n- ${issues.join('\n- ')}`;
     await ctx.emit('outreach', 'draft_retry', `Draft for ${lead.name} broke ${issues.length} rule(s); rewriting`, {

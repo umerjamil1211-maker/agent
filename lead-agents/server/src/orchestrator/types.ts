@@ -1,6 +1,7 @@
 import type { ContactSourceType } from '@prisma/client';
 import type { AgentKey, EventLevel } from '../events/bus.js';
 import type { EmailMethod } from '../lib/extract.js';
+import type { BrandInfo } from '../lib/brands.js';
 import type { LinkedInMatch } from '../lib/linkedin.js';
 import type { RunControl } from './control.js';
 import type { LeadTarget } from './target.js';
@@ -37,10 +38,20 @@ export interface Analysis {
   reasoning: string;
 }
 
-/** One author moving through the pipeline. Nothing is written to `leads` until stage 3. */
+/**
+ * One lead moving through the pipeline: an academic author (papers engine) or a business / person
+ * found on the web (web engine; `author` is then the person or company, `paper.title` the signal
+ * that surfaced them). Nothing is written to `leads` until stage 3.
+ */
 export interface Prospect {
   key: string;
   existingLeadId?: string;
+  /** author (default) | business */
+  leadType?: 'author' | 'business';
+  /** The business's own website (web leads). */
+  website?: string;
+  /** The person's role, when the page names one (web leads). */
+  jobTitle?: string;
   author: {
     name: string;
     orcid?: string;
@@ -56,7 +67,7 @@ export interface Prospect {
     journal?: string;
     publishedAt?: string; // YYYY-MM-DD
     pmid?: string;
-    source: SourceKey;
+    source: SourceKey | 'web';
     topics: string[];
     type?: string;
   };
@@ -129,6 +140,8 @@ export interface EmitOptions {
 
 export interface RunContext {
   runId: string;
+  /** The brand this run finds leads for: its services, sender and engine. */
+  brand: BrandInfo;
   /** Demo runs store their leads with isDemo=true; their drafts are never really sent. */
   demo: boolean;
   control: RunControl;

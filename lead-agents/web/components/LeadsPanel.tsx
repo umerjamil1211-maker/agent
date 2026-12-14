@@ -176,11 +176,13 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
     const q = query.trim().toLowerCase();
     return leads
       .filter((l) => l.status === tab)
-      .filter((l) => !q || [l.name, l.institution, l.email, l.paperTitle, l.country, l.linkedinHeadline].some((v) => v?.toLowerCase().includes(q)))
+      .filter((l) => !q || [l.name, l.institution, l.email, l.paperTitle, l.country, l.linkedinHeadline, l.website].some((v) => v?.toLowerCase().includes(q)))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }, [leads, tab, query]);
 
   const current = TABS.find((t) => t.status === tab)!;
+  // A web brand's leads are businesses: the table names its columns for them.
+  const business = leads.length > 0 && leads.filter((l) => l.leadType === 'business').length >= leads.length / 2;
 
   return (
     <Card>
@@ -197,7 +199,7 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
                 <input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search name, institution, paper"
+                  placeholder={business ? 'Search company, contact, site' : 'Search name, institution, paper'}
                   className="h-8 w-60 rounded-lg border-0 pl-8 pr-3 text-[13px] text-ink ring-1 ring-inset ring-line placeholder:text-ink-muted focus:ring-2 focus:ring-brand-400"
                 />
               </label>
@@ -243,10 +245,10 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
           </colgroup>
           <thead>
             <tr className="border-b border-line text-[11px] font-medium text-ink-muted">
-              <th className="py-2 pl-5 pr-3 font-medium">Author</th>
+              <th className="py-2 pl-5 pr-3 font-medium">{business ? 'Lead' : 'Author'}</th>
               <th className="px-3 py-2 font-medium">Email</th>
               <th className="px-3 py-2 font-medium">Phone</th>
-              <th className="px-3 py-2 font-medium">Paper</th>
+              <th className="px-3 py-2 font-medium">{business ? 'Why now' : 'Paper'}</th>
               <th className="px-3 py-2 font-medium">Services</th>
               <th className="px-3 py-2 font-medium">Fit</th>
               <th className="py-2 pl-3 pr-5 font-medium">Status</th>
@@ -271,7 +273,9 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
                     {lead.isDemo && <Flag tone="slate">demo</Flag>}
                   </div>
                   <div className="mt-0.5 truncate text-xs text-ink-muted" title={lead.institution ?? undefined}>
-                    {lead.institution ?? 'Institution unknown'}
+                    {lead.leadType === 'business'
+                      ? [lead.jobTitle, lead.name !== lead.institution ? lead.institution : null, lead.website?.replace(/^https?:\/\/(www\.)?/, '')].filter(Boolean).join(' · ') || 'Business'
+                      : (lead.institution ?? 'Institution unknown')}
                     {lead.country ? ` · ${lead.country}` : ''}
                   </div>
                 </td>
@@ -286,7 +290,7 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
                     {lead.paperTitle}
                   </div>
                   <div className="mt-0.5 truncate text-xs text-ink-muted">
-                    {lead.journal ?? 'Journal unknown'} · {shortDate(lead.publishedAt)}
+                    {lead.leadType === 'business' ? `Found ${shortDate(lead.createdAt)} by web search` : `${lead.journal ?? 'Journal unknown'} · ${shortDate(lead.publishedAt)}`}
                   </div>
                 </td>
                 <td className="px-3 py-3">

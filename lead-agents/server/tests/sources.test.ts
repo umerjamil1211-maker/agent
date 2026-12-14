@@ -119,6 +119,9 @@ describe('Source strategist', () => {
       buyingSignals: [],
       topics: ['Public Health', 'manuscript', 'preprint', 'case report', '“oncology”', 'public health'],
       countries: ['sa', 'PK', 'AE'],
+      engine: 'papers',
+      engineReason: 'authors',
+      queries: [],
       sources: [{ key: 'pubmed', use: true, priority: 1.4, reason: 'medical' }],
       ideas: [
         { name: 'ResearchGate', url: 'https://researchgate.net', why: '', leads: '' },

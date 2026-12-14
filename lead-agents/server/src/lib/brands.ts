@@ -1,0 +1,115 @@
+import type { Brand, Category } from '@prisma/client';
+import { prisma } from './db.js';
+import { DEFAULT_BRAND_ID } from './brand-context.js';
+
+export interface BrandService {
+  key: string;
+  name: string;
+}
+
+export type BrandEngine = 'papers' | 'web';
+
+/** What the agents need to know about the brand they work for. */
+export interface BrandInfo {
+  id: string;
+  name: string;
+  websiteUrl: string;
+  categoryId: string;
+  categoryName: string;
+  engine: BrandEngine;
+  services: BrandService[];
+  senderName: string;
+  address: string | null;
+  /** From the Source strategist's reading of the website, when it ran. */
+  summary: string | null;
+  idealCustomers: string[];
+  buyingSignals: string[];
+}
+
+const FALLBACK_SERVICE: BrandService = { key: 'services', name: 'Our services' };
+
+export function slugify(value: string): string {
+  return (
+    value
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[̀-ͯ]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 60) || 'item'
+  );
+}
+
+/** "Web design & SEO" -> "web_design_seo": a stable key for a service name. */
+export function serviceKey(name: string): string {
+  return slugify(name).replace(/-/g, '_').slice(0, 40) || 'service';
+}
+
+export function parseServices(value: unknown): BrandService[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: BrandService[] = [];
+  for (const item of value) {
+    const name = typeof item === 'string' ? item : typeof item === 'object' && item && 'name' in item ? String((item as { name: unknown }).name) : '';
+    if (!name.trim()) continue;
+    const key = typeof item === 'object' && item && 'key' in item && typeof (item as { key: unknown }).key === 'string' ? (item as { key: string }).key : serviceKey(name);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ key, name: name.trim().slice(0, 80) });
+  }
+  return out.slice(0, 12);
+}
+
+const cache = new Map<string, { at: number; info: BrandInfo }>();
+const CACHE_MS = 30_000;
+
+export function forgetBrand(id: string): void {
+  cache.delete(id);
+}
+
+function toInfo(brand: Brand & { category: Category }, profile: Record<string, unknown> | null): BrandInfo {
+  const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  const services = parseServices(brand.services);
+  return {
+    id: brand.id,
+    name: brand.name,
+    websiteUrl: brand.websiteUrl,
+    categoryId: brand.categoryId,
+    categoryName: brand.category.name,
+    engine: brand.engine === 'papers' ? 'papers' : 'web',
+    services: services.length ? services : [FALLBACK_SERVICE],
+    senderName: brand.senderName?.trim() || `The ${brand.name} team`,
+    address: brand.address?.trim() || null,
+    summary: typeof profile?.summary === 'string' ? profile.summary : brand.description,
+    idealCustomers: list(profile?.idealCustomers),
+    buyingSignals: list(profile?.buyingSignals),
+  };
+}
+
+export async function getBrand(id: string): Promise<BrandInfo> {
+  const hit = cache.get(id);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.info;
+  const brand = await prisma.brand.findUnique({ where: { id }, include: { category: true } });
+  if (!brand) throw new BrandNotFound(id);
+  const strategy = await prisma.sourceStrategy.findUnique({ where: { id }, select: { profile: true } });
+  const info = toInfo(brand, (strategy?.profile ?? null) as Record<string, unknown> | null);
+  cache.set(id, { at: Date.now(), info });
+  return info;
+}
+
+export class BrandNotFound extends Error {
+  constructor(id: string) {
+    super(`Brand not found: ${id}`);
+  }
+}
+
+/** The brand of a request: the one asked for, else the first brand (the original publishing brand). */
+export async function resolveBrandId(requested: unknown): Promise<string> {
+  if (typeof requested === 'string' && requested) {
+    const exists = await prisma.brand.count({ where: { id: requested } });
+    if (!exists) throw new BrandNotFound(requested);
+    return requested;
+  }
+  const first = await prisma.brand.findFirst({ orderBy: [{ position: 'asc' }, { createdAt: 'asc' }], select: { id: true } });
+  return first?.id ?? DEFAULT_BRAND_ID;
+}

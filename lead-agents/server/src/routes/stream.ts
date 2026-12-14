@@ -1,5 +1,4 @@
 import type { FastifyInstance } from 'fastify';
-import { agentStates } from '../events/agents.js';
 import { bus, serializeEvent, type StreamMessage } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
 import { runManager } from '../orchestrator/run-manager.js';
@@ -26,7 +25,8 @@ export async function streamRoutes(app: FastifyInstance) {
     };
 
     res.write('retry: 3000\n\n');
-    write('hello', { agents: agentStates(), run: runManager.current(), serverTime: new Date().toISOString() });
+    // Every brand's messages share one stream; each carries its brandId and the dashboard keeps the selected brand's.
+    write('hello', { activeRuns: runManager.all(), serverTime: new Date().toISOString() });
 
     const lastEventId = request.headers['last-event-id'];
     if (typeof lastEventId === 'string' && /^\d+$/.test(lastEventId)) {
@@ -39,7 +39,11 @@ export async function streamRoutes(app: FastifyInstance) {
 
     const onMessage = (message: StreamMessage) => {
       if (message.kind === 'event') write('event', message.payload, message.id);
-      else write(message.kind, message.payload);
+      else {
+        const payload = message.payload;
+        // Tag every object payload with its brand so the dashboard can tell brands apart.
+        write(message.kind, payload && typeof payload === 'object' && !Array.isArray(payload) ? { brandId: message.brandId ?? null, ...payload } : payload);
+      }
     };
     bus.on('message', onMessage);
     const heartbeat = setInterval(() => res.write(`: ping ${Date.now()}\n\n`), 15_000);

@@ -4,11 +4,19 @@ export const MAX_BODY_WORDS = 120;
 
 export const FOOTER_MARKER = '—';
 
-export function draftFooter(address: string): string {
+export interface FooterBrand {
+  name: string;
+  websiteUrl: string;
+}
+
+const MACWILL: FooterBrand = { name: 'MacWill Publishers', websiteUrl: 'https://macwillpublishers.com' };
+
+/** The sender's name, website and postal address, and the opt-out line, under every email. */
+export function draftFooter(address: string, brand: FooterBrand = MACWILL): string {
   return [
     FOOTER_MARKER,
-    'MacWill Publishers · https://macwillpublishers.com',
-    address,
+    `${brand.name} · ${brand.websiteUrl}`,
+    ...(address ? [address] : []),
     'If you would prefer not to hear from us, reply "unsubscribe" and we will not contact you again.',
   ].join('\n');
 }
@@ -35,9 +43,12 @@ function normalizeTitle(title: string): string {
 export interface DraftCheckInput {
   subject: string;
   body: string;
+  /** The author's paper title, which the email must mention; empty for a business lead. */
   paperTitle: string;
   address: string;
   bannedNames: string[];
+  /** Publishing-specific rules (no publisher / index names, no acceptance promises). Default on. */
+  publishingRules?: boolean;
 }
 
 /** Returns a list of problems; an empty list means the draft may be sent. */
@@ -55,14 +66,19 @@ export function checkDraft(input: DraftCheckInput): string[] {
   const titleStart = title.split(' ').slice(0, 8).join(' ');
   if (title && !text.includes(titleStart)) issues.push('Does not mention the author’s paper title');
 
-  const brand = all.match(PUBLISHER_BRANDS);
-  if (brand) issues.push(`Mentions a publisher/index (“${brand[0]}”): partnership claims are not allowed`);
-  const promise = all.match(ACCEPTANCE_PROMISE);
-  if (promise) issues.push(`Promises an outcome (“${promise[0]}”)`);
+  if (input.publishingRules !== false) {
+    const brand = all.match(PUBLISHER_BRANDS);
+    if (brand) issues.push(`Mentions a publisher/index (“${brand[0]}”): partnership claims are not allowed`);
+    const promise = all.match(ACCEPTANCE_PROMISE);
+    if (promise) issues.push(`Promises an outcome (“${promise[0]}”)`);
+  } else {
+    const guarantee = all.match(/\b(guarantee[sd]?|100\s*%\s*(success|approval|guaranteed))\b/i);
+    if (guarantee) issues.push(`Promises an outcome (“${guarantee[0]}”)`);
+  }
   for (const name of input.bannedNames) {
     if (name && all.toLowerCase().includes(name.toLowerCase())) issues.push(`Uses the name “${name}” from the website’s author list`);
   }
-  if (!input.body.includes(input.address)) issues.push('Missing MacWill’s postal address');
+  if (!input.body.includes(input.address)) issues.push('Missing the postal address');
   if (!/unsubscribe/i.test(input.body)) issues.push('Missing the unsubscribe line');
   return issues;
 }

@@ -327,6 +327,27 @@ export function EvidenceDrawer({ leadId, live, services, runActive, whatsappRead
 
             <LinkedInSection lead={lead} onError={onError} />
 
+            {lead.leadType === 'business' ? (
+              <Section title="Why now">
+                <p className="text-[14px] font-medium leading-snug text-ink">{lead.paperTitle}</p>
+                <dl className="mt-2 grid grid-cols-[88px_1fr] gap-x-3 gap-y-1 text-[13px]">
+                  <dt className="text-ink-muted">Organisation</dt>
+                  <dd className="text-ink-soft">{lead.institution ?? lead.name}</dd>
+                  {lead.jobTitle && (
+                    <>
+                      <dt className="text-ink-muted">Role</dt>
+                      <dd className="text-ink-soft">{lead.jobTitle}</dd>
+                    </>
+                  )}
+                  <dt className="text-ink-muted">Website</dt>
+                  <dd>{lead.website ? <Ext href={lead.website}>{lead.website.replace(/^https?:[/][/](www[.])?/, '')}</Ext> : '—'}</dd>
+                  <dt className="text-ink-muted">Found on</dt>
+                  <dd>
+                    {lead.sources[0] ? <Ext href={lead.sources[0].url}>{lead.sources[0].title ?? lead.sources[0].url}</Ext> : 'Web search'}
+                  </dd>
+                </dl>
+              </Section>
+            ) : (
             <Section title="Paper">
               <p className="text-[14px] font-medium leading-snug text-ink">{lead.paperTitle}</p>
               <dl className="mt-2 grid grid-cols-[88px_1fr] gap-x-3 gap-y-1 text-[13px]">
@@ -345,6 +366,7 @@ export function EvidenceDrawer({ leadId, live, services, runActive, whatsappRead
                 </dd>
               </dl>
             </Section>
+            )}
 
             <Section title="Analyst assessment">
               <div className="flex items-center gap-4">

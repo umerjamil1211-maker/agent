@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Minus, Plus } from 'lucide-react';
+import { Compass, Minus, Plus, Search } from 'lucide-react';
 import { post } from '@/lib/api';
 import type { Connection } from '@/lib/useLive';
 import type { RunInfo, ServerState } from '@/lib/types';
@@ -9,10 +9,13 @@ import { IconChevronDown, IconLinkedIn, IconPause, IconPlay, IconStop } from './
 import { Button, cx } from './shared';
 
 interface Props {
+  brandId: string | null;
   server: ServerState | null;
   run: RunInfo | null;
   connection: Connection;
   onError: (message: string) => void;
+  /** Open the Lead sources page (a web brand with no planned searches yet). */
+  onPlanSources: () => void;
 }
 
 const SINCE_OPTIONS = [30, 60, 90, 180];
@@ -27,7 +30,7 @@ const GULF_COUNTRIES = [
   { code: 'KW', name: 'Kuwait' },
 ];
 
-export function RunControls({ server, run, connection, onError }: Props) {
+export function RunControls({ brandId, server, run, connection, onError, onPlanSources }: Props) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<'live' | 'demo'>('demo');
@@ -41,11 +44,16 @@ export function RunControls({ server, run, connection, onError }: Props) {
   const [sources, setSources] = useState<string[]>([]);
   const catalog = server?.sourceCatalog ?? [];
   const linkedinReady = Boolean(server?.linkedin?.enabled);
+  // A web brand finds businesses with the searches its Source strategist planned.
+  const web = server?.brand?.engine === 'web';
+  const queries = server?.defaults.queries ?? [];
+  const marketCountries = web ? (server?.defaults.countries ?? []) : GULF_COUNTRIES;
   const panel = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!server) return;
-    setMode(server.live.ready ? 'live' : 'demo');
+    setMode(server.live.ready || server.brand?.engine === 'web' ? 'live' : 'demo');
+    if (server.brand?.engine === 'web') setCountries(server.defaults.selectedCountries ?? []);
     setTopics((t) => t || server.defaults.topics.join(', '));
     setSources((list) => (list.length ? list : (server.defaults.sources ?? [])));
     setMaxLeads(server.defaults.maxLeads);
@@ -80,10 +88,10 @@ export function RunControls({ server, run, connection, onError }: Props) {
     };
   }, [open]);
 
-  const act = async (path: string, body?: unknown) => {
+  const act = async (path: string, body?: Record<string, unknown>) => {
     setBusy(true);
     try {
-      await post(path, body);
+      await post(path, { brandId, ...body });
       setOpen(false);
     } catch (error) {
       onError(error instanceof Error ? error.message : String(error));
@@ -92,8 +100,14 @@ export function RunControls({ server, run, connection, onError }: Props) {
     }
   };
 
-  const start = () =>
-    act('/api/runs/start', {
+  const start = () => {
+    if (web && !queries.length) {
+      onPlanSources();
+      setOpen(false);
+      return;
+    }
+    if (web) return act('/api/runs/start', { mode: 'live', source: 'web', countries, maxLeads, researchers });
+    return act('/api/runs/start', {
       mode,
       topics: topics.split(',').map((t) => t.trim()).filter((t) => t.length >= 2).slice(0, 10),
       countries,
@@ -101,6 +115,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
       sinceDays,
       ...(mode === 'live' ? { source, researchers, phoneHunters, ...(source === 'papers' && sources.length ? { sources } : {}) } : {}),
     });
+  };
 
   const offline = connection === 'offline' || !server;
 
@@ -121,7 +136,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
       <div className="flex items-center gap-2">
         <div className="hidden text-right text-xs leading-tight text-ink-muted sm:block">
           <div className="font-medium text-ink">
-            {paused ? 'Paused' : 'Running'} · {run.mode === 'DEMO' ? 'demo' : run.params?.source === 'linkedin' ? 'LinkedIn' : 'live'}
+            {paused ? 'Paused' : 'Running'} · {run.mode === 'DEMO' ? 'demo' : run.params?.source === 'linkedin' ? 'LinkedIn' : run.params?.source === 'web' ? 'web search' : 'live'}
           </div>
           <div className="tabular-nums">
             {run.stats?.target ? (
@@ -129,7 +144,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
                 <span className="font-medium text-brand-700">
                   {Math.min(run.stats.qualified ?? 0, run.stats.target)} / {run.stats.target} leads
                 </span>{' '}
-                · {run.stats.enriched ?? 0} authors checked
+                · {run.stats.enriched ?? 0} {run.params?.source === 'web' ? 'businesses' : 'authors'} checked
               </>
             ) : (
               <>
@@ -176,7 +191,36 @@ export function RunControls({ server, run, connection, onError }: Props) {
         <div className="absolute right-0 top-11 z-30 w-[380px] animate-fadein rounded-xl bg-card p-4 shadow-pop ring-1 ring-line">
           <div className="text-sm font-semibold text-ink">Run settings</div>
 
-          <div className="mt-3 grid grid-cols-2 gap-1 rounded-lg bg-canvas p-1 ring-1 ring-inset ring-line">
+          {web && (
+            <div className="mt-3">
+              <div className="flex items-baseline justify-between">
+                <span className="text-xs font-medium text-ink-soft">Web searches</span>
+                <button type="button" onClick={() => { setOpen(false); onPlanSources(); }} className="text-xs text-brand-600 hover:underline">
+                  {queries.length ? 'Edit' : 'Plan with AI'}
+                </button>
+              </div>
+              {queries.length ? (
+                <ul className="mt-1.5 space-y-1 rounded-lg bg-canvas px-3 py-2 ring-1 ring-inset ring-line">
+                  {queries.slice(0, 4).map((q) => (
+                    <li key={q} className="flex min-w-0 items-center gap-2 text-[12.5px] text-ink-soft">
+                      <Search className="h-3 w-3 shrink-0 text-ink-muted" />
+                      <span className="truncate">{q}</span>
+                    </li>
+                  ))}
+                  {queries.length > 4 && <li className="text-[11.5px] text-ink-muted">and {queries.length - 4} more</li>}
+                </ul>
+              ) : (
+                <div className="mt-1.5 rounded-lg bg-canvas px-3 py-2.5 text-[12.5px] leading-relaxed text-ink-soft ring-1 ring-inset ring-line">
+                  No searches planned yet. The Source strategist reads the brand&apos;s website and plans the Google searches that find its customers.
+                </div>
+              )}
+              <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+                Scouts run each search, the model picks out possible customers on every result page, and researchers read each business&apos;s own site for its email and phone.
+              </p>
+            </div>
+          )}
+
+          <div className={cx('mt-3 grid grid-cols-2 gap-1 rounded-lg bg-canvas p-1 ring-1 ring-inset ring-line', web && 'hidden')}>
             {(['live', 'demo'] as const).map((m) => {
               const disabled = m === 'live' && !server.live.ready;
               return (
@@ -197,14 +241,14 @@ export function RunControls({ server, run, connection, onError }: Props) {
               );
             })}
           </div>
-          {!server.live.ready && (
+          {!server.live.ready && !web && (
             <p className="mt-2 text-xs leading-relaxed text-ink-muted">
               Live mode needs <span className="font-medium text-ink-soft">{server.live.missing.filter((m) => !m.startsWith('DEMO')).join(', ') || 'DEMO_MODE=false'}</span> in
               server/.env. Demo replays fictional authors through the real pipeline.
             </p>
           )}
 
-          {mode === 'live' && (
+          {mode === 'live' && !web && (
             <>
               <span className="mt-4 block text-xs font-medium text-ink-soft" id="source-label">
                 Find authors on
@@ -240,6 +284,8 @@ export function RunControls({ server, run, connection, onError }: Props) {
             </>
           )}
 
+          {!web && (
+          <>
           <label className="mt-4 block text-xs font-medium text-ink-soft" htmlFor="topics">
             {source === 'linkedin' && mode === 'live' ? 'Niches' : 'Topics'} <span className="font-normal text-ink-muted">(comma separated)</span>
           </label>
@@ -252,7 +298,10 @@ export function RunControls({ server, run, connection, onError }: Props) {
             className="mt-1 w-full resize-none rounded-lg border-0 px-3 py-2 text-[13px] text-ink ring-1 ring-inset ring-line placeholder:text-ink-muted focus:ring-2 focus:ring-brand-400 disabled:bg-canvas disabled:text-ink-muted"
           />
 
-          {source === 'papers' && catalog.length > 0 && (
+          </>
+          )}
+
+          {!web && source === 'papers' && catalog.length > 0 && (
             <>
               <div className="mt-3 flex items-baseline justify-between">
                 <span className="block text-xs font-medium text-ink-soft" id="sources-label">
@@ -293,19 +342,22 @@ export function RunControls({ server, run, connection, onError }: Props) {
 
           <div className="mt-3 flex items-baseline justify-between">
             <span className="block text-xs font-medium text-ink-soft" id="countries-label">
-              Countries <span className="font-normal text-ink-muted">(Gulf only)</span>
+              Countries <span className="font-normal text-ink-muted">{web ? '(the brand’s markets)' : '(Gulf only)'}</span>
             </span>
             <button
               type="button"
-              onClick={() => setCountries(GULF_COUNTRIES.map((c) => c.code))}
-              disabled={mode === 'demo' || countries.length === GULF_COUNTRIES.length}
+              onClick={() => setCountries(marketCountries.map((c) => c.code))}
+              disabled={mode === 'demo' || countries.length === marketCountries.length}
               className="text-xs text-brand-600 hover:underline disabled:text-ink-muted disabled:no-underline"
             >
               Select all
             </button>
           </div>
+          {web && marketCountries.length === 0 && (
+            <p className="mt-1 text-xs text-ink-muted">None: each search runs as the AI wrote it.</p>
+          )}
           <div className="mt-1 flex flex-wrap gap-1.5" role="group" aria-labelledby="countries-label">
-            {GULF_COUNTRIES.map((c) => {
+            {marketCountries.map((c) => {
               const on = countries.includes(c.code);
               return (
                 <button
@@ -315,7 +367,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
                   disabled={mode === 'demo'}
                   onClick={() =>
                     setCountries((list) =>
-                      on ? (list.length > 1 ? list.filter((x) => x !== c.code) : list) : [...list, c.code],
+                      on ? (list.length > 1 || web ? list.filter((x) => x !== c.code) : list) : [...list, c.code],
                     )
                   }
                   className={cx(
@@ -329,7 +381,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
             })}
           </div>
 
-          <div className="mt-3 grid grid-cols-2 gap-3">
+          <div className={cx('mt-3 grid gap-3', web ? 'grid-cols-1' : 'grid-cols-2')}>
             <div>
               <label className="block text-xs font-medium text-ink-soft" htmlFor="maxLeads">
                 {mode === 'live' ? 'Target leads' : 'Demo authors'}
@@ -344,7 +396,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
                 className="mt-1 h-9 w-full rounded-lg border-0 px-3 text-[13px] tabular-nums text-ink ring-1 ring-inset ring-line focus:ring-2 focus:ring-brand-400"
               />
             </div>
-            <div>
+            <div className={cx(web && 'hidden')}>
               <label className="block text-xs font-medium text-ink-soft" htmlFor="since">
                 Published within
               </label>
@@ -367,12 +419,12 @@ export function RunControls({ server, run, connection, onError }: Props) {
           {mode === 'live' && (
             <div className="mt-3">
               <div className="text-xs font-medium text-ink-soft">Sub-agents working in parallel</div>
-              <div className="mt-1.5 grid grid-cols-2 gap-3">
-                <TeamStepper label="Researchers" hint="find emails" value={researchers} min={1} max={10} onChange={setResearchers} />
-                <TeamStepper label="Phone hunters" hint="find phones" value={phoneHunters} min={0} max={10} onChange={setPhoneHunters} />
+              <div className={cx('mt-1.5 grid gap-3', web ? 'grid-cols-1' : 'grid-cols-2')}>
+                <TeamStepper label="Researchers" hint={web ? 'read business sites' : 'find emails'} value={researchers} min={1} max={10} onChange={setResearchers} />
+                {!web && <TeamStepper label="Phone hunters" hint="find phones" value={phoneHunters} min={0} max={10} onChange={setPhoneHunters} />}
               </div>
               <p className="mt-1.5 text-[11px] leading-relaxed text-ink-muted">
-                More sub-agents find leads faster but send more requests to the model at once. With 0 phone hunters the researchers search phones themselves.
+                More sub-agents find leads faster but send more requests to the model at once.{web ? '' : ' With 0 phone hunters the researchers search phones themselves.'}
               </p>
             </div>
           )}
@@ -380,7 +432,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
           {mode === 'live' && (
             <p className="mt-2 text-xs leading-relaxed text-ink-muted">
               The run stops by itself after <span className="font-medium text-ink-soft">{maxLeads}</span> qualified leads. Every lead has at least a
-              published email or phone. Every author is searched for a phone number; when none is published the lead goes on with its email.
+              published email or phone{web ? ', read from the business’s own pages.' : '. Every author is searched for a phone number; when none is published the lead goes on with its email.'}
             </p>
           )}
 
@@ -393,7 +445,8 @@ export function RunControls({ server, run, connection, onError }: Props) {
           )}
 
           <Button variant="primary" className="mt-4 w-full" disabled={busy} onClick={start}>
-            <IconPlay size={13} /> Start {mode === 'demo' ? 'demo' : source === 'linkedin' ? 'LinkedIn' : 'live'} run
+            {web && !queries.length ? <Compass className="h-3.5 w-3.5" /> : <IconPlay size={13} />}
+            {web ? (queries.length ? 'Start web lead hunt' : 'Plan lead sources first') : `Start ${mode === 'demo' ? 'demo' : source === 'linkedin' ? 'LinkedIn' : 'live'} run`}
           </Button>
         </div>
       )}

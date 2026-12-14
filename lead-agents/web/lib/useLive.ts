@@ -22,13 +22,17 @@ export interface LiveState {
   streaming: Record<string, string>;
   stats: Stats | null;
   linkedinJob: LinkedInJob | null;
+  /** Active runs of every brand, for the all-brands status in the sidebar. */
+  activeRuns: Record<string, RunInfo>;
 }
 
 type Action =
   | { type: 'loaded'; server: ServerState; events: AgentEvent[]; leads: Lead[]; drafts: Draft[]; stats: Stats }
   | { type: 'loadError'; error: string }
   | { type: 'connection'; value: Connection }
-  | { type: 'hello'; agents: AgentState[]; run: RunInfo | null }
+  | { type: 'hello'; activeRuns: RunInfo[] }
+  | { type: 'reset' }
+  | { type: 'anyRun'; run: RunInfo }
   | { type: 'event'; event: AgentEvent }
   | { type: 'agent'; agent: AgentState }
   | { type: 'run'; run: RunInfo }
@@ -53,6 +57,7 @@ const initial: LiveState = {
   streaming: {},
   stats: null,
   linkedinJob: null,
+  activeRuns: {},
 };
 
 function reducer(state: LiveState, action: Action): LiveState {
@@ -74,6 +79,7 @@ function reducer(state: LiveState, action: Action): LiveState {
         drafts: { ...Object.fromEntries(action.drafts.map((d) => [d.id, d])), ...state.drafts },
         stats: action.stats,
         linkedinJob: state.linkedinJob ?? action.server.linkedin?.job ?? null,
+        activeRuns: Object.fromEntries((action.server.activeRuns ?? []).filter((r) => r.brandId).map((r) => [r.brandId!, r])),
       };
     }
     case 'loadError':
@@ -81,7 +87,17 @@ function reducer(state: LiveState, action: Action): LiveState {
     case 'connection':
       return { ...state, connection: action.value };
     case 'hello':
-      return { ...state, agents: action.agents, run: action.run };
+      return { ...state, activeRuns: Object.fromEntries(action.activeRuns.filter((r) => r.brandId).map((r) => [r.brandId!, r])) };
+    case 'reset':
+      // Another brand was picked: nothing of the previous brand stays on screen.
+      return { ...initial, connection: state.connection, activeRuns: state.activeRuns };
+    case 'anyRun': {
+      if (!action.run.brandId) return state;
+      const activeRuns = { ...state.activeRuns };
+      if (action.run.active === false) delete activeRuns[action.run.brandId];
+      else activeRuns[action.run.brandId] = action.run;
+      return { ...state, activeRuns };
+    }
     case 'event':
       if (state.events.some((e) => e.id === action.event.id)) return state;
       return { ...state, events: [action.event, ...state.events].slice(0, MAX_EVENTS) };
@@ -118,46 +134,72 @@ function reducer(state: LiveState, action: Action): LiveState {
   }
 }
 
-export function useLive() {
+/** Does a stream message belong to the brand on screen? Untagged messages (settings) belong to every brand. */
+function mine(brandId: string | null, data: unknown): boolean {
+  const tag = data && typeof data === 'object' && 'brandId' in data ? (data as { brandId?: string | null }).brandId : null;
+  return !tag || tag === brandId;
+}
+
+/**
+ * Live state of one brand: its agents, run, events, leads and drafts, from the snapshot endpoints and
+ * the shared event stream (filtered to the brand). `onBrands` fires when brands or categories change.
+ */
+export function useLive(brandId: string | null, onBrands?: () => void) {
   const [state, dispatch] = useReducer(reducer, initial);
   const statsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const brandRef = useRef(brandId);
+  brandRef.current = brandId;
+  const onBrandsRef = useRef(onBrands);
+  onBrandsRef.current = onBrands;
+  const q = brandId ? `brandId=${encodeURIComponent(brandId)}` : '';
 
   const refreshStats = useCallback(() => {
     if (statsTimer.current) clearTimeout(statsTimer.current);
     statsTimer.current = setTimeout(() => {
-      api<Stats>('/api/stats')
+      api<Stats>(`/api/stats?${q}`)
         .then((stats) => dispatch({ type: 'stats', stats }))
         .catch(() => undefined);
     }, 600);
-  }, []);
+  }, [q]);
 
   const load = useCallback(async () => {
+    if (!brandId) return;
     try {
       const [server, events, leads, drafts, stats] = await Promise.all([
-        api<ServerState>('/api/state'),
-        api<AgentEvent[]>('/api/events?limit=300'),
-        api<Lead[]>('/api/leads?limit=1000'),
-        api<Draft[]>('/api/drafts'),
-        api<Stats>('/api/stats'),
+        api<ServerState>(`/api/state?${q}`),
+        api<AgentEvent[]>(`/api/events?limit=300&${q}`),
+        api<Lead[]>(`/api/leads?limit=1000&${q}`),
+        api<Draft[]>(`/api/drafts?${q}`),
+        api<Stats>(`/api/stats?${q}`),
       ]);
+      // The operator may have switched brand while this was loading.
+      if (brandRef.current !== brandId) return;
       dispatch({ type: 'loaded', server, events, leads, drafts, stats });
     } catch (error) {
       dispatch({ type: 'loadError', error: error instanceof Error ? error.message : String(error) });
     }
-  }, []);
+  }, [brandId, q]);
 
   const refreshServer = useCallback(() => {
-    api<ServerState>('/api/state')
-      .then((server) => dispatch({ type: 'server', server }))
+    if (!brandId) return;
+    api<ServerState>(`/api/state?${q}`)
+      .then((server) => brandRef.current === brandId && dispatch({ type: 'server', server }))
       .catch(() => undefined);
-  }, []);
+  }, [brandId, q]);
 
   useEffect(() => {
+    dispatch({ type: 'reset' });
     void load();
+  }, [load]);
+
+  useEffect(() => {
     const source = new EventSource(`${API_URL}/api/stream`, { withCredentials: true });
     let everOpened = false;
-    const on = <T,>(name: string, handler: (data: T) => void) =>
-      source.addEventListener(name, (e) => handler(JSON.parse((e as MessageEvent<string>).data) as T));
+    const on = <T,>(name: string, handler: (data: T) => void, all = false) =>
+      source.addEventListener(name, (e) => {
+        const data = JSON.parse((e as MessageEvent<string>).data) as T;
+        if (all || mine(brandRef.current, data)) handler(data);
+      });
 
     source.onopen = () => {
       if (everOpened) void load(); // catch up on leads/drafts after a reconnect
@@ -170,13 +212,18 @@ export function useLive() {
       // The stream refuses a signed-out browser; find out whether that is why it closed.
       if (closed) auth.me().catch((e) => e instanceof ApiError && e.status === 401 && redirectToLogin());
     };
-    on<{ agents: AgentState[]; run: RunInfo | null }>('hello', (d) => dispatch({ type: 'hello', agents: d.agents, run: d.run }));
+    on<{ activeRuns: RunInfo[] }>('hello', (d) => dispatch({ type: 'hello', activeRuns: d.activeRuns ?? [] }), true);
     on<AgentEvent>('event', (event) => {
       dispatch({ type: 'event', event });
-      // WhatsApp switched on or off (here or in another tab): the review queue shows it.
-      if (event.type === 'whatsapp_toggled' || event.type === 'strategy_applied' || event.type === 'strategy_cleared') refreshServer();
+      // Settings changed here or in another tab: the review queue and run settings show them.
+      if (['whatsapp_toggled', 'strategy_applied', 'strategy_cleared', 'strategy_ready'].includes(event.type)) refreshServer();
     });
     on<AgentState>('agent', (agent) => dispatch({ type: 'agent', agent }));
+    // Every brand's runs feed the all-brands status; only this brand's run drives the header.
+    on<RunInfo>('run', (run) => {
+      dispatch({ type: 'anyRun', run });
+      if (run.active === false) onBrandsRef.current?.();
+    }, true);
     on<RunInfo>('run', (run) => {
       dispatch({ type: 'run', run });
       if (run.active === false) refreshServer();
@@ -192,6 +239,7 @@ export function useLive() {
     });
     on<Draft>('draft', (draft) => dispatch({ type: 'draft', draft }));
     on<{ draftId: string; token: string; reset?: boolean }>('token', (t) => dispatch({ type: 'token', draftId: t.draftId, token: t.token, reset: t.reset }));
+    on<unknown>('brands', () => onBrandsRef.current?.(), true);
 
     return () => {
       source.close();

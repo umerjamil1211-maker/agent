@@ -50,8 +50,57 @@ enum DraftStatus {
   FAILED
 }
 
+/// A line of business (Publishing, IT services, Visa services ...). Each holds its brands.
+model Category {
+  id          String   @id @default(cuid())
+  name        String
+  slug        String   @unique
+  description String?
+  /// lucide icon key the dashboard shows
+  icon        String   @default("folder")
+  color       String   @default("emerald")
+  position    Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  brands      Brand[]
+
+  @@map("categories")
+}
+
+/// One business (a sub-category of a category) with its own website, agents, sources, leads and drafts.
+/// Runs of different brands work at the same time.
+model Brand {
+  id          String   @id @default(cuid())
+  categoryId  String
+  category    Category @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  name        String
+  slug        String   @unique
+  websiteUrl  String
+  description String?
+  color       String   @default("emerald")
+  /// papers = academic authors from paper databases; web = businesses and people found by web search
+  engine      String   @default("web")
+  /// What the brand sells: [{key, name}]. The analyst matches them, the outreach agent offers them.
+  services    Json     @default("[]")
+  /// Sign-off of outreach emails, e.g. "The MacWill Publishers team"
+  senderName  String?
+  /// Postal address printed in the email footer (falls back to the server's address)
+  address     String?
+  position    Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  runs        Run[]
+  leads       Lead[]
+  events      AgentEvent[]
+
+  @@index([categoryId])
+  @@map("brands")
+}
+
 model Run {
   id         String    @id @default(cuid())
+  brandId    String?
+  brand      Brand?    @relation(fields: [brandId], references: [id], onDelete: Cascade)
   mode       RunMode
   status     RunStatus @default(RUNNING)
   // What the run was asked to do: topics, countries, maxLeads, sinceDays, or a re-enrich target.
@@ -64,11 +113,18 @@ model Run {
   leads      Lead[]
   events     AgentEvent[]
 
+  @@index([brandId])
   @@map("runs")
 }
 
 model Lead {
   id                String             @id @default(cuid())
+  brandId           String?
+  brand             Brand?             @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  /// author = academic author found through a paper; business = company / person found on the web
+  leadType          String             @default("author")
+  website           String?
+  jobTitle          String?
   runId             String?
   run               Run?               @relation(fields: [runId], references: [id], onDelete: SetNull)
   isDemo            Boolean            @default(false)
@@ -147,6 +203,7 @@ model Lead {
   @@index([status])
   @@index([nameNormalized])
   @@index([linkedinCheckedAt])
+  @@index([brandId])
   @@map("leads")
 }
 
@@ -171,6 +228,8 @@ model Draft {
 
 model AgentEvent {
   id        BigInt   @id @default(autoincrement())
+  brandId   String?
+  brand     Brand?   @relation(fields: [brandId], references: [id], onDelete: Cascade)
   runId     String?
   run       Run?     @relation(fields: [runId], references: [id], onDelete: SetNull)
   agent     String   // researcher | analyst | qualifier | outreach | system
@@ -182,6 +241,7 @@ model AgentEvent {
   createdAt DateTime @default(now())
 
   @@index([runId])
+  @@index([brandId])
   @@index([agent])
   @@index([createdAt])
   @@map("agent_events")
@@ -333,10 +393,15 @@ model WhatsAppMessage {
   @@map("whatsapp_messages")
 }
 
-/// The Source strategist's plan for the client: what the business sells (read from its website),
-/// which public lead sources and search topics fit it, and ideas for further sources. One row.
+/// The Source strategist's plan for one brand (id = brand id): what the business sells (read from
+/// its website), which lead sources, topics and web searches fit it, and ideas for further sources.
 model SourceStrategy {
   id             String    @id @default("default")
+  /// papers | web: how the model thinks this brand's customers are best found
+  engine         String?
+  /// Web searches that find this brand's customers: [{query, why, results, sample:[{title,url}]}]
+  queries        Json?
+  appliedQueries String[]  @default([])
   websiteUrl     String
   /// idle | running | ready | failed
   status         String    @default("idle")

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, CircleAlert, Compass, Inbox, LayoutDashboard, Mail, MailCheck, MessageCircle, Target, Users, type LucideIcon } from 'lucide-react';
+import { Activity, CircleAlert, Compass, Inbox, LayoutDashboard, LayoutGrid, Mail, MailCheck, MessageCircle, Target, Users, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { API_URL, post } from '@/lib/api';
 import { useLive, type Connection } from '@/lib/useLive';
@@ -17,18 +17,22 @@ import { RunControls } from './RunControls';
 import { SmtpSettings } from './SmtpSettings';
 import { WhatsAppSettings } from './WhatsAppSettings';
 import { LeadSources } from './LeadSources';
+import { BrandSwitcher, RunningBrands } from './BrandSwitcher';
+import { AddBrandDialog, Workspaces } from './Workspaces';
+import { useWorkspaces } from '@/lib/brands';
 import { Badge } from './ui/badge';
 import { Card, CardContent } from './ui/card';
 import { Progress } from './ui/progress';
 
-type View = 'overview' | 'leads' | 'review' | 'activity' | 'sources' | 'smtp' | 'whatsapp';
+type View = 'overview' | 'leads' | 'review' | 'activity' | 'sources' | 'brands' | 'smtp' | 'whatsapp';
 
 const VIEWS: { key: View; label: string; title: string; hint: string; icon: LucideIcon }[] = [
   { key: 'overview', label: 'Overview', title: 'Overview', hint: 'Your agent team and how the current run is going.', icon: LayoutDashboard },
   { key: 'leads', label: 'Leads', title: 'Leads', hint: 'Every email and phone links to the page it was read from.', icon: Users },
   { key: 'review', label: 'Review queue', title: 'Review queue', hint: 'Nothing is sent until you approve it.', icon: Inbox },
   { key: 'activity', label: 'Activity', title: 'Activity', hint: 'Every step the agents take, as it happens.', icon: Activity },
-  { key: 'sources', label: 'Lead sources', title: 'Lead sources', hint: 'The AI reads the client website and picks where to find leads.', icon: Compass },
+  { key: 'sources', label: 'Lead sources', title: 'Lead sources', hint: 'The AI reads the brand’s website and plans where to find its leads.', icon: Compass },
+  { key: 'brands', label: 'Categories & brands', title: 'Categories and brands', hint: 'Every line of business and its brands, each with its own agents.', icon: LayoutGrid },
   { key: 'smtp', label: 'SMTP accounts', title: 'Settings', hint: 'Mailboxes used to send approved emails.', icon: Mail },
   { key: 'whatsapp', label: 'WhatsApp', title: 'Settings', hint: 'Your WhatsApp Business number, used alongside approved emails.', icon: MessageCircle },
 ];
@@ -82,7 +86,9 @@ function KpiRow({ stats }: { stats: Stats | null }) {
 }
 
 export function Dashboard() {
-  const { state } = useLive();
+  const workspaces = useWorkspaces();
+  const { state } = useLive(workspaces.brandId, workspaces.refresh);
+  const [addBrandOpen, setAddBrandOpen] = useState(false);
   const [view, setView] = useState<View>('overview');
   const [openLead, setOpenLead] = useState<string | null>(null);
   const [, setTick] = useState(0);
@@ -100,10 +106,20 @@ export function Dashboard() {
     return () => clearInterval(t);
   }, []);
 
-  const go = (next: View) => {
+  const go = useCallback((next: View) => {
     window.location.hash = next;
     setView(next);
-  };
+  }, []);
+
+  const openBrand = useCallback(
+    (id: string, next?: View) => {
+      workspaces.setBrandId(id);
+      setOpenLead(null);
+      if (next) go(next);
+      else if (view === 'brands') go('overview');
+    },
+    [workspaces, go, view],
+  );
 
   const onError = useCallback((message: string) => toast.error(message), []);
   const reenrich = useCallback(async (id: string) => {
@@ -125,12 +141,12 @@ export function Dashboard() {
 
   const linkedinBackfill = useCallback(async () => {
     try {
-      const job = await post<{ total: number }>('/api/linkedin/backfill', {});
+      const job = await post<{ total: number }>('/api/linkedin/backfill', { brandId: workspaces.brandId });
       if (job.total === 0) toast.success('Every lead has already been checked on LinkedIn');
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     }
-  }, []);
+  }, [workspaces.brandId]);
 
   const leadsPanel = (
     <LeadsPanel
@@ -162,14 +178,16 @@ export function Dashboard() {
     <div className="flex min-h-screen">
       {/* Sidebar */}
       <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col bg-sidebar text-sidebar-foreground lg:flex">
-        <div className="flex h-[60px] items-center gap-2.5 border-b border-sidebar-border px-5">
-          <span className="grid h-8 w-8 place-items-center rounded-lg bg-primary text-[13px] font-bold text-primary-foreground">M</span>
-          <div className="min-w-0">
-            <div className="truncate text-sm font-semibold">Umer Work </div>
-            <div className="truncate text-[11px] text-sidebar-muted">Research Work </div>
-          </div>
-        </div>
-        <nav className="flex-1 space-y-0.5 p-3" aria-label="Main">
+        <BrandSwitcher
+          categories={workspaces.data?.categories ?? []}
+          brand={workspaces.brand}
+          category={workspaces.category}
+          activeRuns={state.activeRuns}
+          onSelect={(id) => openBrand(id)}
+          onManage={() => go('brands')}
+          onAddBrand={() => setAddBrandOpen(true)}
+        />
+        <nav className="flex-1 space-y-0.5 overflow-y-auto p-3" aria-label="Main">
           {VIEWS.map((v) => {
             const active = v.key === view;
             const count = counts[v.key];
@@ -195,6 +213,7 @@ export function Dashboard() {
             );
           })}
         </nav>
+        <RunningBrands brands={workspaces.brands} activeRuns={state.activeRuns} currentId={workspaces.brandId} onSelect={(id) => openBrand(id)} />
         <div className="space-y-2 border-t border-sidebar-border p-4 text-xs">
           <div className="flex items-center gap-2 text-sidebar-muted" title={`Event stream: ${API_URL}/api/stream`}>
             <span className={cn('h-2 w-2 rounded-full', conn.dot)} />
@@ -208,7 +227,12 @@ export function Dashboard() {
         <header className="sticky top-0 z-30 border-b bg-card/90 backdrop-blur supports-[backdrop-filter]:bg-card/75">
           <div className="flex h-[60px] items-center justify-between gap-4 px-4 sm:px-6">
             <div className="min-w-0">
-              <h1 className="truncate text-[15px] font-semibold tracking-[-0.01em]">{current.title}</h1>
+              <h1 className="truncate text-[15px] font-semibold tracking-[-0.01em]">
+                {current.title}
+                {view !== 'brands' && view !== 'smtp' && view !== 'whatsapp' && workspaces.brand && (
+                  <span className="font-normal text-muted-foreground"> · {workspaces.brand.name}</span>
+                )}
+              </h1>
               <p className="hidden truncate text-xs text-muted-foreground sm:block">{current.hint}</p>
             </div>
             <div className="flex items-center gap-3">
@@ -217,11 +241,33 @@ export function Dashboard() {
                   {mode === 'DEMO' ? 'Demo mode' : 'Live mode'}
                 </Badge>
               )}
-              <RunControls server={state.server} run={state.run} connection={state.connection} onError={onError} />
+              <RunControls key={workspaces.brandId ?? 'none'} brandId={workspaces.brandId} server={state.server} run={state.run} connection={state.connection} onError={onError} onPlanSources={() => go('sources')} />
               <AccountMenu />
             </div>
           </div>
           {/* Navigation on small screens */}
+          <div className="flex items-center gap-2 border-t px-3 py-1.5 lg:hidden">
+            <label htmlFor="mobile-brand" className="sr-only">
+              Brand
+            </label>
+            <select
+              id="mobile-brand"
+              value={workspaces.brandId ?? ''}
+              onChange={(e) => openBrand(e.target.value)}
+              className="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-[13px]"
+            >
+              {(workspaces.data?.categories ?? []).map((c) => (
+                <optgroup key={c.id} label={c.name}>
+                  {c.brands.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                      {state.activeRuns[b.id] ? ' · running' : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+          </div>
           <nav className="flex gap-1 overflow-x-auto border-t px-3 py-1.5 lg:hidden" aria-label="Main">
             {VIEWS.map((v) => (
               <button
@@ -274,7 +320,7 @@ export function Dashboard() {
                     <h2 id="team" className="text-[15px] font-semibold tracking-[-0.01em]">
                       Agent team
                     </h2>
-                    <p className="mt-0.5 text-[13px] text-muted-foreground">Each author moves left to right. Sub-agents work in parallel, and each card shows what it is doing right now.</p>
+                    <p className="mt-0.5 text-[13px] text-muted-foreground">{workspaces.brand?.name ?? 'This brand'}’s own team. Each lead moves left to right; sub-agents work in parallel, and other brands’ teams can run at the same time.</p>
                   </div>
                   {state.lastRun && !state.run && (
                     <span className="text-xs text-muted-foreground">
@@ -298,11 +344,34 @@ export function Dashboard() {
           {view === 'leads' && leadsPanel}
           {view === 'review' && reviewQueue}
           {view === 'activity' && <ActivityFeed events={state.events} />}
-          {view === 'sources' && <LeadSources />}
+          {view === 'sources' && workspaces.brandId && <LeadSources key={workspaces.brandId} brandId={workspaces.brandId} onChanged={workspaces.refresh} />}
+          {view === 'brands' && (
+            <Workspaces
+              data={workspaces.data}
+              currentBrandId={workspaces.brandId}
+              activeRuns={state.activeRuns}
+              onOpenBrand={(id, next) => openBrand(id, next ?? 'overview')}
+              onChanged={workspaces.refresh}
+              addBrandOpen={addBrandOpen}
+              setAddBrandOpen={setAddBrandOpen}
+            />
+          )}
           {view === 'smtp' && <SmtpSettings />}
           {view === 'whatsapp' && <WhatsAppSettings />}
         </main>
       </div>
+
+      {view !== 'brands' && (
+        <AddBrandDialog
+          open={addBrandOpen}
+          onOpenChange={setAddBrandOpen}
+          categories={workspaces.data?.categories ?? []}
+          onCreated={async (b) => {
+            await workspaces.refresh();
+            openBrand(b.id, 'sources');
+          }}
+        />
+      )}
 
       <EvidenceDrawer
         leadId={openLead}

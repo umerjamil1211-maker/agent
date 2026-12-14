@@ -17,6 +17,8 @@ export function serializeLead(lead: Lead) {
 /** The lead fields a draft card needs, including what decides WhatsApp eligibility. */
 export const DRAFT_LEAD_SELECT = {
   id: true,
+  brandId: true,
+  leadType: true,
   name: true,
   institution: true,
   email: true,
@@ -29,15 +31,17 @@ export const DRAFT_LEAD_SELECT = {
   whatsappSentAt: true,
 } as const;
 
-type DraftLead = Pick<Lead, 'id' | 'name' | 'institution' | 'email' | 'paperTitle' | 'isDemo' | 'phone' | 'phones' | 'phoneOptIn' | 'repliedAt' | 'whatsappSentAt'>;
+type DraftLead = Pick<Lead, 'id' | 'brandId' | 'leadType' | 'name' | 'institution' | 'email' | 'paperTitle' | 'isDemo' | 'phone' | 'phones' | 'phoneOptIn' | 'repliedAt' | 'whatsappSentAt'>;
 
 export function serializeDraft(draft: Draft & { lead?: DraftLead | null }) {
   const { lead, ...rest } = draft;
   return {
     ...rest,
+    brandId: lead?.brandId ?? null,
     lead: lead
       ? {
           id: lead.id,
+          leadType: lead.leadType,
           name: lead.name,
           institution: lead.institution,
           email: lead.email,
