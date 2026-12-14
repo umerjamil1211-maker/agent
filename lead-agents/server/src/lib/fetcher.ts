@@ -32,7 +32,14 @@ const LOGIN_URL =
 const LOGIN_PAGE = /<input[^>]+type=["']password["']/i;
 
 const MAX_BYTES = 3 * 1024 * 1024;
-const TIMEOUT_MS = 20_000;
+/** APIs answer quickly or not at all; a web page that has not answered in 12 s is not worth the wait. */
+const API_TIMEOUT_MS = 20_000;
+const PAGE_TIMEOUT_MS = 12_000;
+/** A 429 asking to wait longer than this is a used-up daily quota, not a burst limit. */
+const QUOTA_WAIT_S = 60;
+/** After this many 429s in a row (with no Retry-After), the host is rested for QUOTA_REST_MS. */
+const MAX_429_IN_A_ROW = 3;
+const QUOTA_REST_MS = 10 * 60_000;
 
 export type FetchKind = 'plain' | 'rendered' | 'api';
 
@@ -69,8 +76,31 @@ class HttpError extends Error {
   }
 }
 
+/** The API's quota is used up: every call to it fails at once until `until`, with no request sent. */
+export class QuotaExceededError extends Error {
+  constructor(
+    readonly host: string,
+    readonly until: Date,
+  ) {
+    const mins = Math.max(1, Math.round((until.getTime() - Date.now()) / 60_000));
+    const wait = mins >= 90 ? `${Math.round(mins / 60)} h` : `${mins} min`;
+    super(`${host} rate limit reached: requests resume in about ${wait}`);
+  }
+}
+
+function retryAfterSeconds(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const n = Number(value);
+  if (Number.isFinite(n)) return Math.max(0, n);
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? undefined : Math.max(0, (at - Date.now()) / 1000);
+}
+
 class PoliteFetcher {
   private nextSlot = new Map<string, number>();
+  /** Hosts whose quota ran out, until when; and how many 429s each has returned in a row. */
+  private quotaUntil = new Map<string, number>();
+  private rateLimited = new Map<string, number>();
   private robots = new Map<string, Promise<ReturnType<typeof robotsParser> | 'deny-all' | 'allow-all' | 'unreachable'>>();
 
   /** Reserve the next 1-second slot for this host and wait for it. */
@@ -81,13 +111,25 @@ class PoliteFetcher {
     if (slot > now) await sleep(slot - now);
   }
 
-  private async rawGet(url: string, accept: string, extraHeaders: Record<string, string> = {}) {
+  /** When the quota of this URL's host is used up: the time it resets; otherwise undefined. */
+  quotaBlockedUntil(urlOrHost: string): Date | undefined {
+    const host = /^https?:/i.test(urlOrHost) ? new URL(urlOrHost).hostname : urlOrHost;
+    const until = this.quotaUntil.get(host);
+    if (!until) return undefined;
+    if (until <= Date.now()) {
+      this.quotaUntil.delete(host);
+      return undefined;
+    }
+    return new Date(until);
+  }
+
+  private async rawGet(url: string, accept: string, extraHeaders: Record<string, string> = {}, timeoutMs = PAGE_TIMEOUT_MS) {
     const host = new URL(url).hostname;
     await this.throttle(host);
     const response = await fetch(url, {
       headers: { 'user-agent': config.userAgent, accept, 'accept-language': 'en', ...extraHeaders },
       redirect: 'follow',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const reader = response.body?.getReader();
     const chunks: Uint8Array[] = [];
@@ -114,7 +156,7 @@ class PoliteFetcher {
       entry = (async () => {
         const robotsUrl = `${origin}/robots.txt`;
         try {
-          const { response, body } = await this.rawGet(robotsUrl, 'text/plain');
+          const { response, body } = await this.rawGet(robotsUrl, 'text/plain', {}, 8_000);
           if (response.status >= 500) return 'deny-all' as const; // server trouble: treat as disallowed
           if (response.status >= 400) return 'allow-all' as const; // no robots.txt
           return robotsParser(robotsUrl, body);
@@ -219,28 +261,48 @@ class PoliteFetcher {
    * GET from a public API, retried twice on a dropped connection, timeout, 429 or 5xx (1.5 s, then 4 s).
    * A brief network blip used to lose the whole author; any other HTTP error is thrown at once.
    */
-  private async apiGet(url: string, accept: string, headers: Record<string, string> = {}) {
+  private async apiGet(url: string, accept: string, headers: Record<string, string> = {}, timeoutMs = API_TIMEOUT_MS) {
+    const host = new URL(url).hostname;
+    const blocked = this.quotaBlockedUntil(host);
+    if (blocked) throw new QuotaExceededError(host, blocked);
     const delays = [1500, 4000];
     for (let attempt = 0; ; attempt++) {
+      let wait = delays[attempt] ?? 0;
       try {
-        const result = await this.rawGet(url, accept, headers);
+        const result = await this.rawGet(url, accept, headers, timeoutMs);
         const status = result.response.status;
+        if (status === 429) {
+          const retryAfter = retryAfterSeconds(result.response.headers.get('retry-after'));
+          const exhausted = result.response.headers.get('x-ratelimit-remaining') === '0';
+          const inARow = (this.rateLimited.get(host) ?? 0) + 1;
+          this.rateLimited.set(host, inARow);
+          // A used-up daily quota: stop calling the host instead of failing every author one by one.
+          if (exhausted || (retryAfter ?? 0) > QUOTA_WAIT_S || (attempt >= delays.length && inARow >= MAX_429_IN_A_ROW)) {
+            const until = Date.now() + (retryAfter && retryAfter > QUOTA_WAIT_S ? retryAfter * 1000 : QUOTA_REST_MS);
+            this.quotaUntil.set(host, until);
+            logger.warn({ host, until: new Date(until).toISOString() }, 'API quota used up; pausing calls to this host');
+            throw new QuotaExceededError(host, new Date(until));
+          }
+          if (retryAfter !== undefined) wait = Math.max(wait, retryAfter * 1000);
+        } else {
+          this.rateLimited.delete(host);
+        }
         if (result.response.ok || !(status === 429 || status >= 500) || attempt >= delays.length) {
-          if (!result.response.ok) throw new HttpError(status, `HTTP ${status} from ${new URL(url).hostname}`);
+          if (!result.response.ok) throw new HttpError(status, `HTTP ${status} from ${host}`);
           return result;
         }
       } catch (error) {
-        if (error instanceof HttpError || attempt >= delays.length) throw error;
+        if (error instanceof HttpError || error instanceof QuotaExceededError || attempt >= delays.length) throw error;
       }
-      await sleep(delays[attempt]!);
+      await sleep(wait);
     }
   }
 
   /** JSON from a public API (OpenAlex, Crossref, ORCID, ROR...). Cached, throttled, no robots check. */
-  async json<T = unknown>(url: string, headers: Record<string, string> = {}): Promise<T> {
+  async json<T = unknown>(url: string, headers: Record<string, string> = {}, options: { timeoutMs?: number } = {}): Promise<T> {
     const cached = await this.fromCache('api', url);
     if (cached?.ok) return JSON.parse(cached.body) as T;
-    const { response, body } = await this.apiGet(url, 'application/json', headers);
+    const { response, body } = await this.apiGet(url, 'application/json', headers, options.timeoutMs);
     await this.store('api', { ok: true, url, finalUrl: response.url || url, status: response.status, contentType: 'application/json', body, fromCache: false });
     return JSON.parse(body) as T;
   }

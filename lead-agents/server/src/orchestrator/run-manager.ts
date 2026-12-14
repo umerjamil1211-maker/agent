@@ -9,6 +9,8 @@ import { prisma } from '../lib/db.js';
 import { logger } from '../lib/logger.js';
 import { serializeRun } from '../lib/serialize.js';
 import { DEFAULT_TOPICS } from '../lib/services.js';
+import { pickSources } from '../agents/researcher/discovery.js';
+import { appliedStrategy } from '../agents/strategist.js';
 import { errorMessage } from '../lib/util.js';
 import { normalizeTargetCountries } from '../lib/regions.js';
 import { RunControl, StopSignal } from './control.js';
@@ -29,6 +31,8 @@ export interface StartParams {
   /** Sub-agents for this run: parallel researchers and phone hunters. */
   researchers?: number;
   phoneHunters?: number;
+  /** Lead databases to search; default: the applied Source strategy, else all. */
+  sources?: string[];
 }
 
 export class RunConflictError extends Error {}
@@ -154,13 +158,16 @@ class RunManager {
   async start(params: StartParams, options: LaunchOptions = {}): Promise<ReturnType<RunManager['current']>> {
     if (this.active) throw new RunConflictError('A run is already in progress');
     const mode = this.resolveMode(params.mode);
+    const strategy = await appliedStrategy();
+    const sources = pickSources(params.sources?.length ? params.sources : strategy?.sources).map((s) => s.key);
     const normalized = {
-      topics: (params.topics?.length ? params.topics : DEFAULT_TOPICS).map((t) => t.trim()).filter(Boolean).slice(0, 10),
+      topics: (params.topics?.length ? params.topics : strategy?.topics.length ? strategy.topics : DEFAULT_TOPICS).map((t) => t.trim()).filter(Boolean).slice(0, 10),
       countries: normalizeTargetCountries(params.countries),
       maxLeads: Math.max(1, Math.min(100, params.maxLeads ?? 20)),
       sinceDays: Math.max(7, Math.min(365, params.sinceDays ?? 60)),
       researchers: Math.max(1, Math.min(10, params.researchers ?? config.RESEARCH_CONCURRENCY)),
       phoneHunters: Math.max(0, Math.min(10, params.phoneHunters ?? config.PHONE_CONCURRENCY)),
+      sources,
     };
     const source = params.source ?? 'papers';
     if (source === 'linkedin') {
@@ -245,7 +252,7 @@ class RunManager {
         : params.source === 'linkedin'
           ? `LinkedIn run started · the LinkedIn agent searches “${(params.topics as string[]).join('”, “')}” · target ${String(params.maxLeads)} qualified leads`
           : mode === 'LIVE'
-          ? `Live run started on OpenAlex, Crossref and PubMed (LinkedIn off) · target ${String(params.maxLeads)} leads with an email or phone · last ${String(params.sinceDays)} days`
+          ? `Live run started on ${pickSources(params.sources as string[] | undefined).map((s) => s.label).join(', ')} · target ${String(params.maxLeads)} leads with an email or phone · last ${String(params.sinceDays)} days`
           : `Demo run started · up to ${String(params.maxLeads)} leads`,
       { level: 'info', data: params },
     );
@@ -414,6 +421,7 @@ class RunManager {
           source: params.source === 'linkedin' ? 'linkedin' : 'papers',
           researchers: typeof params.researchers === 'number' ? params.researchers : undefined,
           phoneHunters: typeof params.phoneHunters === 'number' ? params.phoneHunters : undefined,
+          sources: Array.isArray(params.sources) ? (params.sources as string[]) : undefined,
         },
         { continuesRunId: old.id, startPaused: old.status === 'PAUSED' },
       );

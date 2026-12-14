@@ -10,6 +10,8 @@ import { apiRoutes } from './routes/api.js';
 import { ensureAdminUser, installAuth } from './routes/auth.js';
 import { smtpRoutes } from './routes/smtp.js';
 import { whatsappRoutes } from './routes/whatsapp.js';
+import { sourceRoutes } from './routes/sources.js';
+import { recoverStrategy } from './agents/strategist.js';
 import { streamRoutes } from './routes/stream.js';
 
 const app = Fastify({ loggerInstance: logger, logController: new LogController({ disableRequestLogging: true }) });
@@ -30,6 +32,7 @@ await app.register(streamRoutes);
 await app.register(apiRoutes);
 await app.register(smtpRoutes);
 await app.register(whatsappRoutes);
+await app.register(sourceRoutes);
 
 await ensureAdminUser();
 
@@ -42,6 +45,7 @@ await app.listen({ host: config.HOST, port: config.PORT });
 // Only after the port is ours: a second copy that cannot bind (the API is already running) must
 // exit without marking the running instance's active run as FAILED.
 await runManager.recover();
+await recoverStrategy();
 
 let shuttingDown = false;
 async function shutdown(signal: string) {

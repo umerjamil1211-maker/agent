@@ -1,9 +1,10 @@
 import { updateAgent } from '../events/agents.js';
 import { classifyEmailDomain, isGenericEmail, verifyMx } from '../lib/contact.js';
 import { surnameOf } from '../lib/util.js';
-import type { RunContext, Prospect, EmailFinding } from '../orchestrator/types.js';
+import type { RunContext, Prospect, EmailFinding, PhoneFinding } from '../orchestrator/types.js';
 import { WorkerPool } from '../orchestrator/workers.js';
-import { searchSource, SOURCES, type DiscoveryParams } from './researcher/discovery.js';
+import { fetcher } from '../lib/fetcher.js';
+import { pickSources, searchSource, type DiscoveryParams, type SourceInfo } from './researcher/discovery.js';
 
 /**
  * Agent 0: the Lead scout.
@@ -21,13 +22,18 @@ export class LeadScout {
   private readonly seen = new Set<string>();
   totals = { authors: 0, fastLane: 0 };
   private cancelled = false;
+  /** Sources already reported as over their API quota this run: skipped quietly from then on. */
+  private readonly overQuota = new Set<string>();
+
+  readonly sources: SourceInfo[];
 
   constructor(
-    private readonly params: Omit<DiscoveryParams, 'page'>,
+    private readonly params: Omit<DiscoveryParams, 'page'> & { sources?: readonly string[] | null },
     private readonly ctx: RunContext,
     size: number,
   ) {
     this.pool = new WorkerPool('scout', Math.max(1, size));
+    this.sources = pickSources(params.sources);
   }
 
   /** Authors of one result page, new to this run, merged, harvested and ordered. */
@@ -35,14 +41,25 @@ export class LeadScout {
     const { topics } = this.params;
     updateAgent('scout', {
       status: 'running',
-      currentTask: `Page ${page}: ${topics.length * SOURCES.length} searches across OpenAlex, Crossref and PubMed, ${this.pool.size} at a time`,
+      currentTask: `Page ${page}: ${topics.length * this.sources.length} searches across ${this.sources.map((x) => x.label).join(', ')}, ${this.pool.size} at a time`,
       active: null,
       queued: [],
     });
     const batches: Prospect[][] = [];
     for (const topic of topics) {
-      for (const source of SOURCES) {
+      for (const source of this.sources) {
         if (this.cancelled) break;
+        const until = fetcher.quotaBlockedUntil(source.host);
+        if (until) {
+          if (!this.overQuota.has(source.key)) {
+            this.overQuota.add(source.key);
+            await this.ctx.emit('scout', 'source_quota', `${source.label} daily limit used up: skipping it until ${until.toLocaleTimeString()}; the other sources carry on`, {
+              level: 'warn',
+              data: { source: source.key, until: until.toISOString() },
+            });
+          }
+          continue;
+        }
         await this.pool.run(`${source.label} · ${topic}`, `Searching ${source.label} for “${topic}”`, async (worker) => {
           if (this.cancelled) return;
           batches.push(await searchSource(source, topic, { ...this.params, page }, this.ctx, this.seen, { agent: 'scout', worker }));
@@ -64,7 +81,7 @@ export class LeadScout {
     await this.ctx.emit(
       'scout',
       'scout_page_done',
-      `Page ${page}: ${ordered.length} new authors${fast ? `, ${fast} go straight to the Phone hunter with an email printed in PubMed` : ''}`,
+      `Page ${page}: ${ordered.length} new authors${fast ? `, ${fast} go straight to the Phone hunter with an email printed in the record` : ''}`,
       { level: fast ? 'success' : 'info', data: { page, authors: ordered.length, fastLane: fast } },
     );
     return ordered;
@@ -128,22 +145,29 @@ export function mergeProspects(list: Prospect[]): Prospect[] {
 }
 
 /**
- * Verifies each harvested email (domain has MX, not a generic mailbox) and records it as the author's
- * contact, sourced to the paper record. Returns how many authors are now on the fast lane.
+ * Records the contacts printed in the record itself: an email after an MX check (no generic mailbox),
+ * a phone from a ClinicalTrials.gov contact line. An author with a verified email is on the fast lane
+ * (no researcher search). Returns how many authors are now on the fast lane.
  */
 export async function harvestContacts(list: Prospect[], mx: (email: string) => Promise<boolean> = verifyMx): Promise<number> {
-  const candidates = list.filter((p) => p.harvested && !p.email);
-  const checks = await Promise.all(candidates.map((p) => mx(p.harvested!.email)));
+  const candidates = list.filter((p) => p.harvested && !p.email && !p.phone);
+  const checks = await Promise.all(candidates.map((p) => (p.harvested!.email ? mx(p.harvested!.email) : Promise.resolve(false))));
   let fast = 0;
   candidates.forEach((p, i) => {
     const h = p.harvested!;
-    if (!checks[i] || isGenericEmail(h.email)) return;
+    const sourceType = h.sourceType ?? 'PUBMED';
+    if (h.phone) {
+      const phone: PhoneFinding = { value: h.phone, raw: h.raw, sourceUrl: h.sourceUrl, sourceType, isGeneric: false };
+      p.phone = phone;
+      p.phones = [phone];
+    }
+    if (!h.email || !checks[i] || isGenericEmail(h.email)) return;
     const { mismatch } = classifyEmailDomain(h.email, p.author.institutionDomain);
     const finding: EmailFinding = {
       value: h.email,
       raw: h.raw,
       sourceUrl: h.sourceUrl,
-      sourceType: 'PUBMED',
+      sourceType,
       isGeneric: false,
       method: 'text',
       verified: true,

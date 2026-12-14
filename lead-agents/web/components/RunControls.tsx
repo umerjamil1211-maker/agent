@@ -38,6 +38,8 @@ export function RunControls({ server, run, connection, onError }: Props) {
   const [researchers, setResearchers] = useState(4);
   const [phoneHunters, setPhoneHunters] = useState(3);
   const [source, setSource] = useState<'papers' | 'linkedin'>('papers');
+  const [sources, setSources] = useState<string[]>([]);
+  const catalog = server?.sourceCatalog ?? [];
   const linkedinReady = Boolean(server?.linkedin?.enabled);
   const panel = useRef<HTMLDivElement>(null);
 
@@ -45,6 +47,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
     if (!server) return;
     setMode(server.live.ready ? 'live' : 'demo');
     setTopics((t) => t || server.defaults.topics.join(', '));
+    setSources((list) => (list.length ? list : (server.defaults.sources ?? [])));
     setMaxLeads(server.defaults.maxLeads);
     setSinceDays(server.defaults.sinceDays);
     if (server.defaults.team) {
@@ -52,6 +55,16 @@ export function RunControls({ server, run, connection, onError }: Props) {
       setPhoneHunters(server.defaults.team.phoneHunters);
     }
   }, [server]);
+
+  // A plan applied on the Lead sources page replaces the run's topics and sources.
+  const defaultTopics = server?.defaults.topics.join(', ') ?? '';
+  const defaultSources = server?.defaults.sources?.join(',') ?? '';
+  useEffect(() => {
+    if (defaultTopics) setTopics(defaultTopics);
+  }, [defaultTopics]);
+  useEffect(() => {
+    if (defaultSources) setSources(defaultSources.split(','));
+  }, [defaultSources]);
 
   useEffect(() => {
     if (!open) return;
@@ -86,7 +99,7 @@ export function RunControls({ server, run, connection, onError }: Props) {
       countries,
       maxLeads,
       sinceDays,
-      ...(mode === 'live' ? { source, researchers, phoneHunters } : {}),
+      ...(mode === 'live' ? { source, researchers, phoneHunters, ...(source === 'papers' && sources.length ? { sources } : {}) } : {}),
     });
 
   const offline = connection === 'offline' || !server;
@@ -238,6 +251,45 @@ export function RunControls({ server, run, connection, onError }: Props) {
             disabled={mode === 'demo'}
             className="mt-1 w-full resize-none rounded-lg border-0 px-3 py-2 text-[13px] text-ink ring-1 ring-inset ring-line placeholder:text-ink-muted focus:ring-2 focus:ring-brand-400 disabled:bg-canvas disabled:text-ink-muted"
           />
+
+          {source === 'papers' && catalog.length > 0 && (
+            <>
+              <div className="mt-3 flex items-baseline justify-between">
+                <span className="block text-xs font-medium text-ink-soft" id="sources-label">
+                  Lead sources {server?.defaults.strategyApplied && <span className="font-normal text-ink-muted">(AI plan)</span>}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSources(catalog.map((c) => c.key))}
+                  disabled={mode === 'demo' || sources.length === catalog.length}
+                  className="text-xs text-brand-600 hover:underline disabled:text-ink-muted disabled:no-underline"
+                >
+                  Select all
+                </button>
+              </div>
+              <div className="mt-1 flex flex-wrap gap-1.5" role="group" aria-labelledby="sources-label">
+                {catalog.map((c) => {
+                  const on = sources.includes(c.key);
+                  return (
+                    <button
+                      key={c.key}
+                      type="button"
+                      title={c.description}
+                      aria-pressed={on}
+                      disabled={mode === 'demo'}
+                      onClick={() => setSources((list) => (on ? (list.length > 1 ? list.filter((x) => x !== c.key) : list) : [...list, c.key]))}
+                      className={cx(
+                        'h-7 rounded-full px-3 text-xs ring-1 ring-inset transition-colors disabled:opacity-60',
+                        on ? 'bg-brand-50 font-medium text-brand-700 ring-brand-400' : 'text-ink-soft ring-line hover:bg-canvas',
+                      )}
+                    >
+                      {c.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
 
           <div className="mt-3 flex items-baseline justify-between">
             <span className="block text-xs font-medium text-ink-soft" id="countries-label">

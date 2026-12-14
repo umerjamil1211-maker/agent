@@ -24,6 +24,9 @@ import {
 import { linkedinEnabled } from '../lib/linkedin.js';
 import { getWhatsAppSettings, sendLeadWhatsApp, whatsappConfigured } from '../lib/whatsapp.js';
 import { reportWhatsApp } from './whatsapp.js';
+import { SOURCE_KEYS } from '../agents/researcher/discovery.js';
+import { appliedStrategy } from '../agents/strategist.js';
+import { SOURCE_CATALOG } from './sources.js';
 
 const startBody = z.object({
   mode: z.enum(['live', 'demo']).optional(),
@@ -34,6 +37,7 @@ const startBody = z.object({
   source: z.enum(['papers', 'linkedin']).optional(),
   researchers: z.number().int().min(1).max(10).optional(),
   phoneHunters: z.number().int().min(0).max(10).optional(),
+  sources: z.array(z.enum(SOURCE_KEYS)).max(SOURCE_KEYS.length).optional(),
 });
 
 const approveBody = z.object({ whatsapp: z.boolean().optional() });
@@ -91,6 +95,7 @@ export async function apiRoutes(app: FastifyInstance) {
   app.get('/api/state', async () => {
     const readiness = liveReadiness();
     const lastRun = await prisma.run.findFirst({ orderBy: { startedAt: 'desc' } });
+    const strategy = await appliedStrategy();
     return {
       agents: agentStates(),
       run: runManager.current(),
@@ -101,7 +106,9 @@ export async function apiRoutes(app: FastifyInstance) {
       linkedin: { enabled: linkedinEnabled(), job: linkedinJobState() },
       defaultMode: readiness.ready ? 'live' : 'demo',
       defaults: {
-        topics: DEFAULT_TOPICS,
+        topics: strategy?.topics.length ? strategy.topics : DEFAULT_TOPICS,
+        sources: strategy?.sources.length ? strategy.sources : SOURCE_KEYS,
+        strategyApplied: Boolean(strategy),
         countries: TARGET_COUNTRIES,
         maxLeads: 20,
         sinceDays: 60,
@@ -109,6 +116,7 @@ export async function apiRoutes(app: FastifyInstance) {
         team: { scouts: config.SCOUT_CONCURRENCY, researchers: config.RESEARCH_CONCURRENCY, phoneHunters: config.PHONE_CONCURRENCY, analysts: config.ANALYST_CONCURRENCY, writers: config.OUTREACH_CONCURRENCY },
       },
       services: SERVICES,
+      sourceCatalog: SOURCE_CATALOG,
     };
   });
 

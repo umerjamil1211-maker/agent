@@ -5,6 +5,9 @@ import type { LinkedInMatch } from '../lib/linkedin.js';
 import type { RunControl } from './control.js';
 import type { LeadTarget } from './target.js';
 
+/** Every public database the Lead scout can search. */
+export type SourceKey = 'openalex' | 'crossref' | 'pubmed' | 'europepmc' | 'clinicaltrials';
+
 export interface ContactFinding {
   value: string; // email (lowercase) or phone in E.164
   raw: string; // exact string on the page
@@ -53,13 +56,16 @@ export interface Prospect {
     journal?: string;
     publishedAt?: string; // YYYY-MM-DD
     pmid?: string;
-    source: 'openalex' | 'crossref' | 'pubmed';
+    source: SourceKey;
     topics: string[];
     type?: string;
   };
   isBookAuthor: boolean;
-  /** An email printed for this author in the paper's own record (PubMed affiliation), before verification. */
-  harvested?: { email: string; raw: string; sourceUrl: string };
+  /**
+   * Contacts printed for this author in the record itself (PubMed / Europe PMC affiliation, a
+   * ClinicalTrials.gov contact), before verification. `sourceType` defaults to PUBMED.
+   */
+  harvested?: { email?: string; phone?: string; raw: string; sourceUrl: string; sourceType?: ContactSourceType };
   /** Set when the Lead scout verified a harvested email: the researcher's email search is skipped. */
   fastLane?: boolean;
   /** Primary contacts: the best (personal first) of the lists below. */

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, CircleAlert, Inbox, LayoutDashboard, Mail, MailCheck, MessageCircle, Target, Users, type LucideIcon } from 'lucide-react';
+import { Activity, CircleAlert, Compass, Inbox, LayoutDashboard, Mail, MailCheck, MessageCircle, Target, Users, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { API_URL, post } from '@/lib/api';
 import { useLive, type Connection } from '@/lib/useLive';
@@ -16,17 +16,19 @@ import { ReviewQueue } from './ReviewQueue';
 import { RunControls } from './RunControls';
 import { SmtpSettings } from './SmtpSettings';
 import { WhatsAppSettings } from './WhatsAppSettings';
+import { LeadSources } from './LeadSources';
 import { Badge } from './ui/badge';
 import { Card, CardContent } from './ui/card';
 import { Progress } from './ui/progress';
 
-type View = 'overview' | 'leads' | 'review' | 'activity' | 'smtp' | 'whatsapp';
+type View = 'overview' | 'leads' | 'review' | 'activity' | 'sources' | 'smtp' | 'whatsapp';
 
 const VIEWS: { key: View; label: string; title: string; hint: string; icon: LucideIcon }[] = [
   { key: 'overview', label: 'Overview', title: 'Overview', hint: 'Your agent team and how the current run is going.', icon: LayoutDashboard },
   { key: 'leads', label: 'Leads', title: 'Leads', hint: 'Every email and phone links to the page it was read from.', icon: Users },
   { key: 'review', label: 'Review queue', title: 'Review queue', hint: 'Nothing is sent until you approve it.', icon: Inbox },
   { key: 'activity', label: 'Activity', title: 'Activity', hint: 'Every step the agents take, as it happens.', icon: Activity },
+  { key: 'sources', label: 'Lead sources', title: 'Lead sources', hint: 'The AI reads the client website and picks where to find leads.', icon: Compass },
   { key: 'smtp', label: 'SMTP accounts', title: 'Settings', hint: 'Mailboxes used to send approved emails.', icon: Mail },
   { key: 'whatsapp', label: 'WhatsApp', title: 'Settings', hint: 'Your WhatsApp Business number, used alongside approved emails.', icon: MessageCircle },
 ];
@@ -296,6 +298,7 @@ export function Dashboard() {
           {view === 'leads' && leadsPanel}
           {view === 'review' && reviewQueue}
           {view === 'activity' && <ActivityFeed events={state.events} />}
+          {view === 'sources' && <LeadSources />}
           {view === 'smtp' && <SmtpSettings />}
           {view === 'whatsapp' && <WhatsAppSettings />}
         </main>

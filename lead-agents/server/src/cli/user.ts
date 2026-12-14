@@ -37,7 +37,7 @@ async function askPassword(): Promise<string> {
   return first;
 }
 
-async function main() {
+ async function main() {
   const [command, rawEmail, ...nameParts] = process.argv.slice(2);
 
   if (command === 'list') {
@@ -74,11 +74,10 @@ async function main() {
   }
 
   throw new Error('Usage: user.ts create <email> [name] | list | delete <email>');
-}
-
-main()
-  .catch((error) => {
-    console.error(error instanceof Error ? error.message : error);
-    process.exitCode = 1;
-  })
-  .finally(() => prisma.$disconnect());
+ }
+ main()
+ .catch((error) => {
+console.error(error instanceof Error ? error.message : error);
+process.exitCode = 1;
+ })
+ .finally(() => prisma.$disconnect());

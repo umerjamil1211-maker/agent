@@ -174,7 +174,7 @@ export function useLive() {
     on<AgentEvent>('event', (event) => {
       dispatch({ type: 'event', event });
       // WhatsApp switched on or off (here or in another tab): the review queue shows it.
-      if (event.type === 'whatsapp_toggled') refreshServer();
+      if (event.type === 'whatsapp_toggled' || event.type === 'strategy_applied' || event.type === 'strategy_cleared') refreshServer();
     });
     on<AgentState>('agent', (agent) => dispatch({ type: 'agent', agent }));
     on<RunInfo>('run', (run) => {

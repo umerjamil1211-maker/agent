@@ -39,6 +39,8 @@ const schema = z.object({
   SEARCH_API_KEY: optionalString,
   SEARXNG_URL: optionalString,
   NCBI_API_KEY: optionalString,
+  // Free key from openalex.org/settings/api: its own daily budget instead of one shared by every user on this IP.
+  OPENALEX_API_KEY: optionalString,
   // LinkedIn connector: find each author's public profile through the search provider's index
   // (linkedin.com itself is never fetched). On by default; set LINKEDIN_LOOKUP=false to turn it off.
   LINKEDIN_LOOKUP: z

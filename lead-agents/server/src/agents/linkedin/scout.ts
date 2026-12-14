@@ -3,7 +3,7 @@ import { cleanPersonName, institutionKeywords, namesMatch, searchNicheProfiles, 
 import { prisma } from '../../lib/db.js';
 import { daysAgo, isoDate, normalizeDoi, normalizeOrcid, normalizeText } from '../../lib/util.js';
 import type { Prospect } from '../../orchestrator/types.js';
-import { mailtoParam, newProspect, openAlexInstitutionDomain } from '../researcher/discovery.js';
+import { newProspect, openAlexInstitutionDomain, openAlexParam } from '../researcher/discovery.js';
 
 /**
  * LinkedIn agent, discovery side.
@@ -29,7 +29,7 @@ interface OpenAlexAuthor {
   x_concepts?: { display_name: string }[];
 }
 
-interface OpenAlexWork {
+export interface OpenAlexWork {
   id: string;
   doi?: string | null;
   display_name?: string | null;
@@ -92,10 +92,29 @@ export function scoreAuthor(profile: LinkedInProfile, author: OpenAlexAuthor, to
   return { author, score, reasons, institution: instHit };
 }
 
+/**
+ * OpenAlex authors with this name. Autocomplete is free of OpenAlex credits (a name search costs 10),
+ * and the full records of its candidates come in one filter call (1 credit), so matching a profile
+ * costs about a tenth of what it did.
+ */
+async function authorsNamed(name: string): Promise<OpenAlexAuthor[]> {
+  const auto = await fetcher.json<{ results?: { id?: string; short_id?: string }[] }>(
+    `https://api.openalex.org/autocomplete/authors?q=${encodeURIComponent(name)}${openAlexParam('&')}`,
+  );
+  const ids = (auto.results ?? [])
+    .map((r) => (r.id ?? r.short_id ?? '').replace(/^.*\//, ''))
+    .filter((id) => /^A\d+$/.test(id))
+    .slice(0, 10);
+  if (!ids.length) return [];
+  const data = await fetcher.json<{ results?: OpenAlexAuthor[] }>(
+    `https://api.openalex.org/authors?filter=ids.openalex:${ids.join('|')}&per-page=${ids.length}${openAlexParam('&')}`,
+  );
+  return data.results ?? [];
+}
+
 async function matchOpenAlexAuthor(profile: LinkedInProfile, topic: string, country?: string): Promise<AuthorMatch | null> {
-  const url = `https://api.openalex.org/authors?search=${encodeURIComponent(cleanPersonName(profile.name))}&per-page=15${mailtoParam('&')}`;
-  const data = await fetcher.json<{ results?: OpenAlexAuthor[] }>(url);
-  const scored = (data.results ?? [])
+  const authors = await authorsNamed(cleanPersonName(profile.name));
+  const scored = authors
     .map((a) => scoreAuthor(profile, a, topic, country))
     .filter((m): m is AuthorMatch => Boolean(m))
     .sort((a, b) => b.score - a.score);
@@ -117,21 +136,25 @@ export function pickAuthor(scored: AuthorMatch[]): AuthorMatch | null {
   return [best, ...tied].sort((a, b) => (b.author.works_count ?? 0) - (a.author.works_count ?? 0))[0]!;
 }
 
+/**
+ * The paper to cite for this author: in the niche and within the date window, else the latest in the
+ * niche, else the latest. One list call (1 OpenAlex credit) instead of up to three searches (30 credits).
+ */
 async function latestWork(authorId: string, topic: string, sinceDays: number): Promise<OpenAlexWork | null> {
   const shortId = authorId.replace('https://openalex.org/', '');
-  const base = `https://api.openalex.org/works?filter=author.id:${shortId},has_doi:true,type:article|book|book-chapter|review&sort=publication_date:desc&per-page=5${mailtoParam('&')}`;
-  // Prefer a paper in the niche within the date window, then any recent paper in the niche, then the latest one.
-  const attempts = [
-    `${base.replace('&sort', `,from_publication_date:${isoDate(daysAgo(sinceDays))}&sort`)}&search=${encodeURIComponent(topic)}`,
-    `${base}&search=${encodeURIComponent(topic)}`,
-    base,
-  ];
-  for (const url of attempts) {
-    const data = await fetcher.json<{ results?: OpenAlexWork[] }>(url).catch(() => ({ results: [] }));
-    const work = (data.results ?? []).find((w) => w.display_name);
-    if (work) return work;
-  }
-  return null;
+  const url = `https://api.openalex.org/works?filter=author.id:${shortId},has_doi:true,type:article|book|book-chapter|review&sort=publication_date:desc&per-page=25${openAlexParam('&')}`;
+  const data = await fetcher.json<{ results?: OpenAlexWork[] }>(url);
+  return pickWork(data.results ?? [], topic, sinceDays);
+}
+
+export function pickWork(works: OpenAlexWork[], topic: string, sinceDays: number): OpenAlexWork | null {
+  const titled = works.filter((w) => w.display_name);
+  const words = normalizeText(topic).split(' ').filter((w) => w.length >= 4);
+  const inNiche = (w: OpenAlexWork) =>
+    !words.length || words.some((word) => normalizeText(`${w.display_name} ${(w.topics ?? []).map((t) => t.display_name).join(' ')}`).includes(word));
+  const since = isoDate(daysAgo(sinceDays));
+  const recent = (w: OpenAlexWork) => (w.publication_date ?? '') >= since;
+  return titled.find((w) => inNiche(w) && recent(w)) ?? titled.find(inNiche) ?? titled[0] ?? null;
 }
 
 export interface ScoutResult {

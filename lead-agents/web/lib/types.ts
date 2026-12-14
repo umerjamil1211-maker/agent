@@ -217,8 +217,9 @@ export interface ServerState {
   whatsapp?: { enabled: boolean; ready: boolean };
   linkedin?: { enabled: boolean; job: LinkedInJob };
   defaultMode: 'live' | 'demo';
-  defaults: { topics: string[]; countries?: { code: string; name: string }[]; maxLeads: number; sinceDays: number; fitThreshold: number; team?: { scouts?: number; researchers: number; phoneHunters: number; analysts: number; writers: number } };
+  defaults: { topics: string[]; sources?: string[]; strategyApplied?: boolean; countries?: { code: string; name: string }[]; maxLeads: number; sinceDays: number; fitThreshold: number; team?: { scouts?: number; researchers: number; phoneHunters: number; analysts: number; writers: number } };
   services: Record<string, string>;
+  sourceCatalog?: SourceCatalogEntry[];
 }
 
 export interface LeadDetail extends Lead {
@@ -284,4 +285,49 @@ export interface SmtpList {
   max: number;
   accounts: SmtpAccount[];
   totals: { accounts: number; ready: number; sentLast24h: number; capacity: number; remaining: number };
+}
+
+export interface SourceCatalogEntry {
+  key: string;
+  label: string;
+  description: string;
+  bestFor: string;
+  contacts: string;
+}
+
+export interface SourceVerdict {
+  key: string;
+  use: boolean;
+  priority: number;
+  reason: string;
+}
+
+export interface SourceIdea {
+  name: string;
+  url: string;
+  why: string;
+  leads: string;
+}
+
+export interface SourceStrategyInfo {
+  websiteUrl: string;
+  status: 'idle' | 'running' | 'ready' | 'failed';
+  profile: { businessName: string; summary: string; offerings: string[]; idealCustomers: string[]; buyingSignals: string[] } | null;
+  topics: string[];
+  countries: string[];
+  sources: SourceVerdict[] | null;
+  ideas: SourceIdea[] | null;
+  pagesRead: { url: string; title: string }[] | null;
+  applied: boolean;
+  appliedSources: string[];
+  appliedTopics: string[];
+  error: string | null;
+  startedAt: string | null;
+  analyzedAt: string | null;
+}
+
+export interface SourcesResponse {
+  catalog: SourceCatalogEntry[];
+  busy: boolean;
+  strategy: SourceStrategyInfo;
 }

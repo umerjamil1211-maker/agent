@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { load } from 'cheerio';
 import { config } from '../../config.js';
 import { fetcher } from '../../lib/fetcher.js';
-import { emailMatchesAuthor, isGenericEmail } from '../../lib/contact.js';
+import { emailMatchesAuthor, isGenericEmail, normalizePhone } from '../../lib/contact.js';
 import { daysAgo, errorMessage, hostOf, isoDate, normalizeDoi, normalizeName, normalizeOrcid, normalizeText } from '../../lib/util.js';
 import { countryName } from '../../lib/regions.js';
-import type { Prospect, RunContext } from '../../orchestrator/types.js';
+import type { Prospect, RunContext, SourceKey } from '../../orchestrator/types.js';
 
 export interface DiscoveryParams {
   topics: string[];
@@ -15,8 +15,6 @@ export interface DiscoveryParams {
   /** 1-based result page, so a run can keep going until it reaches its lead target. */
   page?: number;
 }
-
-type Source = 'openalex' | 'crossref' | 'pubmed';
 
 export function newProspect(input: Omit<Prospect, 'key' | 'sources' | 'enrichAttempts'> & { sources?: Prospect['sources'] }): Prospect {
   return { key: randomUUID(), enrichAttempts: 1, ...input, sources: input.sources ?? [] };
@@ -85,6 +83,26 @@ export function countryCodeFromText(text: string): string | undefined {
   return regionNames.get(norm);
 }
 
+/** Words that do not tell one organisation from another. */
+const GENERIC_ORG_WORDS = new Set(
+  'university universidad universite universitat college institute institution school faculty department dept hospital hospitals clinic clinics medical medicine health healthcare services service center centre city national international research sciences science technology general specialist specialty military group company ltd inc gmbh llc corporation ministry kingdom state republic united arab emirates saudi arabia qatar bahrain oman kuwait the and for with from'.split(' '),
+);
+
+function distinctiveWords(text: string): Set<string> {
+  return new Set(normalizeText(text).split(' ').filter((w) => w.length >= 3 && !GENERIC_ORG_WORDS.has(w)));
+}
+
+/**
+ * Does a ROR organisation plausibly name the affiliation? At least one distinctive word (not
+ * "hospital", not a country) must be shared. Stops "Al Qassimi Hospital, United Arab Emirates"
+ * from matching "Intel (United Arab Emirates)" on the country name alone.
+ */
+export function rorNameFits(affiliation: string, names: string[]): boolean {
+  const wanted = distinctiveWords(affiliation);
+  if (!wanted.size) return false;
+  return names.some((n) => [...distinctiveWords(n)].some((w) => wanted.has(w)));
+}
+
 /**
  * ROR lookup. With a country hint (from the affiliation text) a match is accepted only if ROR
  * places the organisation in that country: no domain is better than another country's domain.
@@ -98,18 +116,19 @@ export function lookupRor(affiliation: string, countryHint?: string): Promise<Ro
         const data = await fetcher.json<RorV2Response>(`https://api.ror.org/v2/organizations?affiliation=${encodeURIComponent(affiliation.slice(0, 300))}`);
         const items = data.items ?? [];
         const countryOf = (i: (typeof items)[number]) => i.organization?.locations?.[0]?.geonames_details?.country_code?.toUpperCase();
-        const best = countryHint
+        const fits = (i: (typeof items)[number]) => rorNameFits(affiliation, (i.organization?.names ?? []).map((n) => n.value));
+        const best = (countryHint
           ? items.find((i) => i.chosen && countryOf(i) === countryHint) ??
             items.find((i) => (i.score ?? 0) >= 0.8 && countryOf(i) === countryHint)
-          : items.find((i) => i.chosen) ?? items.find((i) => (i.score ?? 0) >= 0.9);
-        const org = best?.organization;
+          : items.find((i) => i.chosen) ?? items.find((i) => (i.score ?? 0) >= 0.9));
+        const org = best && fits(best) ? best.organization : undefined;
         if (!org) return undefined;
         const website = org.links?.find((l) => l.type === 'website')?.value;
         const name = org.names?.find((n) => n.types?.includes('ror_display'))?.value ?? org.names?.[0]?.value ?? affiliation;
         return {
           name,
           domain: (website ? hostOf(website) : undefined) ?? org.domains?.[0],
-          country: countryOf(best),
+          country: countryOf(best!),
           rorId: org.id,
         };
       } catch {
@@ -148,12 +167,18 @@ export function openAlexInstitutionDomain(institutionId: string): Promise<string
   let cached = institutionDomainCache.get(shortId);
   if (!cached) {
     cached = fetcher
-      .json<{ homepage_url?: string | null }>(`https://api.openalex.org/institutions/${shortId}${mailtoParam('?')}`)
+      .json<{ homepage_url?: string | null }>(`https://api.openalex.org/institutions/${shortId}${openAlexParam('?')}`)
       .then((inst) => (inst.homepage_url ? hostOf(inst.homepage_url) : undefined))
       .catch(() => undefined);
     institutionDomainCache.set(shortId, cached);
   }
   return cached;
+}
+
+/** OpenAlex query auth: the API key (own daily budget) when set, plus the polite-pool email. */
+export function openAlexParam(prefix: '?' | '&'): string {
+  const parts = [config.OPENALEX_API_KEY ? `api_key=${encodeURIComponent(config.OPENALEX_API_KEY)}` : '', mailtoParam('?').slice(1)].filter(Boolean);
+  return parts.length ? `${prefix}${parts.join('&')}` : '';
 }
 
 export function mailtoParam(prefix: '?' | '&'): string {
@@ -170,7 +195,7 @@ async function fromOpenAlex(topic: string, params: DiscoveryParams): Promise<Pro
   if (params.countries.length) filters.push(`authorships.institutions.country_code:${params.countries.join('|')}`);
   const url =
     `https://api.openalex.org/works?search=${encodeURIComponent(topic)}&filter=${filters.join(',')}` +
-    `&sort=publication_date:desc&per-page=${params.perSource}&page=${params.page ?? 1}${mailtoParam('&')}`;
+    `&sort=publication_date:desc&per-page=${params.perSource}&page=${params.page ?? 1}${openAlexParam('&')}`;
   const data = await fetcher.json<{ results?: OpenAlexWork[] }>(url);
   const prospects: Prospect[] = [];
 
@@ -253,8 +278,8 @@ async function fromCrossref(topic: string, params: DiscoveryParams): Promise<Pro
     const author = item.author?.find((a) => a.family && a.affiliation?.length) ?? undefined;
     if (!title || !author?.family) continue;
     const affiliation = author.affiliation?.[0]?.name ?? '';
-    const ror = affiliation ? await rorForAffiliation(affiliation) : undefined;
-    if (params.countries.length && (!ror?.country || !params.countries.includes(ror.country))) continue;
+    const { ror, country } = affiliation ? await rorForAffiliation(affiliation) : {};
+    if (params.countries.length && (!country || !params.countries.includes(country))) continue;
     const doi = normalizeDoi(item.DOI);
     prospects.push(
       newProspect({
@@ -263,7 +288,7 @@ async function fromCrossref(topic: string, params: DiscoveryParams): Promise<Pro
           orcid: normalizeOrcid(author.ORCID),
           institution: ror?.name ?? affiliation,
           institutionDomain: ror?.domain,
-          country: ror?.country,
+          country,
           correspondingConfirmed: false,
         },
         paper: {
@@ -435,9 +460,11 @@ export function rorQuery(affiliation: string): { query: string; country?: string
   return { query: country && last ? `${institution}, ${last}` : institution, country };
 }
 
-async function rorForAffiliation(affiliation: string): Promise<RorMatch | undefined> {
+/** ROR match for an affiliation, and its country: ROR's, else the country the affiliation text names. */
+async function rorForAffiliation(affiliation: string): Promise<{ ror?: RorMatch; country?: string }> {
   const { query, country } = rorQuery(affiliation);
-  return lookupRor(query, country);
+  const ror = await lookupRor(query, country);
+  return { ror, country: ror?.country ?? country };
 }
 
 function pubmedTerm(topic: string, countries: string[]): string {
@@ -452,45 +479,308 @@ async function fromPubmed(topic: string, params: DiscoveryParams): Promise<Prosp
       `&term=${encodeURIComponent(pubmedTerm(topic, params.countries))}&datetype=pdat&reldate=${params.sinceDays}&retmax=${params.perSource}&retstart=${((params.page ?? 1) - 1) * params.perSource}${ncbiKey('&')}`,
   );
   const articles = await fetchPubmedArticles(search.esearchresult?.idlist ?? []);
-  const prospects: Prospect[] = [];
+  return prospectsFromArticles(articles, params, 'pubmed', (a) => ({ url: `https://pubmed.ncbi.nlm.nih.gov/${a.pmid}/`, type: 'PUBMED' }));
+}
 
+/**
+ * Leads from PubMed-style records (PubMed, Europe PMC): every author whose email is printed in the
+ * record, otherwise the likely corresponding author.
+ */
+async function prospectsFromArticles(
+  articles: PubmedArticle[],
+  params: DiscoveryParams,
+  source: SourceKey,
+  record: (a: PubmedArticle) => { url: string; type: string },
+): Promise<Prospect[]> {
+  const prospects: Prospect[] = [];
   for (const article of articles) {
-    // Every author whose email is printed in the record is a lead; otherwise the likely corresponding author.
     const contacts = pubmedContactAuthors(article);
     const picks: { author: PubmedAuthor; confirmed: boolean; email?: string }[] = contacts.length
       ? contacts.map((c) => ({ author: c.author, confirmed: true, email: c.email }))
       : [pickPubmedCorresponding(article)].filter((x): x is { author: PubmedAuthor; confirmed: boolean } => Boolean(x));
+    const { url: recordUrl, type } = record(article);
     for (const pick of picks) {
-    const affiliation = pick.author.affiliations.find((af) => !pick.email || af.toLowerCase().includes(pick.email)) ?? pick.author.affiliations[0] ?? '';
-    const institution = institutionFromAffiliation(affiliation);
-    const ror = affiliation ? await rorForAffiliation(affiliation) : undefined;
-    if (params.countries.length && (!ror?.country || !params.countries.includes(ror.country))) continue;
-    const recordUrl = `https://pubmed.ncbi.nlm.nih.gov/${article.pmid}/`;
-    prospects.push(
-      newProspect({
-        harvested: pick.email ? { email: pick.email, raw: affiliation.slice(0, 300), sourceUrl: recordUrl } : undefined,
-        author: {
-          name: pick.author.name,
-          orcid: pick.author.orcid,
-          institution: ror?.name ?? institution,
-          institutionDomain: ror?.domain,
-          country: ror?.country,
-          correspondingConfirmed: pick.confirmed,
-        },
-        paper: {
-          title: article.title,
-          doi: article.doi,
-          journal: article.journal,
-          publishedAt: article.publishedAt,
-          pmid: article.pmid,
-          source: 'pubmed',
-          topics: article.keywords,
-          type: 'journal-article',
-        },
-        isBookAuthor: false,
-        sources: [{ url: recordUrl, type: 'PUBMED', title: article.title }],
-      }),
-    );
+      const affiliation = pick.author.affiliations.find((af) => !pick.email || af.toLowerCase().includes(pick.email)) ?? pick.author.affiliations[0] ?? '';
+      const institution = institutionFromAffiliation(affiliation);
+      const { ror, country } = affiliation ? await rorForAffiliation(affiliation) : {};
+      if (params.countries.length && (!country || !params.countries.includes(country))) continue;
+      prospects.push(
+        newProspect({
+          harvested: pick.email ? { email: pick.email, raw: affiliation.slice(0, 300), sourceUrl: recordUrl, sourceType: 'PUBMED' } : undefined,
+          author: {
+            name: pick.author.name,
+            orcid: pick.author.orcid,
+            institution: ror?.name ?? institution,
+            institutionDomain: ror?.domain,
+            country,
+            correspondingConfirmed: pick.confirmed,
+          },
+          paper: {
+            title: article.title,
+            doi: article.doi,
+            journal: article.journal,
+            publishedAt: article.publishedAt,
+            pmid: /^\d+$/.test(article.pmid) ? article.pmid : undefined,
+            source,
+            topics: article.keywords,
+            type: 'journal-article',
+          },
+          isBookAuthor: false,
+          sources: [{ url: recordUrl, type, title: article.title }],
+        }),
+      );
+    }
+  }
+  return prospects;
+}
+
+// ---------------------------------------------------------------- Europe PMC
+
+interface EpmcAuthor {
+  fullName?: string;
+  firstName?: string;
+  lastName?: string;
+  authorId?: { type?: string; value?: string };
+  authorAffiliationDetailsList?: { authorAffiliation?: { affiliation?: string }[] };
+}
+
+export interface EpmcResult {
+  id?: string;
+  source?: string;
+  pmid?: string;
+  doi?: string;
+  title?: string;
+  firstPublicationDate?: string;
+  journalInfo?: { journal?: { title?: string } };
+  keywordList?: { keyword?: string[] };
+  authorList?: { author?: EpmcAuthor[] };
+}
+
+interface EpmcResponse {
+  nextCursorMark?: string;
+  resultList?: { result?: EpmcResult[] };
+}
+
+/** Europe PMC and ClinicalTrials.gov page by cursor: the cursor of page n of each query, so later pages need no re-walk. */
+const cursors = new Map<string, (string | undefined)[]>();
+
+/** Fetch page `page` of a cursor-paged API. `first` is the cursor of page 1; `next` reads the cursor of the following page. */
+async function cursorPage<T>(
+  base: string,
+  page: number,
+  first: string,
+  withCursor: (c: string) => string,
+  next: (data: T) => string | undefined,
+  timeoutMs?: number,
+): Promise<T | undefined> {
+  if (cursors.size > 500) cursors.clear();
+  const list = cursors.get(base) ?? [first];
+  cursors.set(base, list);
+  let data: T | undefined;
+  for (let n = 1; n <= page; n++) {
+    const cursor = list[n - 1];
+    if (cursor === undefined) return undefined; // the results ended before this page
+    if (n < page && list[n] !== undefined) continue;
+    data = await fetcher.json<T>(withCursor(cursor), {}, { timeoutMs });
+    const following = next(data);
+    if (following && following !== cursor) list[n] = following;
+  }
+  return data;
+}
+
+/** Europe PMC's search with affiliations often takes 15-35 s to answer. */
+const EUROPE_PMC_TIMEOUT_MS = 45_000;
+
+function europePmcQuery(topic: string, params: DiscoveryParams): string {
+  const clean = topic.replace(/["()]/g, ' ').trim();
+  let query = `("${clean}") AND FIRST_PDATE:[${isoDate(daysAgo(params.sinceDays))} TO ${isoDate(new Date())}]`;
+  if (params.countries.length) query += ` AND (${params.countries.map((c) => `AFF:"${countryName(c)}"`).join(' OR ')})`;
+  return query;
+}
+
+/** One Europe PMC record as a PubMed-style article (Europe PMC covers PubMed, PMC and preprints). */
+export function europePmcArticle(r: EpmcResult): PubmedArticle | undefined {
+  const title = r.title?.replace(/\.$/, '').trim();
+  const id = r.pmid ?? r.id;
+  if (!title || !id) return undefined;
+  const authors: PubmedAuthor[] = (r.authorList?.author ?? [])
+    .map((a) => {
+      const affiliations = (a.authorAffiliationDetailsList?.authorAffiliation ?? []).map((x) => x.affiliation ?? '').filter(Boolean);
+      return {
+        name: a.firstName && a.lastName ? `${a.firstName} ${a.lastName}` : (a.fullName ?? ''),
+        orcid: a.authorId?.type === 'ORCID' ? normalizeOrcid(a.authorId.value) : undefined,
+        affiliations,
+        emails: emailsInText(affiliations.join(' ')),
+      };
+    })
+    .filter((a) => a.name);
+  if (!authors.length) return undefined;
+  return {
+    pmid: id,
+    title,
+    journal: r.journalInfo?.journal?.title,
+    doi: r.doi ? normalizeDoi(r.doi) : undefined,
+    publishedAt: r.firstPublicationDate,
+    authors,
+    keywords: (r.keywordList?.keyword ?? []).slice(0, 4),
+  };
+}
+
+async function fromEuropePmc(topic: string, params: DiscoveryParams): Promise<Prospect[]> {
+  const base =
+    `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(europePmcQuery(topic, params))}` +
+    `&resultType=core&format=json&pageSize=${params.perSource}`;
+  const data = await cursorPage<EpmcResponse>(base, params.page ?? 1, '*', (c) => `${base}&cursorMark=${encodeURIComponent(c)}`, (d) => d.nextCursorMark, EUROPE_PMC_TIMEOUT_MS);
+  const articles = (data?.resultList?.result ?? []).map(europePmcArticle).filter((a): a is PubmedArticle => Boolean(a));
+  return prospectsFromArticles(articles, params, 'europepmc', (a) => ({
+    url: /^\d+$/.test(a.pmid) ? `https://europepmc.org/article/MED/${a.pmid}` : `https://europepmc.org/search?query=${encodeURIComponent(a.doi ?? a.title)}`,
+    type: 'EUROPEPMC',
+  }));
+}
+
+// ---------------------------------------------------------------- ClinicalTrials.gov
+
+interface CtContact {
+  name?: string;
+  role?: string;
+  phone?: string;
+  email?: string;
+  affiliation?: string;
+}
+
+export interface CtStudy {
+  protocolSection?: {
+    identificationModule?: { nctId?: string; briefTitle?: string; officialTitle?: string; organization?: { fullName?: string } };
+    statusModule?: { lastUpdatePostDateStruct?: { date?: string }; studyFirstPostDateStruct?: { date?: string } };
+    conditionsModule?: { conditions?: string[]; keywords?: string[] };
+    sponsorCollaboratorsModule?: { leadSponsor?: { name?: string } };
+    contactsLocationsModule?: {
+      centralContacts?: CtContact[];
+      overallOfficials?: CtContact[];
+      locations?: { facility?: string; city?: string; country?: string; contacts?: CtContact[] }[];
+    };
+  };
+}
+
+const TITLE_WORDS = new Set(
+  'dr prof professor assoc associate assistant asst mr mrs ms miss phd md mbbs mph msc bsc ma ba dpt pharmd rn bsn msn np pa do fcps frcp frcs mrcp dds dmd mba faculty of and the department lecturer consultant principal investigator student students scientist coordinator study senior junior'.split(' '),
+);
+
+/** "imran Professor, Faculty of Rehabilitation, PhD" -> "imran"; "Jane Doe, MD" -> "Jane Doe". */
+export function cleanTrialName(raw: string): string {
+  const head = raw.split(/[,;(]/)[0] ?? '';
+  return head
+    .replace(/[^\p{L}\s'.-]/gu, ' ')
+    .split(/\s+/)
+    .filter((w) => w && !TITLE_WORDS.has(w.toLowerCase().replace(/\./g, '')))
+    .join(' ')
+    .trim();
+}
+
+/** Two words or more: a person, not "Study Coordinator" or a lone given name. */
+function isPersonName(name: string): boolean {
+  return name.split(' ').filter((w) => w.replace(/\./g, '').length >= 2).length >= 2;
+}
+
+export interface TrialPerson {
+  name: string;
+  email?: string;
+  phone?: string;
+  affiliation?: string;
+  country?: string;
+  investigator: boolean;
+  raw: string;
+}
+
+/**
+ * The people a study names, each with the email / phone printed against their own name (an address
+ * is kept only when it carries the person's name). Investigators and people with contacts first.
+ */
+export function trialPeople(study: CtStudy, countries: string[] = []): TrialPerson[] {
+  const cl = study.protocolSection?.contactsLocationsModule;
+  const sponsor = study.protocolSection?.sponsorCollaboratorsModule?.leadSponsor?.name;
+  const people = new Map<string, TrialPerson>();
+  const add = (c: CtContact, extra: { country?: string; facility?: string }) => {
+    if (!c.name) return;
+    const name = cleanTrialName(c.name);
+    if (!isPersonName(name)) return;
+    const key = normalizeName(name);
+    const email = c.email && !isGenericEmail(c.email) ? c.email.toLowerCase().trim() : undefined;
+    const person = people.get(key) ?? { name, affiliation: c.affiliation ?? extra.facility ?? sponsor, country: extra.country, investigator: false, raw: c.name };
+    person.investigator ||= /INVESTIGATOR|CHAIR|DIRECTOR/i.test(c.role ?? '');
+    if (email && !person.email && emailMatchesAuthor(email, name, '')) person.email = email;
+    if (c.phone && !person.phone) person.phone = c.phone;
+    person.country ??= extra.country;
+    people.set(key, person);
+  };
+  for (const c of cl?.overallOfficials ?? []) add(c, {});
+  for (const c of cl?.centralContacts ?? []) add(c, {});
+  for (const loc of cl?.locations ?? []) for (const c of loc.contacts ?? []) add(c, { country: loc.country, facility: loc.facility });
+  const wanted = new Set(countries.map((c) => countryName(c).toLowerCase()));
+  return [...people.values()]
+    .filter((p) => !wanted.size || !p.country || wanted.has(p.country.toLowerCase()))
+    .sort((a, b) => Number(Boolean(b.email)) - Number(Boolean(a.email)) || Number(b.investigator) - Number(a.investigator))
+    .slice(0, MAX_HARVEST_PER_PAPER);
+}
+
+async function fromClinicalTrials(topic: string, params: DiscoveryParams): Promise<Prospect[]> {
+  const query = new URLSearchParams({
+    'query.term': topic,
+    'filter.advanced': `AREA[LastUpdatePostDate]RANGE[${isoDate(daysAgo(params.sinceDays))},MAX]`,
+    pageSize: String(params.perSource),
+    fields: 'protocolSection.identificationModule,protocolSection.statusModule,protocolSection.conditionsModule,protocolSection.sponsorCollaboratorsModule,protocolSection.contactsLocationsModule',
+  });
+  if (params.countries.length) query.set('query.locn', params.countries.map((c) => countryName(c)).join(' OR '));
+  const base = `https://clinicaltrials.gov/api/v2/studies?${query.toString()}`;
+  const data = await cursorPage<{ studies?: CtStudy[]; nextPageToken?: string }>(
+    base,
+    params.page ?? 1,
+    '',
+    (t) => (t ? `${base}&pageToken=${encodeURIComponent(t)}` : base),
+    (d) => d.nextPageToken,
+  );
+
+  const prospects: Prospect[] = [];
+  for (const study of data?.studies ?? []) {
+    const id = study.protocolSection?.identificationModule;
+    const title = id?.briefTitle ?? id?.officialTitle;
+    if (!id?.nctId || !title) continue;
+    const url = `https://clinicaltrials.gov/study/${id.nctId}`;
+    const status = study.protocolSection?.statusModule;
+    const conditions = study.protocolSection?.conditionsModule;
+    for (const person of trialPeople(study, params.countries)) {
+      const affiliation = person.affiliation ?? id.organization?.fullName ?? '';
+      const hint = person.country ? countryCodeFromText(person.country) : undefined;
+      const ror = affiliation ? await lookupRor(affiliation, hint).catch(() => undefined) : undefined;
+      const country = ror?.country ?? hint;
+      if (params.countries.length && (!country || !params.countries.includes(country))) continue;
+      const phone = person.phone ? normalizePhone(person.phone, country) : null;
+      const raw = [person.raw, person.email, person.phone].filter(Boolean).join(' · ').slice(0, 300);
+      prospects.push(
+        newProspect({
+          harvested:
+            person.email || phone?.valid
+              ? { email: person.email, phone: phone?.valid ? phone.e164 : undefined, raw, sourceUrl: url, sourceType: 'CLINICAL_TRIAL' }
+              : undefined,
+          author: {
+            name: person.name,
+            institution: ror?.name ?? affiliation,
+            institutionDomain: ror?.domain,
+            country,
+            correspondingConfirmed: person.investigator,
+          },
+          paper: {
+            title,
+            journal: 'ClinicalTrials.gov',
+            publishedAt: status?.lastUpdatePostDateStruct?.date ?? status?.studyFirstPostDateStruct?.date,
+            source: 'clinicaltrials',
+            topics: [...(conditions?.conditions ?? []), ...(conditions?.keywords ?? [])].slice(0, 4),
+            type: 'clinical-trial',
+          },
+          isBookAuthor: false,
+          sources: [{ url, type: 'CLINICAL_TRIAL', title }],
+        }),
+      );
     }
   }
   return prospects;
@@ -498,11 +788,78 @@ async function fromPubmed(topic: string, params: DiscoveryParams): Promise<Prosp
 
 // ---------------------------------------------------------------- orchestration
 
-export const SOURCES: { key: Source; label: string; run: (topic: string, p: DiscoveryParams) => Promise<Prospect[]> }[] = [
-  { key: 'openalex', label: 'OpenAlex', run: fromOpenAlex },
-  { key: 'crossref', label: 'Crossref', run: fromCrossref },
-  { key: 'pubmed', label: 'PubMed', run: fromPubmed },
+export interface SourceInfo {
+  key: SourceKey;
+  label: string;
+  host: string;
+  /** What the database holds, for the operator and the Source strategist. */
+  description: string;
+  /** Markets it fits best (the strategist matches these to the client's business). */
+  bestFor: string;
+  /** What a lead from it carries. */
+  contacts: string;
+  run: (topic: string, p: DiscoveryParams) => Promise<Prospect[]>;
+}
+
+export const SOURCES: SourceInfo[] = [
+  {
+    key: 'openalex',
+    label: 'OpenAlex',
+    host: 'api.openalex.org',
+    description: 'Open index of 250M+ scholarly works in every field, with corresponding authors and institutions.',
+    bestFor: 'Any academic field; book and chapter authors; broad coverage outside medicine.',
+    contacts: 'Author, ORCID, institution and its web domain; the researcher finds the email.',
+    run: fromOpenAlex,
+  },
+  {
+    key: 'crossref',
+    label: 'Crossref',
+    host: 'api.crossref.org',
+    description: 'DOI registry metadata for journal articles from every publisher.',
+    bestFor: 'Engineering, social sciences, humanities and journals outside PubMed.',
+    contacts: 'Author with affiliation and ORCID; the researcher finds the email.',
+    run: fromCrossref,
+  },
+  {
+    key: 'pubmed',
+    label: 'PubMed',
+    host: 'eutils.ncbi.nlm.nih.gov',
+    description: 'NCBI index of biomedical and life-science articles.',
+    bestFor: 'Medicine, public health, pharmacology, biology, nursing, dentistry.',
+    contacts: 'Emails printed in author affiliations (fast lane, no web search needed).',
+    run: fromPubmed,
+  },
+  {
+    key: 'europepmc',
+    label: 'Europe PMC',
+    host: 'www.ebi.ac.uk',
+    description: 'Europe PMC: PubMed plus PMC full texts, preprints (bioRxiv, medRxiv, Research Square) and agricultural literature.',
+    bestFor: 'Life sciences, agriculture, environment; preprint authors who still need a journal.',
+    contacts: 'Emails printed in author affiliations (fast lane).',
+    run: fromEuropePmc,
+  },
+  {
+    key: 'clinicaltrials',
+    label: 'ClinicalTrials.gov',
+    host: 'clinicaltrials.gov',
+    description: 'US NLM registry of clinical studies worldwide, with principal investigators and study contacts.',
+    bestFor: 'Clinicians, hospitals and medical universities who will publish trial results soon.',
+    contacts: 'Investigator email and phone printed in the study record (fast lane with a phone).',
+    run: fromClinicalTrials,
+  },
 ];
+
+export const SOURCE_KEYS = SOURCES.map((s) => s.key) as [SourceKey, ...SourceKey[]];
+
+export function sourceLabel(key: string): string {
+  return SOURCES.find((s) => s.key === key)?.label ?? key;
+}
+
+/** The sources to search: the ones asked for, in catalogue order; all of them when none is given. */
+export function pickSources(keys?: readonly string[] | null): SourceInfo[] {
+  const chosen = keys?.length ? SOURCES.filter((s) => keys.includes(s.key)) : [];
+  return chosen.length ? chosen : SOURCES;
+}
 
 export type DiscoverySource = (typeof SOURCES)[number];
 
@@ -539,10 +896,11 @@ export async function searchSource(
       out.push(p);
     }
     const harvested = out.filter((p) => p.harvested).length;
+    const who = source.key === 'clinicaltrials' ? 'investigators' : 'recent authors';
     await ctx.emit(
       agent,
       'search_results',
-      `${source.label}: ${found.length} recent authors, ${out.length} new${harvested ? `, ${harvested} with an email printed in the record` : ''}`,
+      `${source.label}: ${found.length} ${who}, ${out.length} new${harvested ? `, ${harvested} with a contact printed in the record` : ''}`,
       {
         data: {
           source: source.key,
@@ -564,7 +922,7 @@ export async function searchSource(
   }
 }
 
-/** Search all three sources for one topic, one after another (used by the LinkedIn and test paths). */
+/** Search every source for one topic, one after another (used by the LinkedIn and test paths). */
 export async function discoverTopic(topic: string, params: DiscoveryParams, ctx: RunContext, seen: Set<string>): Promise<Prospect[]> {
   const out: Prospect[] = [];
   for (const source of SOURCES) out.push(...(await searchSource(source, topic, params, ctx, seen)));

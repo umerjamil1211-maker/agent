@@ -332,3 +332,28 @@ model WhatsAppMessage {
   @@index([leadId])
   @@map("whatsapp_messages")
 }
+
+/// The Source strategist's plan for the client: what the business sells (read from its website),
+/// which public lead sources and search topics fit it, and ideas for further sources. One row.
+model SourceStrategy {
+  id             String    @id @default("default")
+  websiteUrl     String
+  /// idle | running | ready | failed
+  status         String    @default("idle")
+  profile        Json?
+  topics         String[]  @default([])
+  countries      String[]  @default([])
+  sources        Json?
+  ideas          Json?
+  pagesRead      Json?
+  /// The plan the operator chose for the next runs (sources + topics), or not applied.
+  applied        Boolean   @default(false)
+  appliedSources String[]  @default([])
+  appliedTopics  String[]  @default([])
+  error          String?
+  startedAt      DateTime?
+  analyzedAt     DateTime?
+  updatedAt      DateTime  @updatedAt
+
+  @@map("source_strategy")
+}

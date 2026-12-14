@@ -674,6 +674,32 @@ export class EnrichmentSession {
    * After the model is done: collect every phone and email of the author printed on the pages already
    * read that it did not record. Same ownership checks as record_contact (stricter for busy pages).
    */
+  /**
+   * The fixed first steps of every search, run in code and in parallel instead of one model turn each
+   * (a turn on a local model takes 15-20 s): the article page and PubMed record for the researcher,
+   * then ORCID only while no email is known; ClinicalTrials.gov for the Phone hunter. Contacts these
+   * pages print for the author are recorded at once, so an author whose email is in the paper record
+   * needs no model turn at all. Returns the calls and results, to show the model what was done.
+   */
+  async openingMoves(): Promise<{ tool: ToolName; args: Record<string, unknown>; result: unknown }[]> {
+    const { paper, author } = this.p;
+    const moves: { tool: ToolName; args: Record<string, unknown> }[] = [];
+    if (this.mode === 'phone') {
+      moves.push({ tool: 'get_clinical_trials_contacts', args: { name: author.name } });
+    } else {
+      if (paper.doi) moves.push({ tool: 'get_article_page', args: { doi: paper.doi } });
+      if (paper.pmid || paper.doi) moves.push({ tool: 'get_pubmed_affiliation', args: { pmid: paper.pmid ?? null, doi: paper.doi ?? null } });
+    }
+    const done = await Promise.all(moves.map(async (m) => ({ ...m, result: await this.run(m.tool, JSON.stringify(m.args)) })));
+    await this.sweep();
+    if (this.mode !== 'phone' && author.orcid && !this.p.email) {
+      const args = { orcid: author.orcid };
+      done.push({ tool: 'get_orcid_public', args, result: await this.run('get_orcid_public', JSON.stringify(args)) });
+      await this.sweep();
+    }
+    return done;
+  }
+
   async sweep(): Promise<{ phones: string[]; emails: string[] }> {
     const added = { phones: [] as string[], emails: [] as string[] };
     for (const page of new Set(this.ledger.values())) {
@@ -782,6 +808,19 @@ export async function enrichProspect(p: Prospect, ctx: RunContext, options: Enri
 
   const seconds = mode === 'phone' ? config.PHONE_MAX_SECONDS : config.ENRICH_MAX_SECONDS;
   const deadline = Date.now() + seconds * 1000;
+
+  // The fixed first steps run without the model; it sees their results as if it had called them.
+  const opening = await session.openingMoves();
+  if (opening.length) {
+    messages.push({
+      role: 'assistant',
+      content: null,
+      tool_calls: opening.map((m, i) => ({ id: `opening_${i}`, type: 'function' as const, function: { name: m.tool, arguments: JSON.stringify(m.args) } })),
+    });
+    opening.forEach((m, i) => messages.push({ role: 'tool', tool_call_id: `opening_${i}`, content: JSON.stringify(m.result) }));
+    messages.push({ role: 'user', content: `Already done for you: ${opening.map((m) => m.tool).join(', ')} (results above). Do not call them again; continue with the next step of the plan.` });
+  }
+
   for (let turn = 0; turn < 22; turn++) {
     await ctx.control.checkpoint();
     if (session.complete() || session.finished || session.handoffReady()) break;

@@ -2,12 +2,14 @@ import { analyzeProspect } from '../agents/analyst.js';
 import { writeDraft } from '../agents/outreach.js';
 import { findDuplicate, recentlyNoContact, rememberNoContact } from '../agents/qualifier.js';
 import { LeadScout } from '../agents/scout.js';
+import { sourceLabel } from '../agents/researcher/discovery.js';
 import { enrichProspect, type EnrichMode } from '../agents/researcher/enrich.js';
 import { newNicheProfiles, prospectFromProfile } from '../agents/linkedin/scout.js';
 import { countryLabel } from '../lib/linkedin.js';
 import { updateAgent } from '../events/agents.js';
 import { config } from '../config.js';
 import { errorMessage, truncate } from '../lib/util.js';
+import { QuotaExceededError } from '../lib/fetcher.js';
 import { StopSignal } from './control.js';
 import type { PipelineHandlers } from './pipeline.js';
 import { LeadTarget } from './target.js';
@@ -26,6 +28,8 @@ export interface LiveParams {
   researchers?: number;
   /** Phone hunter sub-agents (default PHONE_CONCURRENCY; 0 = the researcher hunts phones itself). */
   phoneHunters?: number;
+  /** Lead databases the scout searches (default: all). */
+  sources?: string[];
 }
 
 const researcherCount = (params: Pick<LiveParams, 'researchers'>) => Math.max(1, Math.min(10, params.researchers ?? config.RESEARCH_CONCURRENCY));
@@ -100,7 +104,7 @@ export function liveHandlers(params: LiveParams, seeds?: Prospect[]): PipelineHa
       // pages, so several at once is what makes a run fast. The next topic is searched while earlier
       // authors are still being enriched, and each author with an email goes on to the Phone hunter.
       const pool = new WorkerPool('researcher', researcherCount(params));
-      const scout = new LeadScout({ topics: params.topics, countries: params.countries, sinceDays: params.sinceDays, perSource }, ctx, config.SCOUT_CONCURRENCY);
+      const scout = new LeadScout({ topics: params.topics, countries: params.countries, sinceDays: params.sinceDays, perSource, sources: params.sources }, ctx, config.SCOUT_CONCURRENCY);
       await ctx.emit(
         'system',
         'team_ready',
@@ -149,7 +153,7 @@ export function liveHandlers(params: LiveParams, seeds?: Prospect[]): PipelineHa
             ctx.stats.enriched += 1;
             ctx.stats.withEmail += 1;
             ctx.stats.fastLane += 1;
-            await ctx.emit('scout', 'fast_lane', `${p.author.name}: email ${p.email!.value} printed in PubMed, straight to the Phone hunter`, {
+            await ctx.emit('scout', 'fast_lane', `${p.author.name}: email ${p.email!.value} printed in ${sourceLabel(p.paper.source)}${p.phone ? ` with phone ${p.phone.value}` : ''}, straight to the ${p.phone ? 'analyst' : 'Phone hunter'}`, {
               level: 'success',
               data: { author: p.author.name, email: p.email!.value, sourceUrl: p.email!.sourceUrl },
             });
@@ -218,7 +222,8 @@ export function linkedinHandlers(params: LiveParams): PipelineHandlers {
       let processed = 0;
       updateAgent('researcher', { status: 'waiting', currentTask: 'Waiting for authors from the LinkedIn agent' });
 
-      for (let page = 1; page <= MAX_LINKEDIN_PAGES && !target.reached; page++) {
+      let quota: QuotaExceededError | null = null;
+      discovery: for (let page = 1; page <= MAX_LINKEDIN_PAGES && !target.reached; page++) {
         let found = 0;
         for (const topic of params.topics) {
           for (const country of countries) {
@@ -261,6 +266,11 @@ export function linkedinHandlers(params: LiveParams): PipelineHandlers {
               } catch (error) {
                 if (isFatalError(error)) throw error;
                 ctx.stats.errors += 1;
+                if (error instanceof QuotaExceededError) {
+                  // Every further profile would fail the same way: stop searching, finish the authors in hand.
+                  quota = error;
+                  break discovery;
+                }
                 await ctx.emit('linkedin', 'agent_error', `${profile.name}: ${errorMessage(error)}`, { level: 'warn', data: { url: profile.url } });
                 continue;
               } finally {
@@ -303,9 +313,18 @@ export function linkedinHandlers(params: LiveParams): PipelineHandlers {
         }
         if (found === 0) break; // the search index has nothing new for these niches
       }
+      if (quota) {
+        await ctx.emit(
+          'linkedin',
+          'source_quota',
+          `OpenAlex daily limit used up (${quota.message.replace(/^.*?: /, '')}), so LinkedIn profiles cannot be matched to papers. ` +
+            `Authors already found are still being finished. Add a free OPENALEX_API_KEY (openalex.org/settings/api) to server/.env for a 100x larger daily budget, or run with the Papers source.`,
+          { level: 'error', data: { host: quota.host, until: quota.until.toISOString() } },
+        );
+      }
       await pool.drain();
-      updateAgent('linkedin', { status: 'waiting', currentTask: 'Done for this run', active: null, queued: [] });
-      if (handed === 0 && !target.reached) {
+      updateAgent('linkedin', { status: 'waiting', currentTask: quota ? 'Stopped: OpenAlex daily limit used up' : 'Done for this run', active: null, queued: [] });
+      if (handed === 0 && !target.reached && !quota) {
         await ctx.emit('linkedin', 'no_results', 'No new LinkedIn authors with a matching publication record for these niches', { level: 'warn' });
       }
     },

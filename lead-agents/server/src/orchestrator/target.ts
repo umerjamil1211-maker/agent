@@ -38,6 +38,8 @@ export class LeadTarget {
    * While enough authors are in flight to meet the target, the researcher waits for their outcome.
    */
   async waitForRoom(control: RunControl): Promise<boolean> {
+    // Every discovery loop passes through here before its next author, so a stop or pause takes effect at once.
+    await control.checkpoint();
     while (!this.reached && this.accepted + this.inFlight.size >= this.goal) {
       await control.checkpoint();
       await sleep(400);
