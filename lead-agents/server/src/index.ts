@@ -12,6 +12,7 @@ import { smtpRoutes } from './routes/smtp.js';
 import { whatsappRoutes } from './routes/whatsapp.js';
 import { sourceRoutes } from './routes/sources.js';
 import { brandRoutes } from './routes/brands.js';
+import { marketingRoutes, startPostScheduler } from './routes/marketing.js';
 import { recoverStrategy } from './agents/strategist.js';
 import { streamRoutes } from './routes/stream.js';
 
@@ -35,6 +36,7 @@ await app.register(smtpRoutes);
 await app.register(whatsappRoutes);
 await app.register(sourceRoutes);
 await app.register(brandRoutes);
+await app.register(marketingRoutes);
 
 await ensureAdminUser();
 
@@ -48,6 +50,8 @@ await app.listen({ host: config.HOST, port: config.PORT });
 // exit without marking the running instance's active run as FAILED.
 await runManager.recover();
 await recoverStrategy();
+// Approved content-calendar posts go out at their scheduled time.
+const stopPosts = startPostScheduler();
 
 let shuttingDown = false;
 async function shutdown(signal: string) {
@@ -55,6 +59,7 @@ async function shutdown(signal: string) {
   shuttingDown = true;
   logger.info({ signal }, 'shutting down');
   runManager.shutdown();
+  stopPosts();
   await app.close().catch(() => undefined);
   await closeBrowser();
   await prisma.$disconnect();

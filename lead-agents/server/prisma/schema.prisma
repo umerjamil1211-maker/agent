@@ -100,6 +100,9 @@ model Brand {
   events      AgentEvent[]
   smtpAccounts SmtpAccount[]
   whatsapp    WhatsAppSettings?
+  metaAds     MetaAdsSettings?
+  campaigns   MarketingCampaign[]
+  posts       MarketingPost[]
 
   @@index([categoryId])
   @@map("brands")
@@ -436,4 +439,118 @@ model SourceStrategy {
   updatedAt      DateTime  @updatedAt
 
   @@map("source_strategy")
+}
+
+/// A brand's Meta (Facebook + Instagram) connection for AI marketing (id = brand id).
+model MetaAdsSettings {
+  id                String    @id
+  brand             Brand     @relation(fields: [id], references: [id], onDelete: Cascade)
+  /// Ad account, with or without the act_ prefix
+  adAccountId       String?
+  /// Facebook Page the ads and posts run as
+  pageId            String?
+  /// Instagram business account linked to the Page (read from the Page when the connection is tested)
+  instagramUserId   String?
+  accessTokenEnc    String?   // AES-256-GCM, see src/lib/secret.ts
+  apiVersion        String    @default("v21.0")
+  accountName       String?
+  currency          String?
+  pageName          String?
+  instagramUsername String?
+  lastTestedAt      DateTime?
+  lastError         String?
+  updatedAt         DateTime  @updatedAt
+
+  @@map("meta_ads_settings")
+}
+
+/// An ad campaign the AI planned. Nothing reaches Meta until the operator approves it, and it
+/// is created there paused; it spends money only after "Go live".
+model MarketingCampaign {
+  id             String        @id @default(cuid())
+  brandId        String
+  brand          Brand         @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  name           String
+  /// leads | traffic | awareness | engagement
+  goal           String
+  /// What the operator asked for, in their words
+  brief          String        @default("")
+  /// DRAFT | CREATED (on Meta, paused) | ACTIVE | PAUSED | FAILED
+  status         String        @default("DRAFT")
+  /// Per day, in the ad account's currency (major units)
+  dailyBudget    Int
+  days           Int           @default(7)
+  countries      String[]      @default([])
+  ageMin         Int           @default(18)
+  ageMax         Int           @default(65)
+  /// Interest keywords the AI chose: [{name, id?}]
+  interests      Json          @default("[]")
+  landingUrl     String
+  /// The AI's plan: {summary, audience, angle, schedule, tips[]}
+  strategy       Json          @default("{}")
+  metaCampaignId String?
+  metaAdSetId    String?
+  /// Latest Meta insights {spend, impressions, reach, clicks, ctr, cpc, leads}
+  insights       Json?
+  insightsAt     DateTime?
+  /// The AI's reading of the insights
+  advice         String?
+  error          String?
+  launchedAt     DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  ads            MarketingAd[]
+
+  @@index([brandId, createdAt])
+  @@map("marketing_campaigns")
+}
+
+/// One ad variant of a campaign. Only APPROVED ads with an image go to Meta.
+model MarketingAd {
+  id             String            @id @default(cuid())
+  campaignId     String
+  campaign       MarketingCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  headline       String
+  primaryText    String
+  description    String            @default("")
+  /// Meta call-to-action type, e.g. LEARN_MORE, SIGN_UP, CONTACT_US
+  cta            String            @default("LEARN_MORE")
+  /// What the picture should show, for a designer or an image tool
+  imageBrief     String            @default("")
+  imageUrl       String?
+  /// DRAFT | APPROVED | REJECTED | LIVE | FAILED
+  status         String            @default("DRAFT")
+  metaCreativeId String?
+  metaAdId       String?
+  error          String?
+  position       Int               @default(0)
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  @@index([campaignId, position])
+  @@map("marketing_ads")
+}
+
+/// A Facebook / Instagram post the AI wrote for the content calendar. Published only when approved.
+model MarketingPost {
+  id           String    @id @default(cuid())
+  brandId      String
+  brand        Brand     @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  /// facebook | instagram
+  platform     String
+  text         String
+  imageBrief   String    @default("")
+  imageUrl     String?
+  link         String?
+  scheduledFor DateTime?
+  /// DRAFT | APPROVED | PUBLISHED | FAILED
+  status       String    @default("DRAFT")
+  externalId   String?
+  error        String?
+  publishedAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([brandId, scheduledFor])
+  @@map("marketing_posts")
 }
