@@ -48,6 +48,8 @@ export interface WebCandidate {
   /** The page the model read this lead from. */
   sourceUrl: string;
   sourceTitle: string;
+  /** The planned web search that surfaced the page, as written in the plan (without the added country). */
+  query?: string;
 }
 
 export function hostname(url: string): string {
@@ -360,9 +362,9 @@ const COUNTRY_NAMES = (() => {
  * The searches to run for a planned query: as written when it already names a place, else once per
  * market country (or once, worldwide, when the brand has no market countries).
  */
-export function localizedQueries(query: string, countries: readonly string[]): { query: string; country?: string }[] {
-  if (!countries.length || queryNamesPlace(query)) return [{ query }];
-  return countries.map((country) => ({ query: `${query} ${anyCountryName(country) ?? country}`, country }));
+export function localizedQueries(query: string, countries: readonly string[]): { query: string; country?: string; base: string }[] {
+  if (!countries.length || queryNamesPlace(query)) return [{ query, base: query }];
+  return countries.map((country) => ({ query: `${query} ${anyCountryName(country) ?? country}`, country, base: query }));
 }
 
 export { DIRECTORY_HOSTS, SKIP_HOSTS };

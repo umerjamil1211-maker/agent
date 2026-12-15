@@ -15,6 +15,7 @@ import { brandRoutes } from './routes/brands.js';
 import { marketingRoutes, startPostScheduler } from './routes/marketing.js';
 import { recoverStrategy } from './agents/strategist.js';
 import { streamRoutes } from './routes/stream.js';
+import { startAutopilot } from './orchestrator/autopilot.js';
 
 const app = Fastify({ loggerInstance: logger, logController: new LogController({ disableRequestLogging: true }) });
 
@@ -52,6 +53,8 @@ await runManager.recover();
 await recoverStrategy();
 // Approved content-calendar posts go out at their scheduled time.
 const stopPosts = startPostScheduler();
+// Brands on autopilot start their lead hunt at their scheduled hour (drafts still wait for review).
+const stopAutopilot = startAutopilot();
 
 let shuttingDown = false;
 async function shutdown(signal: string) {
@@ -60,6 +63,7 @@ async function shutdown(signal: string) {
   logger.info({ signal }, 'shutting down');
   runManager.shutdown();
   stopPosts();
+  stopAutopilot();
   await app.close().catch(() => undefined);
   await closeBrowser();
   await prisma.$disconnect();

@@ -1,13 +1,14 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { ArrowRight, ExternalLink, Globe, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, ScrollText, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowRight, CalendarClock, ExternalLink, Globe, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, ScrollText, Sparkles, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
 import { brandColor, CATEGORY_ICONS, categoryIcon, COLOR_KEYS, ENGINE_LABEL } from '@/lib/brands';
 import type { BrandEngine, BrandSummary, CategorySummary, RunInfo, Workspaces as WorkspacesData } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { AgentInstructionsDialog } from './AgentInstructions';
+import { AutopilotDialog, scheduleLabel } from './AutopilotDialog';
 import { BrandMark, LiveDot } from './BrandSwitcher';
 import {
   AlertDialog,
@@ -485,6 +486,7 @@ function BrandRow({
   onDelete,
   onMailboxes,
   onInstructions,
+  onAutopilot,
 }: {
   brand: BrandSummary;
   run?: RunInfo;
@@ -492,6 +494,7 @@ function BrandRow({
   onOpen: () => void;
   onMailboxes: () => void;
   onInstructions: () => void;
+  onAutopilot: () => void;
   onEdit: () => void;
   onAnalyse: () => void;
   onDelete: () => void;
@@ -520,6 +523,12 @@ function BrandRow({
       <div className="hidden w-32 shrink-0 text-xs text-muted-foreground md:block">
         {ENGINE_LABEL[brand.engine]}
         <MailboxState brand={brand} onClick={onMailboxes} />
+        {brand.autopilot.on && (
+          <button type="button" onClick={onAutopilot} className="mt-0.5 flex items-center gap-1 text-left text-brand-700 hover:underline hover:underline-offset-4 dark:text-brand-400" title="Autopilot: starts by itself">
+            <CalendarClock className="h-3 w-3 shrink-0" />
+            {scheduleLabel(brand.autopilot.days, brand.autopilot.hour)}
+          </button>
+        )}
       </div>
       <div className="w-36 shrink-0">
         {run ? (
@@ -538,6 +547,7 @@ function BrandRow({
       <div className="w-28 shrink-0 text-right text-xs tabular-nums text-muted-foreground">
         <span className="text-[13px] font-medium text-foreground">{brand.qualified}</span> qualified
         <div>{brand.leads} leads</div>
+        {brand.week.qualified > 0 && <div className="font-medium text-brand-700 dark:text-brand-400">+{brand.week.qualified} this week</div>}
       </div>
       <div className="flex shrink-0 items-center gap-1">
         <Button size="sm" variant="outline" onClick={onOpen}>
@@ -550,6 +560,10 @@ function BrandRow({
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={onAutopilot}>
+              <CalendarClock /> Autopilot
+              {brand.autopilot.on && <span className="ml-auto text-[11px] text-muted-foreground">On</span>}
+            </DropdownMenuItem>
             <DropdownMenuItem onSelect={onInstructions}>
               <ScrollText /> Agent instructions
               {Object.values(brand.instructions ?? {}).some((t) => t?.trim()) && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-brand-500" aria-label="set" />}
@@ -591,6 +605,7 @@ export function Workspaces({
   const [addIn, setAddIn] = useState<string | undefined>(undefined);
   const [categoryDialog, setCategoryDialog] = useState<{ open: boolean; category: CategorySummary | null }>({ open: false, category: null });
   const [editing, setEditing] = useState<BrandSummary | null>(null);
+  const [scheduling, setScheduling] = useState<BrandSummary | null>(null);
   const [instructing, setInstructing] = useState<Parameters<typeof AgentInstructionsDialog>[0]['target']>(null);
   const [deleting, setDeleting] = useState<BrandSummary | null>(null);
   const [deletingCategory, setDeletingCategory] = useState<CategorySummary | null>(null);
@@ -653,6 +668,8 @@ export function Workspaces({
           </Button>
         </div>
       </div>
+
+      {data?.week && <WeekStrip week={data.week} brands={brandCount} />}
 
       {categories.map((c) => {
         const Icon = categoryIcon(c.icon);
@@ -717,6 +734,7 @@ export function Workspaces({
                     onDelete={() => setDeleting(b)}
                     onMailboxes={() => onOpenBrand(b.id, 'smtp')}
                     onInstructions={() => setInstructing({ kind: 'brand', brand: b, category: c })}
+                    onAutopilot={() => setScheduling(b)}
                   />
                 ))}
               </ul>
@@ -747,6 +765,13 @@ export function Workspaces({
         }}
       />
       <CategoryDialog open={categoryDialog.open} onOpenChange={(open) => setCategoryDialog((d) => ({ ...d, open }))} category={categoryDialog.category} onSaved={() => void onChanged()} />
+      <AutopilotDialog
+        open={Boolean(scheduling)}
+        onOpenChange={(o) => !o && setScheduling(null)}
+        brand={scheduling}
+        serverOffsetMinutes={data?.serverOffsetMinutes}
+        onSaved={() => void onChanged()}
+      />
       <AgentInstructionsDialog open={Boolean(instructing)} onOpenChange={(o) => !o && setInstructing(null)} target={instructing} onSaved={() => void onChanged()} />
       <EditBrandDialog open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)} brand={editing} categories={categories} onSaved={() => void onChanged()} />
 
@@ -806,5 +831,33 @@ export function Workspaces({
         </AlertDialogContent>
       </AlertDialog>
     </div>
+  );
+}
+
+/** Every brand's last seven days in one row: what the agents found and what went out. */
+function WeekStrip({ week, brands }: { week: NonNullable<WorkspacesData['week']>; brands: number }) {
+  const cells = [
+    { label: 'Leads found', value: week.leads },
+    { label: 'Qualified', value: week.qualified },
+    { label: 'Emails sent', value: week.sent },
+    { label: 'Waiting for review', value: week.pendingReview, warn: week.pendingReview > 0 },
+  ];
+  return (
+    <section aria-label="The last 7 days across all brands" className="rounded-xl ring-1 ring-inset ring-border">
+      <div className="flex items-baseline justify-between gap-3 px-5 pt-4">
+        <h3 className="text-[13px] font-medium">Last 7 days</h3>
+        <span className="text-xs text-muted-foreground">
+          All {brands} brand{brands === 1 ? '' : 's'}
+        </span>
+      </div>
+      <dl className="grid grid-cols-2 sm:grid-cols-4">
+        {cells.map((c, i) => (
+          <div key={c.label} className={cn('px-5 pb-4 pt-2', i > 0 && 'sm:border-l sm:border-border')}>
+            <dt className="text-xs text-muted-foreground">{c.label}</dt>
+            <dd className={cn('mt-0.5 text-2xl font-semibold tabular-nums tracking-[-0.02em]', c.warn && 'text-amber-600 dark:text-amber-400')}>{c.value}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
   );
 }

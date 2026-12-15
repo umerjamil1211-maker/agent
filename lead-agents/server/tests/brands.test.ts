@@ -100,12 +100,12 @@ describe('web plan', () => {
   });
 
   it('adds the market country only when the search names no place', () => {
-    expect(localizedQueries('restaurant opening Dubai', ['AE', 'SA'])).toEqual([{ query: 'restaurant opening Dubai' }]);
+    expect(localizedQueries('restaurant opening Dubai', ['AE', 'SA'])).toEqual([{ query: 'restaurant opening Dubai', base: 'restaurant opening Dubai' }]);
     expect(localizedQueries('new clinic opening', ['AE', 'SA'])).toEqual([
-      { query: 'new clinic opening United Arab Emirates', country: 'AE' },
-      { query: 'new clinic opening Saudi Arabia', country: 'SA' },
+      { query: 'new clinic opening United Arab Emirates', country: 'AE', base: 'new clinic opening' },
+      { query: 'new clinic opening Saudi Arabia', country: 'SA', base: 'new clinic opening' },
     ]);
-    expect(localizedQueries('new clinic opening', [])).toEqual([{ query: 'new clinic opening' }]);
+    expect(localizedQueries('new clinic opening', [])).toEqual([{ query: 'new clinic opening', base: 'new clinic opening' }]);
   });
 });
 

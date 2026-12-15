@@ -92,6 +92,12 @@ model Brand {
   logoUrl     String?
   /// Instructions for this brand's agents, after its category's: {all, strategist, finder, analyst, writer}
   instructions Json    @default("{}")
+  /// Autopilot: start a lead hunt by itself on these weekdays (0 = Sunday) at this hour (server time)
+  autoRun       Boolean  @default(false)
+  autoRunDays   Int[]    @default([1, 2, 3, 4, 5])
+  autoRunHour   Int      @default(9)
+  autoRunLeads  Int      @default(20)
+  lastAutoRunAt DateTime?
   position    Int      @default(0)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -136,6 +142,8 @@ model Lead {
   leadType          String             @default("author")
   website           String?
   jobTitle          String?
+  /// Web leads: the planned search that found them
+  sourceQuery       String?
   runId             String?
   run               Run?               @relation(fields: [runId], references: [id], onDelete: SetNull)
   isDemo            Boolean            @default(false)
@@ -215,6 +223,7 @@ model Lead {
   @@index([nameNormalized])
   @@index([linkedinCheckedAt])
   @@index([brandId])
+  @@index([brandId, sourceQuery])
   @@map("leads")
 }
 

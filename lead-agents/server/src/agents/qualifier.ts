@@ -103,6 +103,7 @@ function leadData(p: Prospect, decision: QualificationResult, ctx: RunContext): 
     leadType: p.leadType ?? 'author',
     website: p.website ?? null,
     jobTitle: p.jobTitle ?? null,
+    ...(p.sourceQuery ? { sourceQuery: p.sourceQuery.slice(0, 200) } : {}),
     runId: ctx.runId,
     isDemo: ctx.demo,
     name: p.author.name,

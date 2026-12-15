@@ -359,6 +359,8 @@ export interface SourcesResponse {
   busy: boolean;
   brand: { id: string; name: string; websiteUrl: string; engine: BrandEngine; services: { key: string; name: string }[] };
   strategy: SourceStrategyInfo;
+  /** What each web search has brought in, keyed by the search in lower case. */
+  searchScores?: Record<string, { leads: number; qualified: number; contacted: number }>;
 }
 
 export interface BrandSummary {
@@ -377,6 +379,10 @@ export interface BrandSummary {
   /** Where its approved drafts can go out: its own mailboxes (or the .env one for MacWill), its WhatsApp number. */
   channels: { mailboxes: number; envMailbox: boolean; whatsapp: boolean };
   instructions: Instructions;
+  /** Starts the brand's lead hunt by itself on these weekdays (0 = Sunday) at this hour, server time. */
+  autopilot: { on: boolean; days: number[]; hour: number; leads: number; lastAt: string | null; nextAt: string | null };
+  /** The last 7 days. */
+  week: { leads: number; qualified: number; sent: number };
   leads: number;
   qualified: number;
   pendingReview: number;
@@ -397,6 +403,10 @@ export interface CategorySummary {
 
 export interface Workspaces {
   categories: CategorySummary[];
+  /** Every brand together, the last 7 days. */
+  week?: { leads: number; qualified: number; sent: number; pendingReview: number };
+  serverTime?: string;
+  serverOffsetMinutes?: number;
 }
 
 /** How busy the model is across every brand's run. */

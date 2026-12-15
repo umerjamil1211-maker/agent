@@ -11,6 +11,7 @@ import { prisma } from '../lib/db.js';
 import { errorMessage } from '../lib/util.js';
 import { normalizeWebsite, startStrategy, strategistBusy, strategistPrompts } from '../agents/strategist.js';
 import { runManager } from '../orchestrator/run-manager.js';
+import { nextAutoRun } from '../orchestrator/autopilot.js';
 import { config } from '../config.js';
 import { DEFAULT_BRAND_ID } from '../lib/brand-context.js';
 import { whatsappConfigured } from '../lib/whatsapp.js';
@@ -53,6 +54,10 @@ const brandUpdate = z.object({
     .nullable()
     .optional(),
   instructions: instructionsSchema.optional(),
+  autoRun: z.boolean().optional(),
+  autoRunDays: z.array(z.number().int().min(0).max(6)).max(7).optional(),
+  autoRunHour: z.number().int().min(0).max(23).optional(),
+  autoRunLeads: z.number().int().min(1).max(100).optional(),
 });
 
 function fail(reply: FastifyReply, error: unknown) {
@@ -72,7 +77,8 @@ async function uniqueSlug(base: string, taken: (slug: string) => Promise<boolean
 
 /** Every category with its brands and each brand's live numbers, for the switcher and the workspace page. */
 export async function workspaces() {
-  const [categories, leadCounts, qualified, drafts, strategies, mailboxes, whatsapp] = await Promise.all([
+  const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+  const [categories, leadCounts, qualified, drafts, strategies, mailboxes, whatsapp, newLeads, newQualified, sentDrafts] = await Promise.all([
     prisma.category.findMany({ orderBy: [{ position: 'asc' }, { createdAt: 'asc' }], include: { brands: { orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] } } }),
     prisma.lead.groupBy({ by: ['brandId'], _count: { _all: true } }),
     prisma.lead.groupBy({ by: ['brandId'], where: { status: { in: ['QUALIFIED', 'CONTACTED'] } }, _count: { _all: true } }),
@@ -80,7 +86,12 @@ export async function workspaces() {
     prisma.sourceStrategy.findMany({ select: { id: true, status: true, applied: true, analyzedAt: true } }),
     prisma.smtpAccount.groupBy({ by: ['brandId'], where: { enabled: true }, _count: { _all: true } }),
     prisma.whatsAppSettings.findMany(),
+    prisma.lead.groupBy({ by: ['brandId'], where: { createdAt: { gte: weekAgo } }, _count: { _all: true } }),
+    prisma.lead.groupBy({ by: ['brandId'], where: { createdAt: { gte: weekAgo }, status: { in: ['QUALIFIED', 'CONTACTED'] } }, _count: { _all: true } }),
+    prisma.draft.findMany({ where: { status: 'SENT', sentAt: { gte: weekAgo } }, select: { lead: { select: { brandId: true } } } }),
   ]);
+  const sentBy = new Map<string, number>();
+  for (const d of sentDrafts) if (d.lead.brandId) sentBy.set(d.lead.brandId, (sentBy.get(d.lead.brandId) ?? 0) + 1);
   const count = (rows: { brandId: string | null; _count: { _all: number } }[], id: string) => rows.find((r) => r.brandId === id)?._count._all ?? 0;
   const pending = new Map<string, number>();
   for (const d of drafts) if (d.lead.brandId) pending.set(d.lead.brandId, (pending.get(d.lead.brandId) ?? 0) + 1);
@@ -118,6 +129,15 @@ export async function workspaces() {
               return Boolean(w?.enabled && whatsappConfigured(w));
             })(),
           },
+          autopilot: {
+            on: b.autoRun,
+            days: b.autoRunDays,
+            hour: b.autoRunHour,
+            leads: b.autoRunLeads,
+            lastAt: b.lastAutoRunAt?.toISOString() ?? null,
+            nextAt: nextAutoRun(b)?.toISOString() ?? null,
+          },
+          week: { leads: count(newLeads, b.id), qualified: count(newQualified, b.id), sent: sentBy.get(b.id) ?? 0 },
           leads: count(leadCounts, b.id),
           qualified: count(qualified, b.id),
           pendingReview: pending.get(b.id) ?? 0,
@@ -128,6 +148,15 @@ export async function workspaces() {
         };
       }),
     })),
+    /** Every brand together, the last 7 days. */
+    week: {
+      leads: newLeads.reduce((n, r) => n + r._count._all, 0),
+      qualified: newQualified.reduce((n, r) => n + r._count._all, 0),
+      sent: sentDrafts.length,
+      pendingReview: drafts.length,
+    },
+    serverTime: new Date().toISOString(),
+    serverOffsetMinutes: -new Date().getTimezoneOffset(),
   };
 }
 

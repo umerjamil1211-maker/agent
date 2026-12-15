@@ -303,13 +303,23 @@ export async function apiRoutes(app: FastifyInstance) {
     } catch (error) {
       return fail(reply, error);
     }
-    const drafts = await prisma.draft.findMany({
-      where: { lead: { brandId }, ...(status ? { status } : {}) },
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-      include: { lead: { select: DRAFT_LEAD_SELECT } },
-    });
-    return drafts.map(serializeDraft);
+    // Every draft waiting for review is returned, however many: a capped list hid the oldest ones
+    // from the review queue. Drafts already handled are capped to the latest 200.
+    const include = { lead: { select: DRAFT_LEAD_SELECT } } as const;
+    const pending =
+      !status || status === 'PENDING_REVIEW'
+        ? await prisma.draft.findMany({ where: { lead: { brandId }, status: 'PENDING_REVIEW' }, orderBy: { createdAt: 'desc' }, take: 2000, include })
+        : [];
+    const handled =
+      status === 'PENDING_REVIEW'
+        ? []
+        : await prisma.draft.findMany({
+            where: { lead: { brandId }, ...(status ? { status } : { status: { not: 'PENDING_REVIEW' } }) },
+            orderBy: { createdAt: 'desc' },
+            take: 200,
+            include,
+          });
+    return [...pending, ...handled].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).map(serializeDraft);
   });
 
   app.patch<{ Params: { id: string } }>('/api/drafts/:id', async (request, reply) => {

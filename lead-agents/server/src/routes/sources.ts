@@ -24,6 +24,7 @@ export const SOURCE_CATALOG = SOURCES.map(({ key, label, description, bestFor, c
 async function view(id: string) {
   const s = await getStrategy(id);
   const brand = await getBrand(id);
+  const found = await prisma.lead.groupBy({ by: ['sourceQuery', 'status'], where: { brandId: id, sourceQuery: { not: null } }, _count: { _all: true } });
   return {
     catalog: SOURCE_CATALOG,
     busy: strategistBusy(id),
@@ -47,7 +48,22 @@ async function view(id: string) {
       startedAt: s.startedAt?.toISOString() ?? null,
       analyzedAt: s.analyzedAt?.toISOString() ?? null,
     },
+    searchScores: scoreSearches(found),
   };
+}
+
+/** What each web search has brought in so far: leads, qualified (or already emailed), emailed. */
+export function scoreSearches(rows: { sourceQuery: string | null; status: string; _count: { _all: number } }[]) {
+  const scores: Record<string, { leads: number; qualified: number; contacted: number }> = {};
+  for (const row of rows) {
+    if (!row.sourceQuery) continue;
+    const key = freshYears(row.sourceQuery).toLowerCase();
+    const score = (scores[key] ??= { leads: 0, qualified: 0, contacted: 0 });
+    score.leads += row._count._all;
+    if (row.status === 'QUALIFIED' || row.status === 'CONTACTED') score.qualified += row._count._all;
+    if (row.status === 'CONTACTED') score.contacted += row._count._all;
+  }
+  return scores;
 }
 
 function fail(reply: FastifyReply, error: unknown, status = 400) {

@@ -52,6 +52,8 @@ export interface Prospect {
   website?: string;
   /** The person's role, when the page names one (web leads). */
   jobTitle?: string;
+  /** Web leads: the planned search that found them, so each search can be scored. */
+  sourceQuery?: string;
   author: {
     name: string;
     orcid?: string;

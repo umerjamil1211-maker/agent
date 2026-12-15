@@ -57,7 +57,22 @@ export function isoDate(date: Date): string {
 }
 
 export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return explainKnownError(error instanceof Error ? error.message : String(error));
+}
+
+/**
+ * Errors whose raw text helps nobody, in words that say what to do. The local model is reached
+ * through an ngrok tunnel; when the laptop or the tunnel is off, ngrok answers with ERR_NGROK_3200.
+ */
+export function explainKnownError(message: string): string {
+  const tunnel = message.match(/endpoint\s+(\S+?\.ngrok[-\w.]*)\s+is offline/i)?.[1];
+  if (tunnel || /ERR_NGROK_3200/.test(message)) {
+    return `The AI model is offline: its ngrok tunnel${tunnel ? ` (${tunnel})` : ''} is not running. Start the model server and ngrok on the model computer, then try again.`;
+  }
+  if (/ERR_NGROK_(3004|8012)/.test(message)) {
+    return 'The AI model’s ngrok tunnel is up but the model server behind it is not answering. Start the model server, then try again.';
+  }
+  return message.replace(/\r/g, '').trim();
 }
 
 /**

@@ -84,6 +84,7 @@ function prospectFromLead(lead: Lead): Prospect {
     leadType: lead.leadType === 'business' ? 'business' : 'author',
     website: lead.website ?? undefined,
     jobTitle: lead.jobTitle ?? undefined,
+    sourceQuery: lead.sourceQuery ?? undefined,
     author: {
       name: lead.name,
       orcid: lead.orcid ?? undefined,

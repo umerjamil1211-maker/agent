@@ -349,6 +349,7 @@ export function LeadSources({ brandId, onChanged }: { brandId: string; onChanged
                           {pq ? 'Not tried' : 'Added by you'}
                         </Badge>
                       )}
+                      <SearchScore score={data?.searchScores?.[query.toLowerCase()]} />
                     </div>
                     {pq?.why && <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{pq.why}</p>}
                     {(pq?.sample.length ?? 0) > 0 && (
@@ -517,5 +518,24 @@ export function LeadSources({ brandId, onChanged }: { brandId: string; onChanged
         </Card>
       )}
     </div>
+  );
+}
+
+/**
+ * What a search has brought in so far. A search with several leads and none qualified is pointed
+ * out, so the operator can switch it off; nothing is switched off by itself.
+ */
+function SearchScore({ score }: { score?: { leads: number; qualified: number; contacted: number } }) {
+  if (!score?.leads) return null;
+  const weak = score.leads >= 5 && score.qualified === 0;
+  return (
+    <span
+      className={cn('text-xs tabular-nums', weak ? 'text-amber-600 dark:text-amber-400' : 'text-muted-foreground')}
+      title={weak ? 'Several leads, none qualified: this search may not find buyers. Consider switching it off.' : 'What this search has found in past runs'}
+    >
+      {score.leads} lead{score.leads === 1 ? '' : 's'} · <span className={cn(score.qualified > 0 && 'font-medium text-brand-700 dark:text-brand-400')}>{score.qualified} qualified</span>
+      {score.contacted ? ` · ${score.contacted} emailed` : ''}
+      {weak ? ' · none qualified yet' : ''}
+    </span>
   );
 }

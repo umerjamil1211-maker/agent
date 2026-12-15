@@ -53,6 +53,7 @@ export function prospectFromCandidate(c: WebCandidate): Prospect {
     isBookAuthor: false,
     sources: [{ url: c.sourceUrl, type: 'SEARCH', title: c.sourceTitle }],
     enrichAttempts: 1,
+    ...(c.query ? { sourceQuery: c.query } : {}),
   };
 }
 
@@ -208,7 +209,7 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
       const pursue = pursuer.pursue;
 
       /** One search: read every result page and hand each business spotted on it to the researchers. */
-      const runSearch = async (search: { query: string; country?: string }, page: number, worker: string) => {
+      const runSearch = async (search: { query: string; country?: string; base: string }, page: number, worker: string) => {
         await ctx.emit('scout', 'search_started', `Searching “${search.query}”${page > 1 ? ` (page ${page})` : ''}`, { data: { query: search.query, page, worker } });
         let results;
         try {
@@ -240,7 +241,10 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
             await ctx.emit('scout', 'agent_error', `Could not read leads from ${hostname(pageData.url)}: ${errorMessage(error)}`, { level: 'warn', data: { worker } });
             continue;
           }
-          for (const c of candidates) c.country ??= search.country;
+          for (const c of candidates) {
+            c.country ??= search.country;
+            c.query = search.base;
+          }
           if (candidates.length) {
             spotted += candidates.length;
             await ctx.emit('scout', 'leads_spotted', `${candidates.length} possible customer(s) on ${hostname(pageData.url)}: ${candidates.slice(0, 4).map((c) => c.company).join(', ')}`, {
