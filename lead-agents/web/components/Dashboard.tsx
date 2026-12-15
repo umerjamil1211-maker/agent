@@ -8,6 +8,7 @@ import { useLive, type Connection } from '@/lib/useLive';
 import type { Stats } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { AccountMenu } from './AccountMenu';
+import { ThemeToggle } from './ThemeToggle';
 import { ActivityFeed } from './ActivityFeed';
 import { AgentTeam } from './AgentTeam';
 import { EvidenceDrawer } from './EvidenceDrawer';
@@ -199,13 +200,13 @@ export function Dashboard() {
                 aria-current={active ? 'page' : undefined}
                 className={cn(
                   'flex h-9 w-full items-center gap-2.5 rounded-md px-3 text-[13px] font-medium transition-colors',
-                  active ? 'bg-sidebar-accent text-white' : 'text-sidebar-muted hover:bg-sidebar-accent/60 hover:text-sidebar-foreground',
+                  active ? 'bg-sidebar-accent text-sidebar-foreground' : 'text-sidebar-muted hover:bg-sidebar-accent/60 hover:text-sidebar-foreground',
                 )}
               >
                 <v.icon className="h-4 w-4" />
                 <span className="flex-1 text-left">{v.label}</span>
                 {count ? (
-                  <span className={cn('rounded px-1.5 text-[11px] tabular-nums', v.key === 'review' ? 'bg-amber-400/90 text-amber-950' : 'bg-card/10 text-sidebar-foreground')}>
+                  <span className={cn('rounded px-1.5 text-[11px] tabular-nums', v.key === 'review' ? 'bg-amber-400/90 text-amber-950' : 'bg-sidebar-foreground/10 text-sidebar-foreground')}>
                     {count}
                   </span>
                 ) : null}
@@ -242,6 +243,7 @@ export function Dashboard() {
                 </Badge>
               )}
               <RunControls key={workspaces.brandId ?? 'none'} brandId={workspaces.brandId} server={state.server} run={state.run} connection={state.connection} onError={onError} onPlanSources={() => go('sources')} />
+              <ThemeToggle />
               <AccountMenu />
             </div>
           </div>
@@ -356,8 +358,8 @@ export function Dashboard() {
               setAddBrandOpen={setAddBrandOpen}
             />
           )}
-          {view === 'smtp' && <SmtpSettings />}
-          {view === 'whatsapp' && <WhatsAppSettings />}
+          {view === 'smtp' && workspaces.brandId && <SmtpSettings key={workspaces.brandId} brandId={workspaces.brandId} />}
+          {view === 'whatsapp' && workspaces.brandId && <WhatsAppSettings key={workspaces.brandId} brandId={workspaces.brandId} />}
         </main>
       </div>
 

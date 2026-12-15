@@ -1,11 +1,13 @@
 import type { WhatsAppSettings } from '@prisma/client';
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { bus } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
+import { BrandNotFound, getBrand, resolveBrandId } from '../lib/brands.js';
 import { encryptSecret } from '../lib/secret.js';
 import { serializeLead } from '../lib/serialize.js';
 import { errorMessage } from '../lib/util.js';
+import { brandsChanged } from './brands.js';
 import {
   getWhatsAppSettings,
   PARAM_SOURCES,
@@ -38,12 +40,22 @@ const consentBody = z.object({ agreed: z.boolean() });
 
 const blank = (v: string | null | undefined) => (v && v.trim() ? v.trim() : null);
 
+/** The brand a settings request is for: ?brandId= or the body's brandId, else the first brand. */
+async function brandOf(request: FastifyRequest): Promise<string> {
+  const query = (request.query ?? {}) as { brandId?: unknown };
+  const body = (request.body ?? {}) as { brandId?: unknown };
+  const requested = typeof query.brandId === 'string' ? query.brandId : typeof body.brandId === 'string' ? body.brandId : undefined;
+  return resolveBrandId(requested);
+}
+
 async function serialize(s: WhatsAppSettings) {
+  const brand = await getBrand(s.id);
   const [sent, recent] = await Promise.all([
-    sentLast24h(),
-    prisma.whatsAppMessage.findMany({ orderBy: { createdAt: 'desc' }, take: 15, include: { lead: { select: { id: true, name: true } } } }),
+    sentLast24h(s.id),
+    prisma.whatsAppMessage.findMany({ where: { brandId: s.id }, orderBy: { createdAt: 'desc' }, take: 15, include: { lead: { select: { id: true, name: true } } } }),
   ]);
   return {
+    brand: { id: brand.id, name: brand.name },
     enabled: s.enabled,
     configured: whatsappConfigured(s),
     ready: s.enabled && whatsappConfigured(s),
@@ -77,16 +89,24 @@ async function serialize(s: WhatsAppSettings) {
 function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof z.ZodError) return reply.code(400).send({ error: error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   if (error instanceof WhatsAppError) return reply.code(502).send({ error: error.message });
+  if (error instanceof BrandNotFound) return reply.code(404).send({ error: error.message });
   return reply.code(500).send({ error: errorMessage(error) });
 }
 
 export async function whatsappRoutes(app: FastifyInstance) {
-  app.get('/api/whatsapp', async () => serialize(await getWhatsAppSettings()));
+  app.get('/api/whatsapp', async (request, reply) => {
+    try {
+      return await serialize(await getWhatsAppSettings(await brandOf(request)));
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
 
   app.put('/api/whatsapp', async (request, reply) => {
     try {
       const body = settingsBody.parse(request.body ?? {});
-      const current = await getWhatsAppSettings();
+      const brandId = await brandOf(request);
+      const current = await getWhatsAppSettings(brandId);
       const { accessToken, phoneNumberId, businessAccountId, templateName, ...rest } = body;
       const next = {
         ...rest,
@@ -98,28 +118,35 @@ export async function whatsappRoutes(app: FastifyInstance) {
       };
       const changedConnection = Boolean(accessToken) || (phoneNumberId !== undefined && blank(phoneNumberId) !== current.phoneNumberId);
       const saved = await prisma.whatsAppSettings.update({
-        where: { id: 'default' },
+        where: { id: brandId },
         data: { ...next, ...(changedConnection ? { displayPhone: null, verifiedName: null, lastTestedAt: null, lastError: null, lastErrorAt: null } : {}) },
       });
       if (saved.enabled && !whatsappConfigured(saved)) {
-        await prisma.whatsAppSettings.update({ where: { id: 'default' }, data: { enabled: false } });
+        await prisma.whatsAppSettings.update({ where: { id: brandId }, data: { enabled: false } });
         return reply.code(400).send({ error: 'Fill in the phone number ID, access token and template before switching WhatsApp on' });
       }
       if (body.enabled !== undefined && body.enabled !== current.enabled) {
-        await bus.event({ agent: 'outreach', type: 'whatsapp_toggled', message: `WhatsApp sending switched ${body.enabled ? 'on' : 'off'}` });
+        const brand = await getBrand(brandId);
+        await bus.event({ brandId, agent: 'outreach', type: 'whatsapp_toggled', message: `${brand.name}: WhatsApp sending switched ${body.enabled ? 'on' : 'off'}` });
       }
-      return await serialize(await getWhatsAppSettings());
+      brandsChanged();
+      return await serialize(await getWhatsAppSettings(brandId));
     } catch (error) {
       return fail(reply, error);
     }
   });
 
-  app.post('/api/whatsapp/test', async (_request, reply) => {
-    const settings = await getWhatsAppSettings();
+  app.post('/api/whatsapp/test', async (request, reply) => {
+    let settings: WhatsAppSettings;
+    try {
+      settings = await getWhatsAppSettings(await brandOf(request));
+    } catch (error) {
+      return fail(reply, error);
+    }
     try {
       const info = await testWhatsApp(settings);
       await prisma.whatsAppSettings.update({
-        where: { id: 'default' },
+        where: { id: settings.id },
         data: { displayPhone: info.displayPhone, verifiedName: info.verifiedName, lastTestedAt: new Date(), lastError: null, lastErrorAt: null },
       });
       const parts = [`Connected to ${info.displayPhone ?? 'the number'}${info.verifiedName ? ` (${info.verifiedName})` : ''}`];
@@ -135,11 +162,11 @@ export async function whatsappRoutes(app: FastifyInstance) {
       } else if (!settings.businessAccountId) {
         parts.push('add the WhatsApp Business account ID to check the template too');
       }
-      return { ok, message: parts.join(' · '), settings: await serialize(await getWhatsAppSettings()) };
+      return { ok, message: parts.join(' · '), settings: await serialize(await getWhatsAppSettings(settings.id)) };
     } catch (error) {
       const message = errorMessage(error).slice(0, 500);
-      await prisma.whatsAppSettings.update({ where: { id: 'default' }, data: { lastError: message, lastErrorAt: new Date() } });
-      return { ok: false, message, settings: await serialize(await getWhatsAppSettings()) };
+      await prisma.whatsAppSettings.update({ where: { id: settings.id }, data: { lastError: message, lastErrorAt: new Date() } });
+      return { ok: false, message, settings: await serialize(await getWhatsAppSettings(settings.id)) };
     }
   });
 
@@ -149,10 +176,10 @@ export async function whatsappRoutes(app: FastifyInstance) {
       const { to: raw } = testSendBody.parse(request.body ?? {});
       const to = waNumber(raw);
       if (!to) return reply.code(400).send({ error: 'Enter the number with its country code, for example +92 300 1234567' });
-      const settings = await getWhatsAppSettings();
+      const settings = await getWhatsAppSettings(await brandOf(request));
       const params = templateParams(settings, { name: 'Dr Sample Author', paperTitle: 'A sample paper title', journal: 'Sample Journal', institution: 'Sample University' });
       const sent = await sendTemplate(settings, to, params);
-      await prisma.whatsAppMessage.create({ data: { to, template: settings.templateName!, waMessageId: sent.waMessageId, status: 'SENT' } });
+      await prisma.whatsAppMessage.create({ data: { brandId: settings.id, to, template: settings.templateName!, waMessageId: sent.waMessageId, status: 'SENT' } });
       return { ok: true, message: `Test message accepted by WhatsApp for +${to}`, settings: await serialize(settings) };
     } catch (error) {
       return fail(reply, error);

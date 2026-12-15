@@ -6,6 +6,7 @@ import { NextResponse, type NextRequest } from 'next/server';
  * is the first gate, not the only one: a stale or forged cookie gets no data, and the page then
  * sends the browser to /login.
  */
+
 const SESSION_COOKIE = 'mw_session';
 
 export function middleware(request: NextRequest) {

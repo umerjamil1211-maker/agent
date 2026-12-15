@@ -41,6 +41,9 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
   const [researchers, setResearchers] = useState(4);
   const [phoneHunters, setPhoneHunters] = useState(3);
   const [source, setSource] = useState<'papers' | 'linkedin'>('papers');
+  // A web brand finds customers with web searches, or decision makers on LinkedIn.
+  const [webSource, setWebSource] = useState<'web' | 'linkedin'>('web');
+  const [niches, setNiches] = useState('');
   const [sources, setSources] = useState<string[]>([]);
   const catalog = server?.sourceCatalog ?? [];
   const linkedinReady = Boolean(server?.linkedin?.enabled);
@@ -101,6 +104,16 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
   };
 
   const start = () => {
+    if (web && webSource === 'linkedin') {
+      return act('/api/runs/start', {
+        mode: 'live',
+        source: 'linkedin',
+        topics: niches.split(',').map((t) => t.trim()).filter((t) => t.length >= 2).slice(0, 10),
+        countries,
+        maxLeads,
+        researchers,
+      });
+    }
     if (web && !queries.length) {
       onPlanSources();
       setOpen(false);
@@ -144,7 +157,7 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
                 <span className="font-medium text-brand-700">
                   {Math.min(run.stats.qualified ?? 0, run.stats.target)} / {run.stats.target} leads
                 </span>{' '}
-                · {run.stats.enriched ?? 0} {run.params?.source === 'web' ? 'businesses' : 'authors'} checked
+                · {run.stats.enriched ?? 0} {run.params?.source === 'web' || web ? 'businesses' : 'authors'} checked
               </>
             ) : (
               <>
@@ -192,6 +205,56 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
           <div className="text-sm font-semibold text-ink">Run settings</div>
 
           {web && (
+            <>
+              <span className="mt-3 block text-xs font-medium text-ink-soft" id="web-source-label">
+                Find customers on
+              </span>
+              <div className="mt-1 grid grid-cols-2 gap-1 rounded-lg bg-canvas p-1 ring-1 ring-inset ring-line" role="group" aria-labelledby="web-source-label">
+                {(['web', 'linkedin'] as const).map((s) => {
+                  const disabled = s === 'linkedin' && !linkedinReady;
+                  return (
+                    <button
+                      key={s}
+                      type="button"
+                      aria-pressed={webSource === s}
+                      disabled={disabled}
+                      onClick={() => setWebSource(s)}
+                      title={disabled ? 'Needs web search: set SEARCH_API_KEY (or SEARXNG_URL / OPENAI_API_KEY) in server/.env' : undefined}
+                      className={cx(
+                        'inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-[13px] font-medium transition-colors',
+                        webSource === s ? 'bg-card text-ink shadow-card ring-1 ring-line' : 'text-ink-muted hover:text-ink',
+                        disabled && 'cursor-not-allowed opacity-50 hover:text-ink-muted',
+                      )}
+                    >
+                      {s === 'linkedin' ? <IconLinkedIn size={13} className="text-[#0a66c2]" /> : <Search className="h-3 w-3" />}
+                      {s === 'web' ? 'Web search' : 'LinkedIn'}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          {web && webSource === 'linkedin' && (
+            <div className="mt-3">
+              <label className="block text-xs font-medium text-ink-soft" htmlFor="niches">
+                Niches <span className="font-normal text-ink-muted">(optional, comma separated)</span>
+              </label>
+              <textarea
+                id="niches"
+                rows={2}
+                value={niches}
+                onChange={(e) => setNiches(e.target.value)}
+                placeholder="e.g. dental clinics, real estate agencies, e-commerce brands"
+                className="mt-1 w-full resize-none rounded-lg border-0 bg-card px-3 py-2 text-[13px] text-ink ring-1 ring-inset ring-line placeholder:text-ink-muted focus:ring-2 focus:ring-brand-400"
+              />
+              <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+                The LinkedIn agent reads what {server.brand?.name ?? 'the brand'} sells from its website analysis, searches public LinkedIn profiles of the people who buy it (founders, owners, heads of the right team), rates each one for fit and drops competitors and job seekers. Researchers then read each company&apos;s own site for its email and phone. Leave niches empty to let the AI choose them.
+              </p>
+            </div>
+          )}
+
+          {web && webSource === 'web' && (
             <div className="mt-3">
               <div className="flex items-baseline justify-between">
                 <span className="text-xs font-medium text-ink-soft">Web searches</span>
@@ -445,8 +508,8 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
           )}
 
           <Button variant="primary" className="mt-4 w-full" disabled={busy} onClick={start}>
-            {web && !queries.length ? <Compass className="h-3.5 w-3.5" /> : <IconPlay size={13} />}
-            {web ? (queries.length ? 'Start web lead hunt' : 'Plan lead sources first') : `Start ${mode === 'demo' ? 'demo' : source === 'linkedin' ? 'LinkedIn' : 'live'} run`}
+            {web && webSource === 'web' && !queries.length ? <Compass className="h-3.5 w-3.5" /> : <IconPlay size={13} />}
+            {web && webSource === 'linkedin' ? 'Start LinkedIn lead hunt' : web ? (queries.length ? 'Start web lead hunt' : 'Plan lead sources first') : `Start ${mode === 'demo' ? 'demo' : source === 'linkedin' ? 'LinkedIn' : 'live'} run`}
           </Button>
         </div>
       )}

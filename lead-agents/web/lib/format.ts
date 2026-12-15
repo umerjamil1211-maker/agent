@@ -32,10 +32,10 @@ export const AGENT_LABEL: Record<EventAgent, string> = {
 
 /** One restrained identity colour per agent, used for dots and initials only. */
 export const AGENT_TONE: Record<EventAgent, { dot: string; chip: string; text: string }> = {
-  linkedin: { dot: 'bg-[#3b8de0]', chip: 'bg-[#0d2238] text-[#7db4ec] ring-[#1d3d60]', text: 'text-[#7db4ec]' },
-  scout: { dot: 'bg-[#3fb8a8]', chip: 'bg-[#0e2522] text-[#6fd3c5] ring-[#1d443f]', text: 'text-[#6fd3c5]' },
+  linkedin: { dot: 'bg-azure-500', chip: 'bg-azure-50 text-azure-700 ring-azure-200', text: 'text-azure-700' },
+  scout: { dot: 'bg-teal-500', chip: 'bg-teal-50 text-teal-700 ring-teal-200', text: 'text-teal-700' },
   researcher: { dot: 'bg-brand-400', chip: 'bg-brand-50 text-brand-700 ring-brand-200', text: 'text-brand-700' },
-  phone: { dot: 'bg-[#e8875b]', chip: 'bg-[#2a1810] text-[#f0a37f] ring-[#4a2a1c]', text: 'text-[#f0a37f]' },
+  phone: { dot: 'bg-coral-500', chip: 'bg-coral-50 text-coral-700 ring-coral-200', text: 'text-coral-700' },
   analyst: { dot: 'bg-sky-500', chip: 'bg-sky-50 text-sky-700 ring-sky-200', text: 'text-sky-700' },
   qualifier: { dot: 'bg-amber-500', chip: 'bg-amber-50 text-amber-800 ring-amber-200', text: 'text-amber-800' },
   outreach: { dot: 'bg-violet-500', chip: 'bg-violet-50 text-violet-700 ring-violet-200', text: 'text-violet-700' },

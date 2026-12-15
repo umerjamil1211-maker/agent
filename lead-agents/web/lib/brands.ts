@@ -6,18 +6,18 @@ import { api } from './api';
 import type { BrandSummary, Workspaces } from './types';
 
 /**
- * Brand colours: one mid-tone per brand for its mark and dot, tuned to read on the near-black
- * surfaces (each at least 4.5:1 against #171716 for the initial letter's dark text).
+ * Brand colours: one mid-tone per brand for its mark and dot (dark initial on it reads at 4.5:1 or more).
+ * `text` uses light-dark(): a deep tone on the white theme, a light tone on the dark theme.
  */
 export const BRAND_COLORS: Record<string, { mark: string; soft: string; text: string }> = {
-  emerald: { mark: '#6ad86c', soft: 'rgba(106,216,108,0.12)', text: '#a0eb9d' },
-  sky: { mark: '#5ab4dc', soft: 'rgba(90,180,220,0.13)', text: '#86c9e8' },
-  violet: { mark: '#a98bf2', soft: 'rgba(169,139,242,0.14)', text: '#c4b1f7' },
-  amber: { mark: '#efb041', soft: 'rgba(239,176,65,0.13)', text: '#f3c46f' },
-  rose: { mark: '#ee8199', soft: 'rgba(238,129,153,0.13)', text: '#f4a7b8' },
-  teal: { mark: '#4fc7b4', soft: 'rgba(79,199,180,0.13)', text: '#86dccd' },
-  indigo: { mark: '#8b9cf4', soft: 'rgba(139,156,244,0.14)', text: '#b1bdf8' },
-  orange: { mark: '#f0905a', soft: 'rgba(240,144,90,0.13)', text: '#f5b187' },
+  emerald: { mark: '#6ad86c', soft: 'rgba(106,216,108,0.12)', text: 'light-dark(#126b33, #a0eb9d)' },
+  sky: { mark: '#5ab4dc', soft: 'rgba(90,180,220,0.13)', text: 'light-dark(#0b6690, #86c9e8)' },
+  violet: { mark: '#a98bf2', soft: 'rgba(169,139,242,0.14)', text: 'light-dark(#5b3cc4, #c4b1f7)' },
+  amber: { mark: '#efb041', soft: 'rgba(239,176,65,0.13)', text: 'light-dark(#8a5300, #f3c46f)' },
+  rose: { mark: '#ee8199', soft: 'rgba(238,129,153,0.13)', text: 'light-dark(#b02a4b, #f4a7b8)' },
+  teal: { mark: '#4fc7b4', soft: 'rgba(79,199,180,0.13)', text: 'light-dark(#0f7466, #86dccd)' },
+  indigo: { mark: '#8b9cf4', soft: 'rgba(139,156,244,0.14)', text: 'light-dark(#3a4bc0, #b1bdf8)' },
+  orange: { mark: '#f0905a', soft: 'rgba(240,144,90,0.13)', text: 'light-dark(#a84a14, #f5b187)' },
 };
 
 export const COLOR_KEYS = Object.keys(BRAND_COLORS);

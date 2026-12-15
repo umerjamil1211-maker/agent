@@ -1,3 +1,4 @@
+import { instructionsBlock } from '../lib/instructions.js';
 import type { Draft, Lead } from '@prisma/client';
 import { config } from '../config.js';
 import { bus } from '../events/bus.js';
@@ -35,7 +36,7 @@ Subject: <subject line>
 - Body max ${MAX_BODY_WORDS - 10} words. Plain text, no markdown, no placeholders like [Name].
 ${leadType === 'author' ? AUTHOR_RULES : BUSINESS_RULES}
 - End with a simple, low-pressure question and sign off as "${brand.senderName}".
-- Do NOT add an address or unsubscribe line: it is appended automatically.`;
+- Do NOT add an address or unsubscribe line: it is appended automatically.${instructionsBlock(brand, 'writer')}`;
 }
 
 function brief(lead: Lead, services: BrandService[]) {

@@ -1,11 +1,19 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { bus } from '../events/bus.js';
-import { BrandNotFound, forgetBrand, parseServices, slugify } from '../lib/brands.js';
+import { BrandNotFound, forgetAllBrands, forgetBrand, getBrand, parseServices, slugify } from '../lib/brands.js';
+import { AGENT_LABELS, instructionsSchema, mergeInstructions, parseInstructions } from '../lib/instructions.js';
+import { analystPrompt } from '../agents/analyst.js';
+import { outreachPrompt } from '../agents/outreach.js';
+import { researcherPrompt } from '../agents/researcher/enrich.js';
+import { finderPrompt } from '../agents/web-hunter.js';
 import { prisma } from '../lib/db.js';
 import { errorMessage } from '../lib/util.js';
-import { normalizeWebsite, startStrategy, strategistBusy } from '../agents/strategist.js';
+import { normalizeWebsite, startStrategy, strategistBusy, strategistPrompts } from '../agents/strategist.js';
 import { runManager } from '../orchestrator/run-manager.js';
+import { config } from '../config.js';
+import { DEFAULT_BRAND_ID } from '../lib/brand-context.js';
+import { whatsappConfigured } from '../lib/whatsapp.js';
 
 const COLORS = ['emerald', 'sky', 'violet', 'amber', 'rose', 'teal', 'indigo', 'orange'] as const;
 const ICONS = ['book-open', 'code', 'plane', 'ship', 'briefcase', 'graduation-cap', 'building', 'heart-pulse', 'shopping-bag', 'megaphone', 'folder'] as const;
@@ -15,6 +23,7 @@ const categoryBody = z.object({
   description: z.string().trim().max(200).optional(),
   icon: z.enum(ICONS).optional(),
   color: z.enum(COLORS).optional(),
+  instructions: instructionsSchema.optional(),
 });
 
 const brandCreate = z.object({
@@ -36,6 +45,14 @@ const brandUpdate = z.object({
   services: z.array(z.string().trim().min(2).max(80)).max(12).optional(),
   senderName: z.string().trim().max(80).nullable().optional(),
   address: z.string().trim().max(200).nullable().optional(),
+  logoUrl: z
+    .string()
+    .trim()
+    .max(500)
+    .refine((v) => v === '' || /^https?:\/\/\S+$/i.test(v), 'must be an http(s) link to an image')
+    .nullable()
+    .optional(),
+  instructions: instructionsSchema.optional(),
 });
 
 function fail(reply: FastifyReply, error: unknown) {
@@ -55,12 +72,14 @@ async function uniqueSlug(base: string, taken: (slug: string) => Promise<boolean
 
 /** Every category with its brands and each brand's live numbers, for the switcher and the workspace page. */
 export async function workspaces() {
-  const [categories, leadCounts, qualified, drafts, strategies] = await Promise.all([
+  const [categories, leadCounts, qualified, drafts, strategies, mailboxes, whatsapp] = await Promise.all([
     prisma.category.findMany({ orderBy: [{ position: 'asc' }, { createdAt: 'asc' }], include: { brands: { orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] } } }),
     prisma.lead.groupBy({ by: ['brandId'], _count: { _all: true } }),
     prisma.lead.groupBy({ by: ['brandId'], where: { status: { in: ['QUALIFIED', 'CONTACTED'] } }, _count: { _all: true } }),
     prisma.draft.findMany({ where: { status: 'PENDING_REVIEW' }, select: { lead: { select: { brandId: true } } } }),
     prisma.sourceStrategy.findMany({ select: { id: true, status: true, applied: true, analyzedAt: true } }),
+    prisma.smtpAccount.groupBy({ by: ['brandId'], where: { enabled: true }, _count: { _all: true } }),
+    prisma.whatsAppSettings.findMany(),
   ]);
   const count = (rows: { brandId: string | null; _count: { _all: number } }[], id: string) => rows.find((r) => r.brandId === id)?._count._all ?? 0;
   const pending = new Map<string, number>();
@@ -73,6 +92,7 @@ export async function workspaces() {
       description: c.description,
       icon: c.icon,
       color: c.color,
+      instructions: parseInstructions(c.instructions),
       brands: c.brands.map((b) => {
         const run = runManager.current(b.id);
         const strategy = strategies.find((s) => s.id === b.id);
@@ -88,6 +108,16 @@ export async function workspaces() {
           services: parseServices(b.services),
           senderName: b.senderName,
           address: b.address,
+          logoUrl: b.logoUrl,
+          instructions: parseInstructions(b.instructions),
+          channels: {
+            mailboxes: mailboxes.find((m) => m.brandId === b.id)?._count._all ?? 0,
+            envMailbox: b.id === DEFAULT_BRAND_ID && Boolean(config.SMTP_HOST && config.SMTP_FROM),
+            whatsapp: (() => {
+              const w = whatsapp.find((x) => x.id === b.id);
+              return Boolean(w?.enabled && whatsappConfigured(w));
+            })(),
+          },
           leads: count(leadCounts, b.id),
           qualified: count(qualified, b.id),
           pendingReview: pending.get(b.id) ?? 0,
@@ -101,7 +131,8 @@ export async function workspaces() {
   };
 }
 
-function changed() {
+/** Tells every open dashboard to reload the categories and brands (counts, plans, channels). */
+export function brandsChanged() {
   bus.publish({ kind: 'brands', payload: { at: new Date().toISOString() }, brandId: null });
 }
 
@@ -111,11 +142,11 @@ export async function brandRoutes(app: FastifyInstance) {
   // ---------------------------------------------------------------- categories
   app.post('/api/categories', async (request, reply) => {
     try {
-      const body = categoryBody.parse(request.body ?? {});
+      const { instructions, ...body } = categoryBody.parse(request.body ?? {});
       const slug = await uniqueSlug(body.name, async (s) => (await prisma.category.count({ where: { slug: s } })) > 0);
       const position = await prisma.category.count();
-      const category = await prisma.category.create({ data: { ...body, slug, position } });
-      changed();
+      const category = await prisma.category.create({ data: { ...body, slug, position, instructions: parseInstructions(instructions) } });
+      brandsChanged();
       return category;
     } catch (error) {
       return fail(reply, error);
@@ -124,9 +155,15 @@ export async function brandRoutes(app: FastifyInstance) {
 
   app.patch<{ Params: { id: string } }>('/api/categories/:id', async (request, reply) => {
     try {
-      const body = categoryBody.partial().parse(request.body ?? {});
-      const category = await prisma.category.update({ where: { id: request.params.id }, data: body });
-      changed();
+      const { instructions, ...body } = categoryBody.partial().parse(request.body ?? {});
+      const existing = await prisma.category.findUnique({ where: { id: request.params.id } });
+      if (!existing) return reply.code(404).send({ error: 'Category not found' });
+      const category = await prisma.category.update({
+        where: { id: existing.id },
+        data: { ...body, ...(instructions ? { instructions: mergeInstructions(existing.instructions, instructions) } : {}) },
+      });
+      forgetAllBrands();
+      brandsChanged();
       return category;
     } catch (error) {
       return fail(reply, error);
@@ -137,7 +174,7 @@ export async function brandRoutes(app: FastifyInstance) {
     const brands = await prisma.brand.count({ where: { categoryId: request.params.id } });
     if (brands) return reply.code(409).send({ error: 'Move or delete this category’s brands first' });
     await prisma.category.delete({ where: { id: request.params.id } }).catch(() => undefined);
-    changed();
+    brandsChanged();
     return { ok: true };
   });
 
@@ -155,7 +192,7 @@ export async function brandRoutes(app: FastifyInstance) {
       });
       await bus.event({ brandId: brand.id, agent: 'system', type: 'brand_created', level: 'success', message: `${brand.name} added to ${category.name}` });
       if (body.analyze) await startStrategy(brand.id, websiteUrl);
-      changed();
+      brandsChanged();
       return brand;
     } catch (error) {
       return fail(reply, error);
@@ -168,18 +205,41 @@ export async function brandRoutes(app: FastifyInstance) {
       const existing = await prisma.brand.findUnique({ where: { id: request.params.id } });
       if (!existing) return reply.code(404).send({ error: 'Brand not found' });
       if (body.categoryId && !(await prisma.category.count({ where: { id: body.categoryId } }))) return reply.code(404).send({ error: 'Category not found' });
-      const { services, websiteUrl, ...rest } = body;
+      const { services, websiteUrl, logoUrl, instructions, ...rest } = body;
       const brand = await prisma.brand.update({
         where: { id: existing.id },
         data: {
           ...rest,
           ...(websiteUrl ? { websiteUrl: normalizeWebsite(websiteUrl) } : {}),
+          ...(logoUrl !== undefined ? { logoUrl: logoUrl || null } : {}),
+          ...(instructions ? { instructions: mergeInstructions(existing.instructions, instructions) } : {}),
           ...(services ? { services: parseServices(services) as unknown as object[] } : {}),
         },
       });
       forgetBrand(brand.id);
-      changed();
+      brandsChanged();
       return brand;
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  /** Every agent's system prompt for this brand, exactly as the model gets it, with the team's instructions in place. */
+  app.get<{ Params: { id: string } }>('/api/brands/:id/prompts', async (request, reply) => {
+    try {
+      forgetBrand(request.params.id);
+      const brand = await getBrand(request.params.id);
+      const leadType = brand.engine === 'papers' ? 'author' : 'business';
+      const strategist = strategistPrompts(brand);
+      return {
+        brand: { id: brand.id, name: brand.name, engine: brand.engine },
+        agents: [
+          { key: 'strategist', label: AGENT_LABELS.strategist, prompt: `${strategist.profile}\n\n--- then, to plan where the leads are ---\n\n${strategist.plan}` },
+          { key: 'finder', label: AGENT_LABELS.finder, prompt: brand.engine === 'web' ? finderPrompt(brand) : researcherPrompt(brand) },
+          { key: 'analyst', label: AGENT_LABELS.analyst, prompt: analystPrompt(brand, leadType) },
+          { key: 'writer', label: AGENT_LABELS.writer, prompt: outreachPrompt(brand, leadType) },
+        ],
+      };
     } catch (error) {
       return fail(reply, error);
     }
@@ -193,7 +253,7 @@ export async function brandRoutes(app: FastifyInstance) {
     // Its runs, leads (with their drafts) and events go with it.
     await prisma.$transaction([prisma.sourceStrategy.deleteMany({ where: { id } }), prisma.brand.delete({ where: { id } })]).catch(() => undefined);
     forgetBrand(id);
-    changed();
+    brandsChanged();
     return { ok: true };
   });
 }

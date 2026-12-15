@@ -211,12 +211,12 @@ export function LoginForm({ className, ...props }: React.ComponentProps<'div'>) 
           </form>
 
           {/* The block's image side: the agent pipeline on a dotted field with a green glow */}
-          <div className="relative hidden overflow-hidden border-l border-border bg-[#0f100f] md:block">
+          <div className="relative hidden overflow-hidden border-l border-border bg-canvas md:block">
             <div
               aria-hidden
-              className="absolute inset-0 opacity-70 [background-image:radial-gradient(#2f312d_1px,transparent_1px)] [background-size:18px_18px] [mask-image:radial-gradient(ellipse_80%_70%_at_50%_40%,black,transparent)]"
+              className="absolute inset-0 opacity-70 [background-image:radial-gradient(rgb(var(--c-slate-300))_1px,transparent_1px)] [background-size:18px_18px] [mask-image:radial-gradient(ellipse_80%_70%_at_50%_40%,black,transparent)]"
             />
-            <div aria-hidden className="absolute -top-24 left-1/2 h-72 w-[130%] -translate-x-1/2 rounded-[50%] bg-[radial-gradient(ellipse,rgba(106,216,108,0.16),transparent_70%)]" />
+            <div aria-hidden className="absolute -top-24 left-1/2 h-72 w-[130%] -translate-x-1/2 rounded-[50%] bg-[radial-gradient(ellipse,hsl(var(--primary)/0.16),transparent_70%)]" />
 
             <div className="relative flex h-full flex-col justify-center px-8 py-10 lg:px-10">
               <p className="text-balance text-[19px] font-medium leading-snug tracking-[-0.015em]">

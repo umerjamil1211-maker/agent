@@ -1,10 +1,12 @@
 import type { SmtpAccount } from '@prisma/client';
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { BrandNotFound, getBrand, resolveBrandId } from '../lib/brands.js';
 import { prisma } from '../lib/db.js';
 import { MAX_SMTP_ACCOUNTS, usageByAccount, verifyAccount } from '../lib/mailer.js';
 import { encryptSecret } from '../lib/secret.js';
 import { errorMessage } from '../lib/util.js';
+import { brandsChanged } from './brands.js';
 
 const accountBody = z.object({
   label: z.string().trim().min(1).max(80),
@@ -19,6 +21,22 @@ const accountBody = z.object({
   enabled: z.boolean().optional(),
 });
 
+
+/** The brand a request is for: ?brandId= or the body's brandId, else the first brand. */
+async function brandOf(request: FastifyRequest): Promise<string> {
+  const query = (request.query ?? {}) as { brandId?: unknown };
+  const body = (request.body ?? {}) as { brandId?: unknown };
+  return resolveBrandId(typeof query.brandId === 'string' ? query.brandId : typeof body.brandId === 'string' ? body.brandId : undefined);
+}
+
+class AccountNotFound extends Error {}
+
+/** The brand an existing account belongs to, or 404. */
+async function accountBrand(id: string): Promise<string> {
+  const account = await prisma.smtpAccount.findUnique({ where: { id }, select: { brandId: true } });
+  if (!account) throw new AccountNotFound('SMTP account not found');
+  return account.brandId;
+}
 
 const updateBody = accountBody.partial().extend({ position: z.number().int().min(0).max(1000).optional() });
 const reorderBody = z.object({ ids: z.array(z.string()).max(MAX_SMTP_ACCOUNTS) });
@@ -50,13 +68,15 @@ function serialize(account: SmtpAccount, sentLast24h: number) {
   };
 }
 
-async function listAccounts() {
-  const [accounts, usage] = await Promise.all([
-    prisma.smtpAccount.findMany({ orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] }),
-    usageByAccount(),
+async function listAccounts(brandId: string) {
+  const [brand, accounts, usage] = await Promise.all([
+    getBrand(brandId),
+    prisma.smtpAccount.findMany({ where: { brandId }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] }),
+    usageByAccount(brandId),
   ]);
   const items = accounts.map((a) => serialize(a, usage.get(a.id) ?? 0));
   return {
+    brand: { id: brand.id, name: brand.name },
     max: MAX_SMTP_ACCOUNTS,
     accounts: items,
     totals: {
@@ -71,22 +91,31 @@ async function listAccounts() {
 
 function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof z.ZodError) return reply.code(400).send({ error: error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') });
+  if (error instanceof BrandNotFound || error instanceof AccountNotFound) return reply.code(404).send({ error: error.message });
   return reply.code(500).send({ error: errorMessage(error) });
 }
 
 const blankToNull = (v: string | null | undefined) => (v && v.trim() ? v.trim() : null);
 
 export async function smtpRoutes(app: FastifyInstance) {
-  app.get('/api/smtp', async () => listAccounts());
+  app.get('/api/smtp', async (request, reply) => {
+    try {
+      return await listAccounts(await brandOf(request));
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
 
   app.post('/api/smtp', async (request, reply) => {
     try {
       const body = accountBody.parse(request.body ?? {});
-      const count = await prisma.smtpAccount.count();
-      if (count >= MAX_SMTP_ACCOUNTS) return reply.code(409).send({ error: `You can save at most ${MAX_SMTP_ACCOUNTS} SMTP accounts` });
-      const last = await prisma.smtpAccount.findFirst({ orderBy: { position: 'desc' }, select: { position: true } });
+      const brandId = await brandOf(request);
+      const count = await prisma.smtpAccount.count({ where: { brandId } });
+      if (count >= MAX_SMTP_ACCOUNTS) return reply.code(409).send({ error: `A brand can have at most ${MAX_SMTP_ACCOUNTS} SMTP accounts` });
+      const last = await prisma.smtpAccount.findFirst({ where: { brandId }, orderBy: { position: 'desc' }, select: { position: true } });
       await prisma.smtpAccount.create({
         data: {
+          brandId,
           label: body.label,
           host: body.host,
           port: body.port,
@@ -100,7 +129,8 @@ export async function smtpRoutes(app: FastifyInstance) {
           position: (last?.position ?? -1) + 1,
         },
       });
-      return await listAccounts();
+      brandsChanged();
+      return await listAccounts(brandId);
     } catch (error) {
       return fail(reply, error);
     }
@@ -110,6 +140,7 @@ export async function smtpRoutes(app: FastifyInstance) {
     try {
       const body = updateBody.parse(request.body ?? {});
       const { password, username, fromName, ...rest } = body;
+      const brandId = await accountBrand(request.params.id);
       await prisma.smtpAccount.update({
         where: { id: request.params.id },
         data: {
@@ -122,7 +153,8 @@ export async function smtpRoutes(app: FastifyInstance) {
           ...(rest.host || rest.port || password || username !== undefined ? { lastError: null, lastErrorAt: null, pausedUntil: null } : {}),
         },
       });
-      return await listAccounts();
+      brandsChanged();
+      return await listAccounts(brandId);
     } catch (error) {
       return fail(reply, error);
     }
@@ -131,8 +163,10 @@ export async function smtpRoutes(app: FastifyInstance) {
   app.post('/api/smtp/reorder', async (request, reply) => {
     try {
       const { ids } = reorderBody.parse(request.body ?? {});
-      await prisma.$transaction(ids.map((id, position) => prisma.smtpAccount.update({ where: { id }, data: { position } })));
-      return await listAccounts();
+      const brandId = await brandOf(request);
+      // Only the brand's own accounts are reordered.
+      await prisma.$transaction(ids.map((id, position) => prisma.smtpAccount.updateMany({ where: { id, brandId }, data: { position } })));
+      return await listAccounts(brandId);
     } catch (error) {
       return fail(reply, error);
     }
@@ -140,8 +174,10 @@ export async function smtpRoutes(app: FastifyInstance) {
 
   app.delete<{ Params: { id: string } }>('/api/smtp/:id', async (request, reply) => {
     try {
+      const brandId = await accountBrand(request.params.id);
       await prisma.smtpAccount.delete({ where: { id: request.params.id } });
-      return await listAccounts();
+      brandsChanged();
+      return await listAccounts(brandId);
     } catch (error) {
       return fail(reply, error);
     }
@@ -149,8 +185,9 @@ export async function smtpRoutes(app: FastifyInstance) {
 
   app.post<{ Params: { id: string } }>('/api/smtp/:id/resume', async (request, reply) => {
     try {
+      const brandId = await accountBrand(request.params.id);
       await prisma.smtpAccount.update({ where: { id: request.params.id }, data: { pausedUntil: null, lastError: null, lastErrorAt: null } });
-      return await listAccounts();
+      return await listAccounts(brandId);
     } catch (error) {
       return fail(reply, error);
     }

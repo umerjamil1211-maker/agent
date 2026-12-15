@@ -72,7 +72,8 @@ function Stat({ label, value, hint, children }: { label: string; value: React.Re
   );
 }
 
-export function WhatsAppSettings() {
+export function WhatsAppSettings({ brandId }: { brandId: string }) {
+  const forBrand = `?brandId=${encodeURIComponent(brandId)}`;
   const [data, setData] = useState<WhatsAppSettingsInfo | null>(null);
   const [form, setForm] = useState<FormState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -82,14 +83,14 @@ export function WhatsAppSettings() {
 
   const load = useCallback(async (resetForm = false) => {
     try {
-      const next = await api<WhatsAppSettingsInfo>('/api/whatsapp');
+      const next = await api<WhatsAppSettingsInfo>(`/api/whatsapp${forBrand}`);
       setData(next);
       setForm((f) => (f && !resetForm ? f : toForm(next)));
       setLoadError(null);
     } catch (error) {
       setLoadError(message(error));
     }
-  }, []);
+  }, [forBrand]);
 
   useEffect(() => {
     void load(true);
@@ -132,7 +133,7 @@ export function WhatsAppSettings() {
   const save = async () => {
     setBusy('save');
     try {
-      const next = await api<WhatsAppSettingsInfo>('/api/whatsapp', {
+      const next = await api<WhatsAppSettingsInfo>(`/api/whatsapp${forBrand}`, {
         method: 'PUT',
         body: JSON.stringify({
           phoneNumberId: form.phoneNumberId.trim(),
@@ -159,7 +160,7 @@ export function WhatsAppSettings() {
   const toggle = async (enabled: boolean) => {
     setBusy('toggle');
     try {
-      const next = await api<WhatsAppSettingsInfo>('/api/whatsapp', { method: 'PUT', body: JSON.stringify({ enabled }) });
+      const next = await api<WhatsAppSettingsInfo>(`/api/whatsapp${forBrand}`, { method: 'PUT', body: JSON.stringify({ enabled }) });
       setData(next);
       toast.success(enabled ? 'WhatsApp is on: approved emails also go out on WhatsApp to authors who agreed' : 'WhatsApp is off');
     } catch (error) {
@@ -172,7 +173,7 @@ export function WhatsAppSettings() {
   const test = async () => {
     setBusy('test');
     try {
-      const result = await api<{ ok: boolean; message: string; settings: WhatsAppSettingsInfo }>('/api/whatsapp/test', { method: 'POST' });
+      const result = await api<{ ok: boolean; message: string; settings: WhatsAppSettingsInfo }>(`/api/whatsapp/test${forBrand}`, { method: 'POST' });
       setData(result.settings);
       setTestResult({ ok: result.ok, message: result.message });
     } catch (error) {
@@ -185,7 +186,7 @@ export function WhatsAppSettings() {
   const sendTest = async () => {
     setBusy('send');
     try {
-      const result = await api<{ ok: boolean; message: string; settings: WhatsAppSettingsInfo }>('/api/whatsapp/test-send', {
+      const result = await api<{ ok: boolean; message: string; settings: WhatsAppSettingsInfo }>(`/api/whatsapp/test-send${forBrand}`, {
         method: 'POST',
         body: JSON.stringify({ to: testNumber }),
       });
@@ -208,10 +209,10 @@ export function WhatsAppSettings() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="max-w-2xl">
-          <h2 className="text-lg font-semibold tracking-[-0.01em]">WhatsApp Business</h2>
+          <h2 className="text-lg font-semibold tracking-[-0.01em]">WhatsApp Business<span className="font-normal text-muted-foreground"> · {s.brand.name}</span></h2>
           <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
-            When this is on, approving a draft sends the email and then a WhatsApp message from your business number. WhatsApp only allows an approved
-            template for the first message, so the text comes from the template you set below, filled with the author&apos;s details.
+            Each brand has its own business number. When this is on, approving one of {s.brand.name}&apos;s drafts sends the email and then a WhatsApp message from this number. WhatsApp only allows an approved
+            template for the first message, so the text comes from the template you set below, filled with the lead&apos;s details.
           </p>
         </div>
         <label className={cn('flex items-center gap-3 rounded-lg border px-3.5 py-2.5', s.ready ? 'border-brand-200 bg-brand-50' : 'border-border bg-card')}>
@@ -227,11 +228,11 @@ export function WhatsAppSettings() {
 
       <Alert variant="warning">
         <ShieldCheck />
-        <AlertTitle>Only authors who agreed get a WhatsApp message</AlertTitle>
+        <AlertTitle>Only people who agreed get a WhatsApp message</AlertTitle>
         <AlertDescription>
-          A number printed on a university page is not permission. WhatsApp requires the person&apos;s opt-in, and messaging people who did not agree gets
-          the business number blocked and banned. A lead qualifies when you mark &ldquo;Agreed to WhatsApp&rdquo; in its details, or when the author replied by
-          email. Everyone else still gets the email only.
+          A number printed on a website is not permission. WhatsApp requires the person&apos;s opt-in, and messaging people who did not agree gets the
+          business number blocked and banned. A lead qualifies when you mark &ldquo;Agreed to WhatsApp&rdquo; in its details, or when they replied by email.
+          Everyone else still gets the email only.
         </AlertDescription>
       </Alert>
 
@@ -366,8 +367,8 @@ export function WhatsAppSettings() {
 
             <div className="rounded-lg bg-muted/40 p-3 text-[12.5px] leading-relaxed text-muted-foreground sm:col-span-2">
               <div className="mb-1 font-medium text-foreground">Example template body (category: Marketing)</div>
-              Dear {'{{1}}'}, I read your recent paper &ldquo;{'{{2}}'}&rdquo; and sent you an email from MacWill Publishers about it. Reply here if WhatsApp is
-              easier for you. Reply STOP to opt out.
+              Dear {'{{1}}'}, I saw &ldquo;{'{{2}}'}&rdquo; and sent you an email from {s.brand.name} about it. Reply here if WhatsApp is easier for
+              you. Reply STOP to opt out.
               <div className="mt-2">
                 Preview with these settings:{' '}
                 <span className="text-foreground">{form.bodyParams.map((k, i) => `{{${i + 1}}} = ${sourceLabel(k)}`).join(', ') || 'no variables'}</span>

@@ -110,6 +110,65 @@ export async function researchBusiness(p: Prospect, ctx: RunContext, worker: str
 }
 
 /**
+ * Hands each spotted business to a researcher: dedupes it (within the run and against the CRM), finds
+ * its website and published contacts, and passes it on only when it has an email or phone.
+ * `prepare` adds what the finder knows beyond the candidate (the LinkedIn agent adds the profile).
+ */
+export function businessPursuer(
+  ctx: RunContext,
+  researchers: WorkerPool,
+  target: LeadTarget,
+  handOff: (p: Prospect) => void,
+  prepare?: (p: Prospect, candidate: WebCandidate) => void,
+) {
+  const seen = new Set<string>();
+  let handed = 0;
+  const leadKey = (c: WebCandidate) => (c.website ? hostname(c.website) : normalizeName(c.company));
+
+  const pursue = async (candidate: WebCandidate) => {
+    const key = leadKey(candidate);
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (!(await target.waitForRoom(ctx.control))) return;
+    const p = prospectFromCandidate(candidate);
+    prepare?.(p, candidate);
+    ctx.stats.discovered += 1;
+    const duplicate = await findDuplicate(p, undefined, ctx.brand.id);
+    if (duplicate) {
+      ctx.stats.duplicates += 1;
+      await ctx.emit('qualifier', 'duplicate_skipped', `Duplicate skipped: ${candidate.person ? `${candidate.person}, ` : ''}${candidate.company} (${duplicate.reason})`, {
+        level: 'warn',
+        leadId: duplicate.lead.id,
+        data: { company: candidate.company, reason: duplicate.reason, stage: 'before-enrichment' },
+      });
+      return;
+    }
+    await researchers.run(candidate.company, `Finding the contacts of ${candidate.company}`, async (worker) => {
+      if (target.reached) return;
+      updateAgent('researcher', { status: 'running', currentTask: `${researchers.active} of ${researchers.size} researchers working · latest: ${candidate.company}` });
+      try {
+        await researchBusiness(p, ctx, worker, candidate);
+      } catch (error) {
+        if (error instanceof StopSignal || isFatalError(error)) throw error;
+        ctx.stats.errors += 1;
+        await ctx.emit('researcher', 'agent_error', `${candidate.company}: ${errorMessage(error)}`, { level: 'error', data: { worker } });
+        return;
+      }
+      if (!p.email && !p.phone) {
+        ctx.stats.noContact += 1;
+        await ctx.emit('researcher', 'no_contact_skipped', `Skipped ${candidate.company}: no published email or phone`, { level: 'warn', data: { worker } });
+        return;
+      }
+      target.start(p.key);
+      handOff(p);
+      handed += 1;
+    });
+  };
+
+  return { pursue, handed: () => handed };
+}
+
+/**
  * Web lead run: Lead scout sub-agents run the planned searches and read each result page with the
  * model; researcher sub-agents find each spotted business's website and contacts in parallel; the
  * analyst, qualifier and outreach agent then work as in every run.
@@ -134,9 +193,7 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
       const scouts = new WorkerPool('scout', Math.max(1, config.SCOUT_CONCURRENCY));
       const ownHost = hostname(ctx.brand.websiteUrl);
       const seenPages = new Set<string>();
-      const seenLeads = new Set<string>();
       const searches = params.queries.flatMap((q) => localizedQueries(q, params.countries));
-      let handed = 0;
       let quiet = true;
 
       await ctx.emit(
@@ -147,47 +204,8 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
       );
       updateAgent('phone', { status: 'idle', currentTask: 'Off for web leads: researchers read each business’s contact page' });
 
-      const leadKey = (c: WebCandidate) => (c.website ? hostname(c.website) : normalizeName(c.company));
-
-      /** One spotted business: dedupe, then a researcher finds its contacts. */
-      const pursue = async (candidate: WebCandidate) => {
-        const key = leadKey(candidate);
-        if (seenLeads.has(key)) return;
-        seenLeads.add(key);
-        if (!(await target.waitForRoom(ctx.control))) return;
-        const p = prospectFromCandidate(candidate);
-        ctx.stats.discovered += 1;
-        const duplicate = await findDuplicate(p, undefined, ctx.brand.id);
-        if (duplicate) {
-          ctx.stats.duplicates += 1;
-          await ctx.emit('qualifier', 'duplicate_skipped', `Duplicate skipped: ${candidate.company} (${duplicate.reason})`, {
-            level: 'warn',
-            leadId: duplicate.lead.id,
-            data: { company: candidate.company, reason: duplicate.reason, stage: 'before-enrichment' },
-          });
-          return;
-        }
-        await researchers.run(candidate.company, `Finding the contacts of ${candidate.company}`, async (worker) => {
-          if (target.reached) return;
-          updateAgent('researcher', { status: 'running', currentTask: `${researchers.active} of ${researchers.size} researchers working · latest: ${candidate.company}` });
-          try {
-            await researchBusiness(p, ctx, worker, candidate);
-          } catch (error) {
-            if (error instanceof StopSignal || isFatalError(error)) throw error;
-            ctx.stats.errors += 1;
-            await ctx.emit('researcher', 'agent_error', `${candidate.company}: ${errorMessage(error)}`, { level: 'error', data: { worker } });
-            return;
-          }
-          if (!p.email && !p.phone) {
-            ctx.stats.noContact += 1;
-            await ctx.emit('researcher', 'no_contact_skipped', `Skipped ${candidate.company}: no published email or phone`, { level: 'warn', data: { worker } });
-            return;
-          }
-          target.start(p.key);
-          handOff(p);
-          handed += 1;
-        });
-      };
+      const pursuer = businessPursuer(ctx, researchers, target, handOff);
+      const pursue = pursuer.pursue;
 
       /** One search: read every result page and hand each business spotted on it to the researchers. */
       const runSearch = async (search: { query: string; country?: string }, page: number, worker: string) => {
@@ -257,7 +275,7 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
       }
       updateAgent('scout', { status: 'waiting', currentTask: 'Done for this run', active: null, queued: [] });
       await researchers.drain();
-      if (handed === 0 && !target.reached) {
+      if (pursuer.handed() === 0 && !target.reached) {
         await ctx.emit(
           'scout',
           'no_results',

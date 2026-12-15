@@ -1,7 +1,12 @@
 import type { Config } from 'tailwindcss';
 import animate from 'tailwindcss-animate';
 
+/** A palette colour from its CSS variable, keeping Tailwind opacity modifiers (bg-brand-50/60). */
+const v = (name: string) => `rgb(var(--c-${name}) / <alpha-value>)`;
+const scale = (name: string, steps: number[]) => Object.fromEntries(steps.map((n) => [n, v(`${name}-${n}`)]));
+
 const config: Config = {
+  darkMode: 'class',
   content: ['./app/**/*.{ts,tsx}', './components/**/*.{ts,tsx}', './lib/**/*.{ts,tsx}'],
   theme: {
     extend: {
@@ -26,28 +31,21 @@ const config: Config = {
           accent: 'hsl(var(--sidebar-accent))',
           border: 'hsl(var(--sidebar-border))',
         },
-        // Dark-theme values (qoder.com palette). The light-theme names stay so components need no rewrite:
-        // "50" shades are dark tints for backgrounds, "700"+ shades are light tones for text on them.
-        canvas: '#1c1c1a',
-        ink: { DEFAULT: '#eeeeeb', soft: '#c2c2bd', muted: '#959590' },
-        line: '#2a2926',
-        brand: {
-          50: '#172a17',
-          100: '#1f381f',
-          200: '#264926',
-          300: '#30582f',
-          400: '#6ad86c',
-          500: '#3d8c66',
-          600: '#5fcd61',
-          700: '#6ad86c',
-          800: '#a0eb9d',
-          900: '#bdf2bb',
-        },
-        red: { 50: '#2a1311', 100: '#341815', 200: '#4d2522', 300: '#7d3a33', 400: '#e5847b', 500: '#db655c', 600: '#e8776e', 700: '#ef9088', 800: '#f4aba4', 900: '#f8c8c3' },
-        amber: { 50: '#271d0b', 100: '#33260e', 200: '#4d3a16', 300: '#8a6422', 400: '#efb041', 500: '#e5a237', 600: '#f0b756', 700: '#f3c46f', 800: '#f5cd84', 900: '#f8dca6', 950: '#1c1404' },
-        sky: { 50: '#0f2029', 100: '#132a36', 200: '#1d3d4e', 500: '#5ab4dc', 700: '#86c9e8' },
-        violet: { 50: '#1e1630', 200: '#382a5a', 500: '#9d7cf0', 700: '#b9a2f5' },
-        slate: { 100: '#232320', 200: '#2f312d', 300: '#484843', 400: '#61615c', 600: '#b0b0aa' },
+        // The palette reads CSS variables (app/globals.css), so light and dark share every class name:
+        // "50" shades are soft tints for backgrounds, "700"+ shades are text tones on them, in both themes.
+        canvas: v('canvas'),
+        ink: { DEFAULT: v('ink'), soft: v('ink-soft'), muted: v('ink-muted') },
+        line: v('line'),
+        brand: scale('brand', [50, 100, 200, 300, 400, 500, 600, 700, 800, 900]),
+        red: scale('red', [50, 100, 200, 300, 400, 500, 600, 700, 800, 900]),
+        amber: scale('amber', [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950]),
+        sky: scale('sky', [50, 100, 200, 500, 700]),
+        violet: scale('violet', [50, 200, 500, 700]),
+        slate: scale('slate', [100, 200, 300, 400, 600]),
+        // Agent identity tones (lib/format.ts)
+        azure: scale('azure', [50, 200, 500, 700]),
+        teal: scale('teal', [50, 200, 500, 700]),
+        coral: scale('coral', [50, 200, 500, 700]),
       },
       borderRadius: {
         lg: 'var(--radius)',
@@ -59,8 +57,8 @@ const config: Config = {
         mono: ['"JetBrains Mono"', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'Consolas', 'monospace'],
       },
       boxShadow: {
-        card: '0 1px 2px rgba(0, 0, 0, 0.35)',
-        pop: '0 16px 40px -12px rgba(0, 0, 0, 0.7), 0 2px 8px rgba(0, 0, 0, 0.4)',
+        card: 'var(--shadow-card)',
+        pop: 'var(--shadow-pop)',
       },
       keyframes: {
         caret: { '0%, 49%': { opacity: '1' }, '50%, 100%': { opacity: '0' } },

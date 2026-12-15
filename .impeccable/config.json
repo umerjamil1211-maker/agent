@@ -7,7 +7,7 @@
         "rule": "overused-font",
         "value": "arial",
         "createdAt": "2026-12-11T16:31:51.249Z",
-        "reason": "Claude: HTML email body; mail clients only render web-safe system fonts, so Arial is the domain-appropriate choice"
+        "reason": "Claude: outreach email HTML in mailer.ts needs an email-safe system font stack (Arial, Helvetica); web fonts do not load reliably in mail clients"
       }
     ]
   }

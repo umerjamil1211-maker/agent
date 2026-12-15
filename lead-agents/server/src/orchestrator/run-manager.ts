@@ -20,6 +20,7 @@ import { webHandlers } from './web.js';
 import { RunControl, StopSignal } from './control.js';
 import { LeadTarget } from './target.js';
 import { linkedinHandlers, liveHandlers } from './live.js';
+import { linkedinWebHandlers } from './linkedin-web.js';
 import { linkedinEnabled } from '../lib/linkedin.js';
 import { runPipeline, type PipelineHandlers } from './pipeline.js';
 import { emptyStats, type Prospect, type RunContext, type SourceRecord } from './types.js';
@@ -209,6 +210,20 @@ class RunManager {
     const maxLeads = Math.max(1, Math.min(100, params.maxLeads ?? 20));
     const researchers = Math.max(1, Math.min(10, params.researchers ?? config.RESEARCH_CONCURRENCY));
 
+    // A service brand's LinkedIn run: decision makers in its customers' niches, planned from its website.
+    if (brand.engine === 'web' && params.source === 'linkedin') {
+      if (mode !== 'LIVE') throw new RunConfigError('The LinkedIn agent needs live mode: it searches real profiles');
+      if (!linkedinEnabled()) throw new RunConfigError('The LinkedIn agent needs web search (SEARCH_PROVIDER with SEARCH_API_KEY, SEARXNG_URL or OPENAI_API_KEY) and LINKEDIN_LOOKUP not false');
+      const normalized = {
+        niches: [...new Set((params.topics ?? []).map((t) => t.trim()).filter((t) => t.length >= 2))].slice(0, 10),
+        countries: normalizeCountryCodes(params.countries?.length ? params.countries : strategy?.countries),
+        maxLeads,
+        researchers,
+      };
+      const runParams = { kind: 'discovery', source: 'linkedin', ...normalized, ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
+      return this.launch(brand, mode, runParams, linkedinWebHandlers(normalized), maxLeads, options);
+    }
+
     if (brand.engine === 'web' || params.source === 'web') {
       if (mode !== 'LIVE') throw new RunConfigError('Web lead hunting needs live mode: it searches the real web with the model');
       if (!searchConfigured()) throw new RunConfigError('Web lead hunting needs web search: set SEARCH_PROVIDER and SEARCH_API_KEY (or SEARXNG_URL) in server/.env');
@@ -321,7 +336,7 @@ class RunManager {
     if (params.source !== 'linkedin') {
       updateAgent('linkedin', {
         status: 'idle',
-        currentTask: brand.engine === 'web' ? 'Off for web lead hunting' : 'Off for this run: pick LinkedIn under “Find authors on” to use it',
+        currentTask: brand.engine === 'web' ? 'Off for this run: pick LinkedIn in Run settings to find decision makers' : 'Off for this run: pick LinkedIn under “Find authors on” to use it',
       });
     }
     this.publishRun(brand.id);
@@ -336,6 +351,8 @@ class RunManager {
         ? `${brand.name}: re-enrich run started for ${String(params.name)} (${mode === 'DEMO' ? 'demo' : 'live'})`
         : params.source === 'web'
           ? `${brand.name}: web lead hunt started · ${queries.length} AI-planned searches · target ${String(params.maxLeads)} leads with an email or phone`
+          : params.source === 'linkedin' && Array.isArray(params.niches)
+          ? `${brand.name}: LinkedIn run started · the LinkedIn agent plans buyer searches from the website${(params.niches as string[]).length ? ` and your niches “${(params.niches as string[]).join('”, “')}”` : ''} · target ${String(params.maxLeads)} leads with an email or phone`
           : params.source === 'linkedin'
           ? `${brand.name}: LinkedIn run started · the LinkedIn agent searches “${(params.topics as string[]).join('”, “')}” · target ${String(params.maxLeads)} qualified leads`
           : mode === 'LIVE'
@@ -529,7 +546,7 @@ class RunManager {
         {
           brandId: old.brandId ?? undefined,
           mode: 'live',
-          topics: params.topics as string[] | undefined,
+          topics: (params.topics ?? params.niches) as string[] | undefined,
           countries: params.countries as string[] | undefined,
           maxLeads: remaining,
           sinceDays: params.sinceDays as number | undefined,

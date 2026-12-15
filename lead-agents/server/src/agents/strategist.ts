@@ -1,11 +1,11 @@
-import { load } from 'cheerio';
-import { zodResponseFormat } from 'openai/helpers/zod';
+import { load, type CheerioAPI } from 'cheerio';
 import { z } from 'zod';
 import { bus } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
 import { fetcher, type FetchedPage } from '../lib/fetcher.js';
 import { logger } from '../lib/logger.js';
-import { llm, localExtras } from '../lib/llm.js';
+import { instructionsBlock, type InstructionSource } from '../lib/instructions.js';
+import { parseStructured } from '../lib/llm.js';
 import { anyCountryName, TARGET_COUNTRY_CODES } from '../lib/regions.js';
 import { forgetBrand, getBrand, parseServices } from '../lib/brands.js';
 import { withBrand } from '../lib/brand-context.js';
@@ -38,11 +38,75 @@ export interface SitePage {
   url: string;
   title: string;
   text: string;
+  /** Images the page marks as its logo, best first (not yet checked to load). */
+  logos?: string[];
+}
+
+const RASTER = /\.(png|jpe?g|webp|gif)$/i;
+
+/**
+ * Candidates for the brand's logo on top of its emails, best first: the schema.org logo, images
+ * marked as the logo in the header, then any image marked as the logo. Mail apps do not show SVG,
+ * so only raster images.
+ */
+export function findLogos($: CheerioAPI, url: string): string[] {
+  const absolute = (src: string | undefined): string | undefined => {
+    if (!src || src.startsWith('data:')) return undefined;
+    try {
+      const resolved = new URL(src.trim(), url);
+      return /^https?:$/.test(resolved.protocol) && RASTER.test(resolved.pathname) ? resolved.toString() : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const found: (string | undefined)[] = [];
+  for (const el of $('script[type="application/ld+json"]').toArray()) {
+    const match = $(el).text().match(/"logo"\s*:\s*(?:\{[^}]*?"url"\s*:\s*)?"([^"]+)"/);
+    found.push(absolute(match?.[1]?.replace(/\\\//g, '/')));
+  }
+  const marked = (scope: string) =>
+    $(`${scope} img`)
+      .toArray()
+      .map((el) => {
+        const img = $(el);
+        const hint = `${img.attr('alt') ?? ''} ${img.attr('class') ?? ''} ${img.attr('id') ?? ''} ${img.attr('src') ?? ''} ${img.parent().attr('class') ?? ''}`;
+        return /logo/i.test(hint) ? absolute(img.attr('src') ?? img.attr('data-src')) : undefined;
+      });
+  found.push(...marked('header, nav, [class*="header"], [id*="header"]'), ...marked('body'));
+  return [...new Set(found.filter((u): u is string => Boolean(u)))].slice(0, 6);
+}
+
+/** The best logo candidate, without checking that it loads. */
+export function findLogo($: CheerioAPI, url: string): string | undefined {
+  return findLogos($, url)[0];
+}
+
+/**
+ * The first candidate that really is a logo-sized image: sites often link a logo that no longer
+ * exists, or mark a 1-pixel spacer as part of the logo.
+ */
+export async function firstWorkingImage(urls: string[], timeoutMs = 8000): Promise<string | undefined> {
+  for (const url of urls) {
+    try {
+      const response = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0 (compatible; LeadAgents logo check)' }, signal: AbortSignal.timeout(timeoutMs) });
+      const type = response.headers.get('content-type') ?? '';
+      if (!response.ok || !/^image\/(png|jpe?g|webp|gif)/i.test(type)) {
+        await response.body?.cancel().catch(() => undefined);
+        continue;
+      }
+      const bytes = (await response.arrayBuffer()).byteLength;
+      if (bytes >= 1000 && bytes <= 2_000_000) return url;
+    } catch {
+      // Unreachable: try the next one.
+    }
+  }
+  return undefined;
 }
 
 /** Visible text of a page (headings, paragraphs, list items), and its same-site links worth reading. */
 export function readSitePage(html: string, url: string): { page: SitePage; links: string[] } {
   const $ = load(html);
+  const logos = findLogos($, url);
   $('script, style, noscript, svg, iframe').remove();
   const title = $('title').first().text().trim() || url;
   const description = $('meta[name="description"]').attr('content')?.trim() ?? '';
@@ -73,7 +137,7 @@ export function readSitePage(html: string, url: string): { page: SitePage; links
     links.set(clean, (links.get(clean) ?? 0) + 1);
   });
   const ordered = [...links.entries()].sort((a, b) => b[1] - a[1]).map(([u]) => u);
-  return { page: { url, title, text: truncate(parts.join('\n'), MAX_CHARS_PER_PAGE) }, links: ordered };
+  return { page: { url, title, text: truncate(parts.join('\n'), MAX_CHARS_PER_PAGE), ...(logos.length ? { logos } : {}) }, links: ordered };
 }
 
 async function getPage(url: string): Promise<FetchedPage> {
@@ -270,19 +334,16 @@ function siteText(pages: SitePage[]): string {
 }
 
 async function ask<T extends z.ZodTypeAny>(schema: T, name: string, system: string, user: string): Promise<z.infer<T>> {
-  const { client, model } = llm();
-  const completion = await client.chat.completions.parse({
-    model,
-    messages: [
-      { role: 'system', content: system },
-      { role: 'user', content: user },
-    ],
-    response_format: zodResponseFormat(schema, name),
-    ...localExtras(),
-  });
-  const parsed = completion.choices[0]?.message.parsed;
-  if (!parsed) throw new Error(completion.choices[0]?.message.refusal ?? 'the model returned no plan');
-  return parsed as z.infer<T>;
+  return parseStructured(schema, name, [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ]);
+}
+
+/** The strategist's system prompts for a brand, as the model gets them: who the client is, then where its leads are. */
+export function strategistPrompts(brand: InstructionSource & { engine: 'papers' | 'web' }): { profile: string; plan: string } {
+  const extra = instructionsBlock(brand, 'strategist');
+  return { profile: PROFILE_PROMPT + extra, plan: (brand.engine === 'papers' ? PAPERS_PROMPT : WEB_PROMPT) + extra };
 }
 
 /**
@@ -294,10 +355,12 @@ export async function planFromSite(
   pages: SitePage[],
   onStep: (message: string) => Promise<void> = async () => undefined,
   forceEngine?: 'papers' | 'web',
+  brand?: InstructionSource,
 ): Promise<StrategyPlan> {
+  const extra = brand ? instructionsBlock(brand, 'strategist') : '';
   const today = new Date().toISOString().slice(0, 10);
   const site = `Today is ${today}: searches must find current news, so use this year, never an earlier one.\nClient website: ${website}\n\n${siteText(pages)}`;
-  const profile = await ask(ProfileSchema, 'client_profile', PROFILE_PROMPT, site);
+  const profile = await ask(ProfileSchema, 'client_profile', PROFILE_PROMPT + extra, site);
   const engine = forceEngine ?? profile.engine;
   await onStep(
     `${profile.businessName || 'The client'} sells ${profile.offerings.slice(0, 3).join(', ') || 'its services'} · customers: ${profile.idealCustomers.slice(0, 2).join('; ') || 'not clear'} · leads come from ${engine === 'papers' ? 'research-paper databases' : 'web searches'}`,
@@ -315,10 +378,10 @@ export async function planFromSite(
     }
   })();
   if (engine === 'papers') {
-    const papers = await ask(PapersPlanSchema, 'papers_plan', PAPERS_PROMPT, brief);
+    const papers = await ask(PapersPlanSchema, 'papers_plan', PAPERS_PROMPT + extra, brief);
     return cleanPlan({ ...profile, engine, ...papers, queries: [] }, ownHost);
   }
-  const web = await ask(WebPlanSchema, 'web_plan', WEB_PROMPT, brief);
+  const web = await ask(WebPlanSchema, 'web_plan', WEB_PROMPT + extra, brief);
   return cleanPlan({ ...profile, engine, topics: [], sources: [], ideas: web.ideas, queries: web.queries }, ownHost);
 }
 
@@ -405,7 +468,7 @@ export async function startStrategy(brandId: string, websiteInput?: string, opti
         await emit(brandId, 'strategy_page_read', `Source strategist read “${truncate(page.title, 70)}”`, 'info', { url: page.url });
       });
       await emit(brandId, 'strategy_thinking', `Source strategist: ${pages.length} page(s) read, the model is working out who buys and where to find them`);
-      const plan = await planFromSite(website, pages, async (message) => void (await emit(brandId, 'strategy_profile', `Source strategist: ${message}`)), engine);
+      const plan = await planFromSite(website, pages, async (message) => void (await emit(brandId, 'strategy_profile', `Source strategist: ${message}`)), engine, brand);
 
       let queries = plan.queries;
       if (plan.engine === 'web' && queries.length) {
@@ -446,6 +509,7 @@ export async function startStrategy(brandId: string, websiteInput?: string, opti
       const current = await prisma.brand.findUnique({ where: { id: brandId } });
       if (current) {
         const services = parseServices(current.services);
+        const logo = current.logoUrl ? undefined : await firstWorkingImage(pages[0]?.logos ?? []);
         await prisma.brand.update({
           where: { id: brandId },
           data: {
@@ -453,6 +517,7 @@ export async function startStrategy(brandId: string, websiteInput?: string, opti
             ...(services.length ? {} : { services: parseServices(plan.offerings) as unknown as object[] }),
             ...(current.description ? {} : { description: truncate(plan.summary, 300) }),
             ...(current.address || !plan.address?.trim() ? {} : { address: truncate(plan.address.trim(), 200) }),
+            ...(logo ? { logoUrl: logo } : {}),
           },
         });
         forgetBrand(brandId);

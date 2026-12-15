@@ -9,6 +9,7 @@ import { agentStates } from '../events/agents.js';
 import { bus, serializeEvent } from '../events/bus.js';
 import { prisma } from '../lib/db.js';
 import { MailerError, mailerConfigured, sendEmail } from '../lib/mailer.js';
+import { llmLoad } from '../lib/llm.js';
 import { DRAFT_LEAD_SELECT, serializeDraft, serializeLead, serializeRun } from '../lib/serialize.js';
 import { DEFAULT_TOPICS } from '../lib/services.js';
 import { errorMessage } from '../lib/util.js';
@@ -101,6 +102,9 @@ async function stats(brandId: string) {
 export async function apiRoutes(app: FastifyInstance) {
   app.get('/api/health', async () => ({ ok: true }));
 
+  /** How busy the model is: calls in flight and waiting, per brand, and broken replies repaired. */
+  app.get('/api/llm', async () => llmLoad());
+
   app.get('/api/state', async (request, reply) => {
     try {
       const brandId = await resolveBrandId(brandQuery.parse(request.query).brandId);
@@ -117,9 +121,10 @@ export async function apiRoutes(app: FastifyInstance) {
         activeRuns: runManager.all(),
         lastRun: lastRun ? serializeRun(lastRun) : null,
         live: readiness,
-        mailer: await mailerConfigured(),
-        whatsapp: await getWhatsAppSettings().then((w) => ({ enabled: w.enabled, ready: w.enabled && whatsappConfigured(w) })),
+        mailer: await mailerConfigured(brandId),
+        whatsapp: await getWhatsAppSettings(brandId).then((w) => ({ enabled: w.enabled, ready: w.enabled && whatsappConfigured(w) })),
         linkedin: { enabled: linkedinEnabled() && !web, job: linkedinJobState() },
+        llm: llmLoad(),
         defaultMode: readiness.ready ? 'live' : 'demo',
         defaults: {
           topics: web ? [] : strategy?.topics.length ? strategy.topics : DEFAULT_TOPICS,
@@ -331,7 +336,8 @@ export async function apiRoutes(app: FastifyInstance) {
       const lead = draft.lead;
       if (lead.status !== 'QUALIFIED') return reply.code(409).send({ error: `Lead is ${lead.status}; only QUALIFIED leads can be emailed` });
       if (!lead.email) return reply.code(409).send({ error: 'Lead has no email' });
-      const flags = checkBrandDraft(await getBrand(await resolveBrandId(lead.brandId)), lead, draft);
+      const brand = await getBrand(await resolveBrandId(lead.brandId));
+      const flags = checkBrandDraft(brand, lead, draft);
       if (flags.length) {
         await prisma.draft.update({ where: { id: draft.id }, data: { flags } });
         await publishDraft(draft.id);
@@ -347,7 +353,7 @@ export async function apiRoutes(app: FastifyInstance) {
         messageId = 'demo-not-sent';
       } else {
         try {
-          const sent = await sendEmail(lead.email, draft.subject, draft.body, draft.id);
+          const sent = await sendEmail(brand, lead.email, draft.subject, draft.body, draft.id);
           messageId = sent.messageId;
           sentWith = sent.accountLabel;
         } catch (error) {

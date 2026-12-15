@@ -1,7 +1,7 @@
-import { zodResponseFormat } from 'openai/helpers/zod';
+import { instructionsBlock } from '../lib/instructions.js';
 import { z } from 'zod';
 import type { BrandInfo } from '../lib/brands.js';
-import { llm, localExtras } from '../lib/llm.js';
+import { parseStructured } from '../lib/llm.js';
 import { NATIVE_ENGLISH_COUNTRIES } from '../lib/services.js';
 import type { Analysis, Prospect, RunContext } from '../orchestrator/types.js';
 
@@ -42,7 +42,7 @@ Evidence rules:
 - Do not invent facts. If something is not in the input, do not claim it.
 
 fitScore (0-100): how likely this lead needs ${brand.name}'s services now. 80+ = clear need with strong evidence; 60-79 = plausible fit; below 60 = weak fit.
-reasoning: 2-4 sentences.`;
+reasoning: 2-4 sentences.${instructionsBlock(brand, 'analyst')}`;
 }
 
 /** Facts computed in code so the model does not have to infer them. */
@@ -90,25 +90,16 @@ function leadInput(p: Prospect) {
 
 /** Agent 2: validate evidence and match the brand's services. */
 export async function analyzeProspect(p: Prospect, ctx: RunContext): Promise<Analysis> {
-  const { client, model } = llm();
   const brand = ctx.brand;
   const allowed = p.sources.map((s) => s.url);
   if (p.paper.doi) allowed.push(`https://doi.org/${p.paper.doi}`);
   const allowedSet = new Set(allowed);
   const leadType = p.leadType ?? 'author';
 
-  const completion = await client.chat.completions.parse({
-    model,
-    messages: [
-      { role: 'system', content: analystPrompt(brand, leadType) },
-      { role: 'user', content: JSON.stringify(leadInput(p), null, 2) },
-    ],
-    response_format: zodResponseFormat(analysisSchema(brand), 'lead_analysis'),
-    ...localExtras(),
-  });
-
-  const parsed = completion.choices[0]?.message.parsed;
-  if (!parsed) throw new Error(completion.choices[0]?.message.refusal ?? 'analyst returned no structured output');
+  const parsed = await parseStructured(analysisSchema(brand), 'lead_analysis', [
+    { role: 'system', content: analystPrompt(brand, leadType) },
+    { role: 'user', content: JSON.stringify(leadInput(p), null, 2) },
+  ]);
 
   // Enforce the citation rule in code: claims citing anything not fetched are dropped.
   const evidence = parsed.evidence.filter((e) => allowedSet.has(e.sourceUrl.trim()));

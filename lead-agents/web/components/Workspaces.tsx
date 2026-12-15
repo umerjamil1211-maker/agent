@@ -1,12 +1,13 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { ArrowRight, ExternalLink, Globe, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowRight, ExternalLink, Globe, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, ScrollText, Sparkles, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
 import { brandColor, CATEGORY_ICONS, categoryIcon, COLOR_KEYS, ENGINE_LABEL } from '@/lib/brands';
 import type { BrandEngine, BrandSummary, CategorySummary, RunInfo, Workspaces as WorkspacesData } from '@/lib/types';
 import { cn } from '@/lib/utils';
+import { AgentInstructionsDialog } from './AgentInstructions';
 import { BrandMark, LiveDot } from './BrandSwitcher';
 import {
   AlertDialog,
@@ -278,7 +279,9 @@ function EditBrandDialog({
   categories: CategorySummary[];
   onSaved: () => void;
 }) {
-  const [form, setForm] = useState({ name: '', websiteUrl: '', categoryId: '', color: 'emerald', engine: 'web' as BrandEngine, senderName: '', address: '' });
+  const [form, setForm] = useState({ name: '', websiteUrl: '', categoryId: '', color: 'emerald', engine: 'web' as BrandEngine, senderName: '', address: '', logoUrl: '' });
+  const [logoBroken, setLogoBroken] = useState(false);
+  useEffect(() => setLogoBroken(false), [form.logoUrl]);
   const [services, setServices] = useState<string[]>([]);
   const [newService, setNewService] = useState('');
   const [busy, setBusy] = useState(false);
@@ -293,6 +296,7 @@ function EditBrandDialog({
       engine: brand.engine,
       senderName: brand.senderName ?? '',
       address: brand.address ?? '',
+      logoUrl: brand.logoUrl ?? '',
     });
     setServices(brand.services.map((s) => s.name));
     setNewService('');
@@ -314,6 +318,7 @@ function EditBrandDialog({
         ...form,
         senderName: form.senderName.trim() || null,
         address: form.address.trim() || null,
+        logoUrl: form.logoUrl.trim(),
         services,
       });
       toast.success(`${form.name} saved`);
@@ -411,7 +416,31 @@ function EditBrandDialog({
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="eb-address">Postal address in the email footer</Label>
-            <Textarea id="eb-address" rows={2} value={form.address} onChange={(e) => set('address', e.target.value)} placeholder="Leave empty to use the server's address" maxLength={200} />
+            <Textarea id="eb-address" rows={2} value={form.address} onChange={(e) => set('address', e.target.value)} placeholder="Required in every outreach email" maxLength={200} />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="eb-logo">Logo on top of its emails</Label>
+            <div className="flex items-center gap-3">
+              <Input
+                id="eb-logo"
+                type="url"
+                value={form.logoUrl}
+                onChange={(e) => set('logoUrl', e.target.value)}
+                placeholder="https://… a PNG, JPG or WebP; empty for no logo"
+                maxLength={500}
+              />
+              {/^https?:\/\//i.test(form.logoUrl.trim()) && (
+                <span className="grid h-9 w-24 shrink-0 place-items-center overflow-hidden rounded-md bg-white px-2 ring-1 ring-inset ring-border">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={form.logoUrl.trim()} alt="" onError={() => setLogoBroken(true)} className={cn('max-h-7 max-w-full object-contain', logoBroken && 'hidden')} />
+                </span>
+              )}
+            </div>
+            <p className={cn('text-xs', logoBroken ? 'text-amber-600 dark:text-amber-400' : 'text-muted-foreground')}>
+              {logoBroken
+                ? 'This image does not load, so emails would show a broken picture. Use another link or leave it empty.'
+                : 'Found on the brand’s website when it is analysed, on a white email background. Mail apps do not show SVG images.'}
+            </p>
           </div>
         </form>
         <DialogFooter>
@@ -429,6 +458,23 @@ function EditBrandDialog({
 
 // ---------------------------------------------------------------- page
 
+/** Where the brand's approved drafts go out from; a brand with no mailbox cannot send yet. */
+function MailboxState({ brand, onClick }: { brand: BrandSummary; onClick: () => void }) {
+  const { mailboxes, envMailbox, whatsapp } = brand.channels;
+  const none = !mailboxes && !envMailbox;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={none ? `Approved drafts stay in the review queue until ${brand.name} has a mailbox` : 'SMTP accounts of this brand'}
+      className={cn('mt-0.5 block text-left hover:underline hover:underline-offset-4', none ? 'font-medium text-amber-600 dark:text-amber-400' : 'text-muted-foreground')}
+    >
+      {none ? 'No mailbox yet' : mailboxes ? `${mailboxes} mailbox${mailboxes === 1 ? '' : 'es'}` : 'Mailbox from .env'}
+      {whatsapp ? ' · WhatsApp' : ''}
+    </button>
+  );
+}
+
 function BrandRow({
   brand,
   run,
@@ -437,11 +483,15 @@ function BrandRow({
   onEdit,
   onAnalyse,
   onDelete,
+  onMailboxes,
+  onInstructions,
 }: {
   brand: BrandSummary;
   run?: RunInfo;
   current: boolean;
   onOpen: () => void;
+  onMailboxes: () => void;
+  onInstructions: () => void;
   onEdit: () => void;
   onAnalyse: () => void;
   onDelete: () => void;
@@ -467,7 +517,10 @@ function BrandRow({
           {host(brand.websiteUrl)} <ExternalLink className="h-3 w-3 shrink-0" />
         </a>
       </div>
-      <div className="hidden w-32 shrink-0 text-xs text-muted-foreground md:block">{ENGINE_LABEL[brand.engine]}</div>
+      <div className="hidden w-32 shrink-0 text-xs text-muted-foreground md:block">
+        {ENGINE_LABEL[brand.engine]}
+        <MailboxState brand={brand} onClick={onMailboxes} />
+      </div>
       <div className="w-36 shrink-0">
         {run ? (
           <span className="inline-flex items-center gap-2 text-xs font-medium text-brand-700">
@@ -497,6 +550,10 @@ function BrandRow({
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={onInstructions}>
+              <ScrollText /> Agent instructions
+              {Object.values(brand.instructions ?? {}).some((t) => t?.trim()) && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-brand-500" aria-label="set" />}
+            </DropdownMenuItem>
             <DropdownMenuItem onSelect={onEdit}>
               <Pencil className="h-4 w-4" /> Edit brand
             </DropdownMenuItem>
@@ -526,7 +583,7 @@ export function Workspaces({
   data: WorkspacesData | null;
   currentBrandId: string | null;
   activeRuns: Record<string, RunInfo>;
-  onOpenBrand: (id: string, view?: 'overview' | 'sources') => void;
+  onOpenBrand: (id: string, view?: 'overview' | 'sources' | 'smtp') => void;
   onChanged: () => Promise<void> | void;
   addBrandOpen: boolean;
   setAddBrandOpen: (open: boolean) => void;
@@ -534,6 +591,7 @@ export function Workspaces({
   const [addIn, setAddIn] = useState<string | undefined>(undefined);
   const [categoryDialog, setCategoryDialog] = useState<{ open: boolean; category: CategorySummary | null }>({ open: false, category: null });
   const [editing, setEditing] = useState<BrandSummary | null>(null);
+  const [instructing, setInstructing] = useState<Parameters<typeof AgentInstructionsDialog>[0]['target']>(null);
   const [deleting, setDeleting] = useState<BrandSummary | null>(null);
   const [deletingCategory, setDeletingCategory] = useState<CategorySummary | null>(null);
 
@@ -631,6 +689,9 @@ export function Workspaces({
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
+                    <DropdownMenuItem onSelect={() => setInstructing({ kind: 'category', category: c })}>
+                      <ScrollText /> Agent instructions
+                    </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => setCategoryDialog({ open: true, category: c })}>
                       <Pencil className="h-4 w-4" /> Edit category
                     </DropdownMenuItem>
@@ -654,6 +715,8 @@ export function Workspaces({
                     onEdit={() => setEditing(b)}
                     onAnalyse={() => void analyse(b)}
                     onDelete={() => setDeleting(b)}
+                    onMailboxes={() => onOpenBrand(b.id, 'smtp')}
+                    onInstructions={() => setInstructing({ kind: 'brand', brand: b, category: c })}
                   />
                 ))}
               </ul>
@@ -684,6 +747,7 @@ export function Workspaces({
         }}
       />
       <CategoryDialog open={categoryDialog.open} onOpenChange={(open) => setCategoryDialog((d) => ({ ...d, open }))} category={categoryDialog.category} onSaved={() => void onChanged()} />
+      <AgentInstructionsDialog open={Boolean(instructing)} onOpenChange={(o) => !o && setInstructing(null)} target={instructing} onSaved={() => void onChanged()} />
       <EditBrandDialog open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)} brand={editing} categories={categories} onSaved={() => void onChanged()} />
 
       <AlertDialog open={Boolean(deleting)} onOpenChange={(o) => !o && setDeleting(null)}>

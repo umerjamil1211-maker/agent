@@ -1,5 +1,6 @@
 import type { Lead, WhatsAppSettings } from '@prisma/client';
 import { prisma } from './db.js';
+import { DEFAULT_BRAND_ID } from './brand-context.js';
 import { decryptSecret } from './secret.js';
 import { errorMessage } from './util.js';
 
@@ -63,8 +64,9 @@ export function waNumber(phone: string | null | undefined): string | null {
   return digits.length >= 8 && digits.length <= 15 ? digits : null;
 }
 
-export async function getWhatsAppSettings(): Promise<WhatsAppSettings> {
-  return prisma.whatsAppSettings.upsert({ where: { id: 'default' }, create: { id: 'default' }, update: {} });
+/** A brand's WhatsApp settings (id = brand id), created switched off on first use. */
+export async function getWhatsAppSettings(brandId: string): Promise<WhatsAppSettings> {
+  return prisma.whatsAppSettings.upsert({ where: { id: brandId }, create: { id: brandId }, update: {} });
 }
 
 /** Everything needed to send is filled in (it may still be switched off). */
@@ -96,8 +98,8 @@ export function whatsappEligibility(lead: LeadForEligibility): Eligibility {
   return { ok: true, reason: null, to };
 }
 
-export async function sentLast24h(): Promise<number> {
-  return prisma.whatsAppMessage.count({ where: { status: 'SENT', createdAt: { gte: new Date(Date.now() - DAY_MS) } } });
+export async function sentLast24h(brandId: string): Promise<number> {
+  return prisma.whatsAppMessage.count({ where: { brandId, status: 'SENT', createdAt: { gte: new Date(Date.now() - DAY_MS) } } });
 }
 
 interface GraphError {
@@ -226,27 +228,28 @@ export type WhatsAppOutcome = { status: 'sent'; to: string; waMessageId: string 
  * already gone out, so a WhatsApp problem is reported rather than undoing the approval.
  */
 export async function sendLeadWhatsApp(lead: Lead, draftId?: string): Promise<WhatsAppOutcome> {
-  const settings = await getWhatsAppSettings();
+  const brandId = lead.brandId ?? DEFAULT_BRAND_ID;
+  const settings = await getWhatsAppSettings(brandId);
   if (!settings.enabled) return { status: 'skipped', reason: 'WhatsApp is switched off' };
   if (!whatsappConfigured(settings)) return { status: 'skipped', reason: 'WhatsApp is not fully set up' };
   const eligibility = whatsappEligibility(lead);
   if (!eligibility.ok || !eligibility.to) return { status: 'skipped', reason: eligibility.reason ?? 'Not eligible' };
-  if ((await sentLast24h()) >= settings.dailyLimit) return { status: 'skipped', reason: `Daily WhatsApp limit of ${settings.dailyLimit} reached` };
+  if ((await sentLast24h(brandId)) >= settings.dailyLimit) return { status: 'skipped', reason: `Daily WhatsApp limit of ${settings.dailyLimit} reached` };
 
   try {
     const sent = await sendTemplate(settings, eligibility.to, templateParams(settings, lead));
     const now = new Date();
     await prisma.$transaction([
-      prisma.whatsAppMessage.create({ data: { leadId: lead.id, draftId, to: sent.to, template: settings.templateName!, waMessageId: sent.waMessageId, status: 'SENT' } }),
+      prisma.whatsAppMessage.create({ data: { brandId, leadId: lead.id, draftId, to: sent.to, template: settings.templateName!, waMessageId: sent.waMessageId, status: 'SENT' } }),
       prisma.lead.update({ where: { id: lead.id }, data: { whatsappSentAt: now } }),
-      prisma.whatsAppSettings.update({ where: { id: 'default' }, data: { lastError: null, lastErrorAt: null } }),
+      prisma.whatsAppSettings.update({ where: { id: brandId }, data: { lastError: null, lastErrorAt: null } }),
     ]);
     return { status: 'sent', to: sent.to, waMessageId: sent.waMessageId };
   } catch (error) {
     const reason = errorMessage(error).slice(0, 500);
     await prisma.$transaction([
-      prisma.whatsAppMessage.create({ data: { leadId: lead.id, draftId, to: eligibility.to, template: settings.templateName ?? '', status: 'FAILED', error: reason } }),
-      prisma.whatsAppSettings.update({ where: { id: 'default' }, data: { lastError: reason, lastErrorAt: new Date() } }),
+      prisma.whatsAppMessage.create({ data: { brandId, leadId: lead.id, draftId, to: eligibility.to, template: settings.templateName ?? '', status: 'FAILED', error: reason } }),
+      prisma.whatsAppSettings.update({ where: { id: brandId }, data: { lastError: reason, lastErrorAt: new Date() } }),
     ]);
     return { status: 'failed', reason };
   }

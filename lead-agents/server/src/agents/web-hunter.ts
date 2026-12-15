@@ -1,10 +1,10 @@
-import { zodResponseFormat } from 'openai/helpers/zod';
+import { instructionsBlock } from '../lib/instructions.js';
 import { z } from 'zod';
 import { baseDomain, normalizePhone, verifyMx } from '../lib/contact.js';
 import type { BrandInfo } from '../lib/brands.js';
 import { extractContacts, type PageExtraction } from '../lib/extract.js';
 import { fetcher, isBlockedHost } from '../lib/fetcher.js';
-import { llm, localExtras } from '../lib/llm.js';
+import { parseStructured } from '../lib/llm.js';
 import { anyCountryName } from '../lib/regions.js';
 import { searchWeb, type SearchResult } from '../lib/search.js';
 import { truncate } from '../lib/util.js';
@@ -105,7 +105,7 @@ const CandidateSchema = z.object({
   ),
 });
 
-function brandBrief(brand: BrandInfo): string {
+export function brandBrief(brand: BrandInfo): string {
   return [
     `Client: ${brand.name} (${brand.websiteUrl})`,
     brand.summary ? `What it does: ${brand.summary}` : '',
@@ -131,22 +131,19 @@ Rules:
 - Skip signals the page dates more than a year before today: old news is no reason to contact anyone now.
 - If nobody on the page is a plausible customer, return an empty list.`;
 
+/** The lead finder's system prompt for one brand. */
+export function finderPrompt(brand: BrandInfo): string {
+  return `${EXTRACT_PROMPT}\n\n${brandBrief(brand)}${instructionsBlock(brand, 'finder')}`;
+}
+
 /** Ask the model which organisations on a page could buy from the brand. Contacts are checked against the page. */
 export async function spotCandidates(page: WebPage, brand: BrandInfo): Promise<WebCandidate[]> {
-  const { client, model } = llm();
   const links = page.outbound.map((l) => `- ${l.text || '(link)'} -> ${l.href}`).join('\n');
-  const completion = await client.chat.completions.parse({
-    model,
-    messages: [
-      { role: 'system', content: `${EXTRACT_PROMPT}\n\n${brandBrief(brand)}` },
+  const parsed = await parseStructured(CandidateSchema, 'page_leads', [
+      { role: 'system', content: finderPrompt(brand) },
       { role: 'user', content: `Today is ${new Date().toISOString().slice(0, 10)}.
 Page: ${page.title}\nURL: ${page.url}\n\n${truncate(page.text, 6000)}${links ? `\n\nLinks to other sites on this page:\n${truncate(links, 2500)}` : ''}` },
-    ],
-    response_format: zodResponseFormat(CandidateSchema, 'page_leads'),
-    ...localExtras(),
-  });
-  const parsed = completion.choices[0]?.message.parsed;
-  if (!parsed) return [];
+  ]);
   return cleanCandidates(parsed.leads, page, brand);
 }
 

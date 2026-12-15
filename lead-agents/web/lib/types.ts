@@ -231,6 +231,7 @@ export interface ServerState {
   mailer: boolean;
   whatsapp?: { enabled: boolean; ready: boolean };
   linkedin?: { enabled: boolean; job: LinkedInJob };
+  llm?: LlmLoad;
   defaultMode: 'live' | 'demo';
   defaults: { topics: string[]; queries?: string[]; selectedCountries?: string[]; sources?: string[]; strategyApplied?: boolean; countries?: { code: string; name: string }[]; maxLeads: number; sinceDays: number; fitThreshold: number; team?: { scouts?: number; researchers: number; phoneHunters: number; analysts: number; writers: number } };
   services: Record<string, string>;
@@ -253,6 +254,7 @@ export interface WhatsAppEligibility {
 export type WhatsAppOutcome = { status: 'sent'; to: string; waMessageId: string } | { status: 'skipped'; reason: string } | { status: 'failed'; reason: string };
 
 export interface WhatsAppSettingsInfo {
+  brand: { id: string; name: string };
   enabled: boolean;
   configured: boolean;
   ready: boolean;
@@ -297,6 +299,7 @@ export interface SmtpAccount {
 }
 
 export interface SmtpList {
+  brand?: { id: string; name: string };
   max: number;
   accounts: SmtpAccount[];
   totals: { accounts: number; ready: number; sentLast24h: number; capacity: number; remaining: number };
@@ -370,6 +373,10 @@ export interface BrandSummary {
   services: { key: string; name: string }[];
   senderName: string | null;
   address: string | null;
+  logoUrl: string | null;
+  /** Where its approved drafts can go out: its own mailboxes (or the .env one for MacWill), its WhatsApp number. */
+  channels: { mailboxes: number; envMailbox: boolean; whatsapp: boolean };
+  instructions: Instructions;
   leads: number;
   qualified: number;
   pendingReview: number;
@@ -384,9 +391,31 @@ export interface CategorySummary {
   description: string | null;
   icon: string;
   color: string;
+  instructions: Instructions;
   brands: BrandSummary[];
 }
 
 export interface Workspaces {
   categories: CategorySummary[];
+}
+
+/** How busy the model is across every brand's run. */
+export interface LlmLoad {
+  limit: number;
+  active: number;
+  waiting: number;
+  byBrand: Record<string, { active: number; waiting: number }>;
+  structured: number;
+  repaired: number;
+  failed: number;
+}
+
+/** The team's instructions for the agents' system prompts, per agent ("all" goes to every one). */
+export type InstructionKey = 'all' | 'strategist' | 'finder' | 'analyst' | 'writer';
+export type Instructions = Partial<Record<InstructionKey, string>>;
+
+/** Every agent's system prompt for one brand, as the model gets it. */
+export interface AgentPrompts {
+  brand: { id: string; name: string; engine: BrandEngine };
+  agents: { key: Exclude<InstructionKey, 'all'>; label: string; prompt: string }[];
 }

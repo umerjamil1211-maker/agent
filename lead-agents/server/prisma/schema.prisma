@@ -59,6 +59,8 @@ model Category {
   /// lucide icon key the dashboard shows
   icon        String   @default("folder")
   color       String   @default("emerald")
+  /// Instructions for the agents of every brand in it: {all, strategist, finder, analyst, writer}
+  instructions Json    @default("{}")
   position    Int      @default(0)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -86,12 +88,18 @@ model Brand {
   senderName  String?
   /// Postal address printed in the email footer (falls back to the server's address)
   address     String?
+  /// Logo at the top of the brand's outreach emails (the MacWill brand falls back to EMAIL_LOGO_URL)
+  logoUrl     String?
+  /// Instructions for this brand's agents, after its category's: {all, strategist, finder, analyst, writer}
+  instructions Json    @default("{}")
   position    Int      @default(0)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   runs        Run[]
   leads       Lead[]
   events      AgentEvent[]
+  smtpAccounts SmtpAccount[]
+  whatsapp    WhatsAppSettings?
 
   @@index([categoryId])
   @@map("brands")
@@ -274,6 +282,8 @@ model Suppression {
 // the next one when an account reaches its daily limit or its server reports a quota error.
 model SmtpAccount {
   id            String      @id @default(cuid())
+  brandId       String
+  brand         Brand       @relation(fields: [brandId], references: [id], onDelete: Cascade)
   label         String
   host          String
   port          Int         @default(587)
@@ -294,6 +304,7 @@ model SmtpAccount {
   sends         EmailSend[]
 
   @@index([position])
+  @@index([brandId, position])
   @@map("smtp_accounts")
 }
 
@@ -355,8 +366,10 @@ model Session {
 
 // WhatsApp Business (Meta Cloud API). One row, id "default". Business-initiated messages must use a
 // template approved in WhatsApp Manager, and go only to authors who opted in or replied.
+/// WhatsApp Business settings of one brand (id = brand id).
 model WhatsAppSettings {
-  id                String    @id @default("default")
+  id                String    @id
+  brand             Brand     @relation(fields: [id], references: [id], onDelete: Cascade)
   enabled           Boolean   @default(false)
   phoneNumberId     String?
   businessAccountId String?
@@ -378,6 +391,7 @@ model WhatsAppSettings {
 
 model WhatsAppMessage {
   id          String   @id @default(cuid())
+  brandId     String?
   leadId      String?
   lead        Lead?    @relation(fields: [leadId], references: [id], onDelete: SetNull)
   draftId     String?
@@ -390,6 +404,7 @@ model WhatsAppMessage {
 
   @@index([createdAt])
   @@index([leadId])
+  @@index([brandId, createdAt])
   @@map("whatsapp_messages")
 }
 

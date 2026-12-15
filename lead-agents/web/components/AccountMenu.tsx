@@ -13,7 +13,7 @@ function initials(user: SessionUser) {
 }
 
 /** The signed-in account, with sign out. */
-export function AccountMenu() {
+ export function AccountMenu() {
   const [user, setUser] = useState<SessionUser | null>(null);
   const [signingOut, setSigningOut] = useState(false);
 
@@ -55,4 +55,4 @@ export function AccountMenu() {
       </DropdownMenuContent>
     </DropdownMenu>
   );
-}
+ }

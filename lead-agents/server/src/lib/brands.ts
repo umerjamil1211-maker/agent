@@ -1,6 +1,8 @@
 import type { Brand, Category } from '@prisma/client';
 import { prisma } from './db.js';
+import { config } from '../config.js';
 import { DEFAULT_BRAND_ID } from './brand-context.js';
+import { parseInstructions, type Instructions } from './instructions.js';
 
 export interface BrandService {
   key: string;
@@ -20,6 +22,10 @@ export interface BrandInfo {
   services: BrandService[];
   senderName: string;
   address: string | null;
+  /** Logo on top of the brand's emails, or null for none. */
+  logoUrl: string | null;
+  /** What the team wrote for the agents' system prompts, the category's and the brand's own. */
+  instructions: { category: Instructions; brand: Instructions };
   /** From the Source strategist's reading of the website, when it ran. */
   summary: string | null;
   idealCustomers: string[];
@@ -67,6 +73,11 @@ export function forgetBrand(id: string): void {
   cache.delete(id);
 }
 
+/** After a category changes: every brand reads it again. */
+export function forgetAllBrands(): void {
+  cache.clear();
+}
+
 function toInfo(brand: Brand & { category: Category }, profile: Record<string, unknown> | null): BrandInfo {
   const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
   const services = parseServices(brand.services);
@@ -80,6 +91,8 @@ function toInfo(brand: Brand & { category: Category }, profile: Record<string, u
     services: services.length ? services : [FALLBACK_SERVICE],
     senderName: brand.senderName?.trim() || `The ${brand.name} team`,
     address: brand.address?.trim() || null,
+    logoUrl: brand.logoUrl?.trim() || (brand.id === DEFAULT_BRAND_ID ? config.EMAIL_LOGO_URL || null : null),
+    instructions: { category: parseInstructions(brand.category.instructions), brand: parseInstructions(brand.instructions) },
     summary: typeof profile?.summary === 'string' ? profile.summary : brand.description,
     idealCustomers: list(profile?.idealCustomers),
     buyingSignals: list(profile?.buyingSignals),

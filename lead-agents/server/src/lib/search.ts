@@ -129,10 +129,11 @@ export async function searchWeb(query: string, options: { domain?: string; max?:
 /**
  * Search the search engine's index of public LinkedIn profiles. Only the result URL, title and
  * snippet the search provider returns are used: linkedin.com itself is never fetched (its terms
- * forbid automated access, and the fetcher blocks the host).
+ * forbid automated access, and the fetcher blocks the host). `page` reads further results (Serper, SearXNG).
  */
-export async function searchLinkedInIndex(query: string, max = 6): Promise<SearchResult[]> {
+export async function searchLinkedInIndex(query: string, max = 6, page = 1): Promise<SearchResult[]> {
   let results: SearchResult[];
+  page = Math.max(1, page);
   if (config.SEARCH_PROVIDER === 'openai') {
     results = await searchOpenAI(
       query,
@@ -141,7 +142,7 @@ export async function searchLinkedInIndex(query: string, max = 6): Promise<Searc
       'You run a web search for public LinkedIn profile pages (linkedin.com/in/...) and list each result, one per line, as "- <page title>: <headline, current position and location as the search result shows them>" with a citation for each. Copy what the result shows; never add details of your own.',
     );
   } else if (config.SEARCH_PROVIDER === 'searxng') {
-    results = (await searchSearxng(`${query} site:linkedin.com/in`, max)).filter((r) => /linkedin\.com\/in\//.test(r.url));
+    results = (await searchSearxng(`${query} site:linkedin.com/in`, max, page)).filter((r) => /linkedin\.com\/in\//.test(r.url));
   } else if (!config.SEARCH_API_KEY) {
     throw new Error('web search is not configured (set SEARCH_API_KEY)');
   } else if (config.SEARCH_PROVIDER === 'tavily') {
@@ -158,7 +159,7 @@ export async function searchLinkedInIndex(query: string, max = 6): Promise<Searc
     const response = await fetch('https://google.serper.dev/search', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': config.SEARCH_API_KEY! },
-      body: JSON.stringify({ q: `${query} site:linkedin.com/in`, num: max }),
+      body: JSON.stringify({ q: `${query} site:linkedin.com/in`, num: max, ...(page > 1 ? { page } : {}) }),
       signal: AbortSignal.timeout(20_000),
     });
     if (!response.ok) throw new Error(`Serper search failed: HTTP ${response.status}`);

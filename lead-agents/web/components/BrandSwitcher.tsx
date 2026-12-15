@@ -1,8 +1,10 @@
 'use client';
 
 import { Check, ChevronsUpDown, LayoutGrid, Plus } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { api } from '@/lib/api';
 import { brandColor, categoryIcon, ENGINE_LABEL } from '@/lib/brands';
-import type { BrandSummary, CategorySummary, RunInfo } from '@/lib/types';
+import type { BrandSummary, CategorySummary, LlmLoad, RunInfo } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from './ui/dropdown-menu';
 
@@ -106,6 +108,7 @@ export function BrandSwitcher({ categories, brand, category, activeRuns, onSelec
 /** Brands whose agents work right now, in any category: one click opens that brand. */
 export function RunningBrands({ brands, activeRuns, currentId, onSelect }: { brands: BrandSummary[]; activeRuns: Record<string, RunInfo>; currentId: string | null; onSelect: (id: string) => void }) {
   const running = brands.filter((b) => activeRuns[b.id]);
+  const load = useModelLoad(running.length > 0);
   if (!running.length) return null;
   return (
     <div className="px-3 pb-2">
@@ -122,7 +125,7 @@ export function RunningBrands({ brands, activeRuns, currentId, onSelect }: { bra
                 onClick={() => onSelect(b.id)}
                 className={cn(
                   'flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-left text-[12.5px] transition-colors',
-                  b.id === currentId ? 'bg-sidebar-accent text-white' : 'text-sidebar-muted hover:bg-sidebar-accent/60 hover:text-sidebar-foreground',
+                  b.id === currentId ? 'bg-sidebar-accent text-sidebar-foreground' : 'text-sidebar-muted hover:bg-sidebar-accent/60 hover:text-sidebar-foreground',
                 )}
               >
                 <LiveDot paused={run.status === 'PAUSED' || run.paused} />
@@ -133,6 +136,47 @@ export function RunningBrands({ brands, activeRuns, currentId, onSelect }: { bra
           );
         })}
       </ul>
+      {load && <ModelLoad load={load} />}
+    </div>
+  );
+}
+
+/** The model's load, polled while any brand runs. */
+function useModelLoad(active: boolean): LlmLoad | null {
+  const [load, setLoad] = useState<LlmLoad | null>(null);
+  useEffect(() => {
+    if (!active) {
+      setLoad(null);
+      return;
+    }
+    let alive = true;
+    const read = () => api<LlmLoad>('/api/llm').then((l) => alive && setLoad(l)).catch(() => undefined);
+    void read();
+    const t = setInterval(read, 4000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [active]);
+  return load;
+}
+
+/**
+ * One line under the running brands: how many model calls are answering and how many wait their
+ * turn. Every brand shares the model, so a long line explains a slow run.
+ */
+function ModelLoad({ load }: { load: LlmLoad }) {
+  const busy = load.waiting > load.limit;
+  const title = [
+    `The model answers ${load.limit} calls at a time; brands take turns.`,
+    load.repaired || load.failed ? `Broken replies: ${load.repaired} repaired, ${load.failed} given up.` : null,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return (
+    <div className="mt-1.5 px-3 text-[11px] tabular-nums text-sidebar-muted" title={title}>
+      Model {load.active}/{load.limit} busy
+      {load.waiting ? <span className={busy ? 'text-amber-300' : undefined}> · {load.waiting} waiting</span> : null}
     </div>
   );
 }

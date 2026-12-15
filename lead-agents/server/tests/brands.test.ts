@@ -182,3 +182,40 @@ describe('freshYears', () => {
     expect(freshYears('ISO 9001-2015 firms', now)).toBe('ISO 9001-2015 firms');
   });
 });
+
+describe('agent instructions', () => {
+  it('cleans stored instructions and merges an edit', async () => {
+    const { mergeInstructions, parseInstructions } = await import('../src/lib/instructions.js');
+    expect(parseInstructions({ all: '  Be brief.  ', writer: '', bogus: 'x', analyst: 5 })).toEqual({ all: 'Be brief.' });
+    expect(mergeInstructions({ all: 'A', writer: 'W' }, { writer: '', analyst: 'N' })).toEqual({ all: 'A', analyst: 'N' });
+  });
+
+  it('puts category then brand instructions for one agent into its prompt, and nothing when none', async () => {
+    const { instructionsBlock } = await import('../src/lib/instructions.js');
+    const brand = {
+      name: 'Digital Gravity',
+      categoryName: 'IT',
+      instructions: { category: { all: 'Write in British English.', analyst: 'Score agencies low.' }, brand: { writer: 'Mention the free audit.' } },
+    };
+    const writer = instructionsBlock(brand, 'writer');
+    expect(writer).toContain('For every IT brand:\nWrite in British English.');
+    expect(writer).toContain('For Digital Gravity:\nMention the free audit.');
+    expect(writer).not.toContain('Score agencies low.');
+    expect(writer.indexOf('British English')).toBeLessThan(writer.indexOf('free audit'));
+    expect(instructionsBlock({ ...brand, instructions: { category: {}, brand: {} } }, 'finder')).toBe('');
+  });
+
+  it('reaches the analyst and email writer prompts', async () => {
+    const { analystPrompt } = await import('../src/agents/analyst.js');
+    const { outreachPrompt } = await import('../src/agents/outreach.js');
+    const brand = {
+      id: 'b1', name: 'Acme', websiteUrl: 'https://acme.com', categoryId: 'c', categoryName: 'IT', engine: 'web' as const,
+      services: [{ key: 'web', name: 'Websites' }], senderName: 'The Acme team', address: null, logoUrl: null, summary: null,
+      idealCustomers: [], buyingSignals: [],
+      instructions: { category: {}, brand: { analyst: 'Hotels score higher.', writer: 'Keep it under 80 words.' } },
+    };
+    expect(analystPrompt(brand, 'business')).toContain('Hotels score higher.');
+    expect(analystPrompt(brand, 'business')).not.toContain('under 80 words');
+    expect(outreachPrompt(brand, 'business')).toContain('Keep it under 80 words.');
+  });
+});

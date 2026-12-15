@@ -24,6 +24,7 @@ export async function findDuplicate(p: Prospect, excludeId?: string, brandId: st
   const checks: { where: Prisma.LeadWhereInput; reason: string }[] = [];
   if (p.email) checks.push({ where: { email: p.email.value.toLowerCase() }, reason: `same email ${p.email.value}` });
   if (p.phone) checks.push({ where: { phone: p.phone.value }, reason: `same phone ${p.phone.value}` });
+  if (p.linkedin?.url) checks.push({ where: { linkedinUrl: p.linkedin.url }, reason: 'same LinkedIn profile' });
   if (p.author.orcid) checks.push({ where: { orcid: p.author.orcid }, reason: `same ORCID ${p.author.orcid}` });
   if (p.author.openalexId) checks.push({ where: { openalexId: p.author.openalexId }, reason: `same OpenAlex author ${p.author.openalexId}` });
   const doi = normalizeDoi(p.paper.doi);

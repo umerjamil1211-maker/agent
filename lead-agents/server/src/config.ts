@@ -32,6 +32,9 @@ const schema = z.object({
   OPENAI_BASE_URL: optionalString,
   // Key for that server (llama-server --api-key). OPENAI_API_KEY is never sent to a non-OpenAI server.
   LOCAL_LLM_API_KEY: optionalString,
+  // Model calls in flight at once across every brand's run (more wait in a fair queue).
+  // Empty: 3 for a local model, 8 for OpenAI.
+  LLM_CONCURRENCY: z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().int().min(1).max(32).optional()),
 
   // openai = OpenAI's built-in web search (uses OPENAI_API_KEY / OPENAI_MODEL, no extra key; not with OPENAI_BASE_URL).
   // searxng = your own free SearXNG instance at SEARXNG_URL (no key, no cost).

@@ -92,7 +92,8 @@ function Stat({ label, value, hint, children }: { label: string; value: string; 
   );
 }
 
-export function SmtpSettings() {
+export function SmtpSettings({ brandId }: { brandId: string }) {
+  const forBrand = `?brandId=${encodeURIComponent(brandId)}`;
   const [data, setData] = useState<SmtpList | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [editing, setEditing] = useState<SmtpAccount | 'new' | null>(null);
@@ -103,12 +104,12 @@ export function SmtpSettings() {
 
   const load = useCallback(async () => {
     try {
-      setData(await api<SmtpList>('/api/smtp'));
+      setData(await api<SmtpList>(`/api/smtp${forBrand}`));
       setLoadError(null);
     } catch (error) {
       setLoadError(message(error));
     }
-  }, []);
+  }, [forBrand]);
 
   useEffect(() => {
     void load();
@@ -148,7 +149,7 @@ export function SmtpSettings() {
     setSaving(true);
     try {
       if (editing === 'new') {
-        await call('/api/smtp', 'POST', payload);
+        await call(`/api/smtp${forBrand}`, 'POST', payload);
         toast.success(`${payload.label} added`);
       } else if (editing) {
         await call(`/api/smtp/${editing.id}`, 'PATCH', payload);
@@ -188,7 +189,7 @@ export function SmtpSettings() {
     if (target < 0 || target >= ids.length) return;
     [ids[index], ids[target]] = [ids[target]!, ids[index]!];
     void withBusy(ids[target]!, async () => {
-      await call('/api/smtp/reorder', 'POST', { ids });
+      await call(`/api/smtp/reorder${forBrand}`, 'POST', { ids });
     });
   };
 
@@ -202,9 +203,9 @@ export function SmtpSettings() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="max-w-2xl">
-          <h2 className="text-lg font-semibold tracking-[-0.01em]">SMTP accounts</h2>
+          <h2 className="text-lg font-semibold tracking-[-0.01em]">SMTP accounts{data?.brand ? <span className="font-normal text-muted-foreground"> · {data.brand.name}</span> : null}</h2>
           <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
-            Approved emails go out from the first account in this list that still has room today. When an account reaches its daily limit, or its server
+            {data?.brand ? `${data.brand.name}'s approved emails go out only from these mailboxes, never from another brand's. ` : ''}Approved emails go out from the first account in this list that still has room today. When an account reaches its daily limit, or its server
             reports a sending limit, it is skipped for 24 hours and the next account takes over. Up to {data?.max ?? 30} accounts.
           </p>
         </div>
@@ -243,8 +244,10 @@ export function SmtpSettings() {
               <Mail className="h-5 w-5" />
             </span>
             <div>
-              <div className="text-sm font-medium">No SMTP accounts yet</div>
-              <p className="mt-1 max-w-sm text-[13px] text-muted-foreground">Add a mailbox to send approved drafts. Add more to spread sending across accounts.</p>
+              <div className="text-sm font-medium">{data.brand ? `${data.brand.name} has no mailbox yet` : 'No SMTP accounts yet'}</div>
+              <p className="mt-1 max-w-sm text-[13px] text-muted-foreground">
+                Add the mailbox this brand sends from. Until then its approved drafts stay in the review queue. Add more to spread sending across accounts.
+              </p>
             </div>
             <Button onClick={openNew}>
               <Plus className="h-4 w-4" /> Add the first account
@@ -412,7 +415,7 @@ export function SmtpSettings() {
             </div>
             <div className="grid gap-1.5">
               <Label htmlFor="smtp-from-name">Sender name</Label>
-              <Input id="smtp-from-name" value={form.fromName} onChange={(e) => set('fromName', e.target.value)} placeholder="MacWill Publishers" />
+              <Input id="smtp-from-name" value={form.fromName} onChange={(e) => set('fromName', e.target.value)} placeholder={data?.brand?.name ?? 'Your brand'} />
             </div>
             <div className="grid gap-1.5">
               <Label htmlFor="smtp-from">Sender email</Label>

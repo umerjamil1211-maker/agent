@@ -1,3 +1,4 @@
+import { instructionsBlock, type InstructionSource } from '../../lib/instructions.js';
 import type { ContactSourceType } from '@prisma/client';
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions';
 import { z } from 'zod';
@@ -768,6 +769,12 @@ export interface EnrichOptions {
   worker?: string;
 }
 
+/** The researcher's system prompt for one brand: its rules, then what the team wrote for the lead finder. */
+export function researcherPrompt(brand: InstructionSource, mode: 'full' | 'contact' | 'phone' = 'full'): string {
+  const base = mode === 'phone' ? PHONE_PROMPT : mode === 'contact' ? CONTACT_PROMPT : SYSTEM_PROMPT;
+  return `${base}${instructionsBlock(brand, 'finder')}`;
+}
+
 /**
  * Agent 1, step B (contact / full mode): find the author's published email and phone.
  * Phone hunter (phone mode): a dedicated, mandatory search for the phone of an author who has an email.
@@ -792,7 +799,7 @@ export async function enrichProspect(p: Prospect, ctx: RunContext, options: Enri
       : { fetchBudget: config.MAX_FETCHES_PER_AUTHOR, extraFetchesWhilePhoneMissing: config.MAX_PHONE_FETCHES }),
     webSearchAvailable: searchConfigured(),
   };
-  const prompt = mode === 'phone' ? PHONE_PROMPT : mode === 'contact' ? CONTACT_PROMPT : SYSTEM_PROMPT;
+  const prompt = researcherPrompt(ctx.brand, mode);
   const ask =
     mode === 'phone'
       ? 'Find this author’s phone number. The search is mandatory; a number that is not published anywhere is an acceptable result.'
