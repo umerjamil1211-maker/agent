@@ -50,20 +50,42 @@ export interface InstructionSource {
   instructions?: { category: Instructions; brand: Instructions };
 }
 
+/** The team's instructions an agent gets, the category's first, then the brand's (which win). */
+export function instructionsFor(brand: InstructionSource, agent: PromptAgent): { category: string[]; brand: string[] } {
+  const pick = (set: Instructions) => [set.all, set[agent]].filter((t): t is string => Boolean(t?.trim()));
+  return { category: pick(brand.instructions?.category ?? {}), brand: pick(brand.instructions?.brand ?? {}) };
+}
+
+/** Every instruction for these agents as one text, or "" when the team wrote none. */
+export function teamRules(brand: InstructionSource, agents: PromptAgent[]): string {
+  const lines: string[] = [];
+  for (const agent of agents) {
+    const set = instructionsFor(brand, agent);
+    for (const t of [...set.category, ...set.brand]) if (!lines.includes(t)) lines.push(t);
+  }
+  return lines.join('\n');
+}
+
 /**
  * The block appended to an agent's system prompt, or "" when nobody wrote instructions for it.
- * Written so a small model reads it as guidance on top of its rules, not as a replacement.
+ * Binding: a small model follows what is written as an order, near the end of the prompt.
  */
 export function instructionsBlock(brand: InstructionSource, agent: PromptAgent): string {
-  const pick = (set: Instructions) => [set.all, set[agent]].filter((t): t is string => Boolean(t?.trim()));
-  const fromCategory = pick(brand.instructions?.category ?? {});
-  const fromBrand = pick(brand.instructions?.brand ?? {});
+  const { category: fromCategory, brand: fromBrand } = instructionsFor(brand, agent);
   if (!fromCategory.length && !fromBrand.length) return '';
   const parts = [
     '',
-    `Instructions from the ${brand.name} team. Follow them. They never override the rules above about using only real facts, sources and contacts; where the brand's instructions and the category's disagree, follow the brand's.`,
+    `=== TEAM INSTRUCTIONS: YOU MUST FOLLOW THESE ===
+The ${brand.name} team wrote these orders for you. Apply every one that concerns your task, every time. Where one disagrees with the guidance above, the team's order wins (who to include or leave out, what to look for, how to write). Only the rules about using real facts, sources and contacts stay above them. Where the brand's orders and the category's disagree, follow the brand's.`,
   ];
   if (fromCategory.length) parts.push(`For every ${brand.categoryName} brand:\n${fromCategory.join('\n')}`);
   if (fromBrand.length) parts.push(`For ${brand.name}:\n${fromBrand.join('\n')}`);
+  parts.push('=== END OF TEAM INSTRUCTIONS ===');
   return parts.join('\n\n');
+}
+
+/** A short reminder for the end of the user message, so the model has the orders fresh when it answers. */
+export function instructionsReminder(brand: InstructionSource, agent: PromptAgent): string {
+  const rules = teamRules(brand, [agent]);
+  return rules ? `\n\nRemember the team's instructions and apply them to this answer:\n${rules}` : '';
 }

@@ -34,7 +34,7 @@ const VIEWS: { key: View; label: string; title: string; hint: string; icon: Luci
   { key: 'review', label: 'Review queue', title: 'Review queue', hint: 'Nothing is sent until you approve it.', icon: Inbox },
   { key: 'activity', label: 'Activity', title: 'Activity', hint: 'Every step the agents take, as it happens.', icon: Activity },
   { key: 'sources', label: 'Lead sources', title: 'Lead sources', hint: 'The AI reads the brand’s website and plans where to find its leads.', icon: Compass },
-  // { key: 'marketing', label: 'Marketing', title: 'AI marketing', hint: 'The AI plans Facebook and Instagram campaigns and posts; nothing runs until you approve it.', icon: Megaphone },
+  { key: 'marketing', label: 'Social & marketing', title: 'Social media and marketing', hint: 'Facebook, Instagram and LinkedIn: the AI writes posts, ads and replies; nothing goes out until you approve it.', icon: Megaphone },
   { key: 'brands', label: 'Categories & brands', title: 'Categories and brands', hint: 'Every line of business and its brands, each with its own agents.', icon: LayoutGrid },
   { key: 'smtp', label: 'SMTP accounts', title: 'Settings', hint: 'Mailboxes used to send approved emails.', icon: Mail },
   { key: 'whatsapp', label: 'WhatsApp', title: 'Settings', hint: 'Your WhatsApp Business number, used alongside approved emails.', icon: MessageCircle },

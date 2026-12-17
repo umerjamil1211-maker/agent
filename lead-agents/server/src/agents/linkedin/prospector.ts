@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { BrandInfo } from '../../lib/brands.js';
-import { instructionsBlock } from '../../lib/instructions.js';
+import { instructionsBlock, instructionsReminder } from '../../lib/instructions.js';
 import { cleanPersonName, countryLabel, locationFromSnippet, normalizeProfileUrl, parseProfileTitle, type LinkedInMatch } from '../../lib/linkedin.js';
 import { parseStructured } from '../../lib/llm.js';
 import { anyCountryName } from '../../lib/regions.js';
@@ -170,7 +170,7 @@ export async function judgeProfiles(profiles: BusinessProfile[], brand: BrandInf
     .join('\n');
   const parsed = await parseStructured(JudgeSchema, 'linkedin_judge', [
     { role: 'system', content: `${JUDGE_PROMPT}\n\n${brandBrief(brand)}${instructionsBlock(brand, 'finder')}` },
-    { role: 'user', content: list },
+    { role: 'user', content: list + instructionsReminder(brand, 'finder') },
   ]);
   return keepGoodFits(parsed.profiles, profiles, brand);
 }

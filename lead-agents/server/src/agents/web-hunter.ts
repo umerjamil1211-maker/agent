@@ -1,4 +1,4 @@
-import { instructionsBlock } from '../lib/instructions.js';
+import { instructionsBlock, instructionsReminder } from '../lib/instructions.js';
 import { z } from 'zod';
 import { baseDomain, normalizePhone, verifyMx } from '../lib/contact.js';
 import type { BrandInfo } from '../lib/brands.js';
@@ -128,6 +128,8 @@ const EXTRACT_PROMPT = `You are a lead researcher. From ONE web page, list the o
 Rules:
 - Only organisations or people actually named on the page. At most 8, the most likely buyers first.
 - NOT the client itself, NOT its competitors (businesses that sell the same service as the client), NOT the news site, directory or blog that published the page, NOT government bodies unless they buy such services.
+- NEVER a business in the client's own line of work, even with a different speciality: for a software / IT client that means every software house, IT company, web or app agency, SaaS vendor, IT staffing firm or tracking / telematics provider. They build such things themselves and would never buy them.
+- NEVER a company because it is hiring people who do the client's kind of work (developers, engineers, consultants in the client's field): that company does the work itself. NEVER job boards, salary surveys, tech news sites, rankings or trade associations that only write about the field.
 - company: the organisation's name exactly as printed. person: a person named on the page as working there, else "". role: that person's title, else "".
 - website: the organisation's own website ONLY if it appears in the page's links or text, else "".
 - country: ISO-2 code if the page makes it clear, else "".
@@ -148,7 +150,7 @@ export async function spotCandidates(page: WebPage, brand: BrandInfo): Promise<W
   const parsed = await parseStructured(CandidateSchema, 'page_leads', [
       { role: 'system', content: finderPrompt(brand) },
       { role: 'user', content: `Today is ${new Date().toISOString().slice(0, 10)}.
-Page: ${page.title}\nURL: ${page.url}\n\n${truncate(page.text, 6000)}${links ? `\n\nLinks to other sites on this page:\n${truncate(links, 2500)}` : ''}` },
+Page: ${page.title}\nURL: ${page.url}\n\n${truncate(page.text, 6000)}${links ? `\n\nLinks to other sites on this page:\n${truncate(links, 2500)}` : ''}${instructionsReminder(brand, 'finder')}` },
   ]);
   return cleanCandidates(parsed.leads, page, brand);
 }
@@ -271,7 +273,7 @@ export async function contactsFromSite(
   website: string,
   country: string | undefined,
   onPage: (url: string) => Promise<void> = async () => undefined,
-): Promise<{ emails: EmailFinding[]; phones: PhoneFinding[]; pages: SourceRecord[]; title?: string }> {
+): Promise<{ emails: EmailFinding[]; phones: PhoneFinding[]; pages: SourceRecord[]; title?: string; about?: string }> {
   const siteHost = hostname(website);
   const siteBase = baseDomain(siteHost);
   const emails = new Map<string, EmailFinding>();
@@ -319,6 +321,8 @@ export async function contactsFromSite(
   };
 
   const home = await read(website);
+  // What the business says about itself on its home page: the competitor check reads it.
+  const about = home ? truncate([home.title, home.text.replace(/\s+/g, ' ').trim()].filter(Boolean).join('\n'), 3000) : undefined;
   if (home) {
     const next = home.links
       .filter((l) => hostname(l.href) === siteHost && CONTACT_LINK.test(`${l.text} ${l.href}`))
@@ -338,7 +342,7 @@ export async function contactsFromSite(
     .filter((e) => !NOT_A_BUYER_INBOX.test(e.value.split('@')[0] ?? ''))
     .sort((a, b) => inboxRank(a.value) - inboxRank(b.value));
   for (const e of orderedEmails.slice(0, 3)) e.verified = await verifyMx(e.value).catch(() => false);
-  return { emails: orderedEmails.slice(0, 3), phones: [...phones.values()].slice(0, 3), pages, title };
+  return { emails: orderedEmails.slice(0, 3), phones: [...phones.values()].slice(0, 3), pages, title, about };
 }
 
 const PLACES =

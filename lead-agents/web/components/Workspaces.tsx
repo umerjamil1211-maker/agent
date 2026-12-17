@@ -63,6 +63,61 @@ function host(url: string) {
 
 // ---------------------------------------------------------------- dialogs
 
+const MAX_LINKS = 10;
+
+/** The links typed in the box: one per line (or separated by spaces / commas). */
+function linksOf(text: string): string[] {
+  return [...new Set(text.split(/[\s,]+/).map((t) => t.trim()).filter((t) => /^(https?:\/\/)?[^\s/]+\.[^\s]+/i.test(t)))];
+}
+
+/** Optional: sites where the agents look for this brand's leads first, the way its instructions say. */
+function SourceLinksField({ id, value, onChange }: { id: string; value: string; onChange: (text: string) => void }) {
+  const links = linksOf(value);
+  const tooMany = links.length > MAX_LINKS;
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={id}>
+        Links to find leads on <span className="font-normal text-muted-foreground">(optional)</span>
+      </Label>
+      <Textarea
+        id={id}
+        rows={3}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={'One link per line, for example:\nyellowpages.ae/category/restaurants\nfacebook.com/groups/dubai-small-business'}
+        className="font-mono text-[12.5px]"
+      />
+      <p className={cn('text-xs leading-relaxed', tooMany ? 'text-amber-600 dark:text-amber-400' : 'text-muted-foreground')}>
+        {tooMany
+          ? `${links.length} links: only the first ${MAX_LINKS} are kept.`
+          : 'Every run looks on these sites first, as the instructions say: a directory or member list is read page by page; a Facebook group, subreddit, hashtag or LinkedIn page is searched through Google (never logged into).'}
+      </p>
+    </div>
+  );
+}
+
+/** Optional: what every agent of the brand follows (the "All agents" instructions). */
+function BrandInstructionsField({ id, value, onChange }: { id: string; value: string; onChange: (text: string) => void }) {
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={id}>
+        Instructions for the agents <span className="font-normal text-muted-foreground">(optional)</span>
+      </Label>
+      <Textarea
+        id={id}
+        rows={3}
+        value={value}
+        maxLength={2000}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="e.g. Only restaurants and cafés that opened in the last year. Skip hotel chains. Keep emails short and friendly."
+      />
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        Every agent follows these: what to look for, who to leave out, how to write. A lead that goes against them is rejected with the instruction as the reason, and every email is checked against them before it reaches review. Instructions for one agent at a time are under “Agent instructions” in the brand’s menu.
+      </p>
+    </div>
+  );
+}
+
 /** Escape in an open country list closes the list, not the dialog around it. */
 const keepOpenForList = (event: KeyboardEvent) => {
   if (event.target instanceof HTMLElement && event.target.getAttribute('role') === 'combobox' && event.target.getAttribute('aria-expanded') === 'true') event.preventDefault();
@@ -87,11 +142,15 @@ export function AddBrandDialog({
   const [website, setWebsite] = useState('');
   const [countries, setCountries] = useState<string[]>([]);
   const [socials, setSocials] = useState<SocialNetwork[]>(['instagram', 'facebook']);
+  const [instructions, setInstructions] = useState('');
+  const [links, setLinks] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setSocials(['instagram', 'facebook']);
+    setInstructions('');
+    setLinks('');
     setCategoryId(defaultCategoryId ?? categories[0]?.id ?? '');
     setName('');
     setWebsite('');
@@ -120,6 +179,8 @@ export function AddBrandDialog({
         websiteUrl: website.trim(),
         countries,
         socials,
+        sourceLinks: linksOf(links).slice(0, MAX_LINKS),
+        ...(instructions.trim() ? { instructions: { all: instructions.trim() } } : {}),
       });
       toast.success(`${brand.name} added: the AI is reading its website to plan the lead sources`);
       onOpenChange(false);
@@ -133,7 +194,7 @@ export function AddBrandDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent onEscapeKeyDown={keepOpenForList}>
+      <DialogContent className="max-h-[92vh] overflow-y-auto" onEscapeKeyDown={keepOpenForList}>
         <DialogHeader>
           <DialogTitle>Add a brand</DialogTitle>
           <DialogDescription>
@@ -186,6 +247,8 @@ export function AddBrandDialog({
                 : 'None picked: social media runs use Instagram and Facebook.'}
             </p>
           </div>
+          <SourceLinksField id="add-links" value={links} onChange={setLinks} />
+          <BrandInstructionsField id="add-instructions" value={instructions} onChange={setInstructions} />
         </form>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
@@ -345,10 +408,14 @@ function EditBrandDialog({
   const [newService, setNewService] = useState('');
   const [countries, setCountries] = useState<string[]>([]);
   const [socials, setSocials] = useState<SocialNetwork[]>([]);
+  const [links, setLinks] = useState('');
+  const [instructions, setInstructions] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open || !brand) return;
+    setLinks((brand.sourceLinks ?? []).join('\n'));
+    setInstructions(brand.instructions?.all ?? '');
     setCountries((brand.countries ?? []).map((c) => c.code));
     setSocials(brand.socials ?? []);
     setForm({
@@ -377,7 +444,7 @@ function EditBrandDialog({
   const save = async () => {
     setBusy(true);
     try {
-      await call(`/api/brands/${brand.id}`, 'PATCH', {
+      const saved = await call<{ replanning?: boolean }>(`/api/brands/${brand.id}`, 'PATCH', {
         ...form,
         senderName: form.senderName.trim() || null,
         address: form.address.trim() || null,
@@ -385,8 +452,10 @@ function EditBrandDialog({
         services,
         countries,
         socials,
+        sourceLinks: linksOf(links).slice(0, MAX_LINKS),
+        instructions: { all: instructions.trim() },
       });
-      toast.success(`${form.name} saved`);
+      toast.success(saved?.replanning ? `${form.name} saved. The Source strategist is planning new searches with the new instructions.` : `${form.name} saved`);
       onOpenChange(false);
       onSaved();
     } catch (error) {
@@ -398,7 +467,7 @@ function EditBrandDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xl" onEscapeKeyDown={keepOpenForList}>
+      <DialogContent className="max-h-[92vh] max-w-xl overflow-y-auto" onEscapeKeyDown={keepOpenForList}>
         <DialogHeader>
           <DialogTitle>Edit {brand.name}</DialogTitle>
           <DialogDescription>The analyst matches these services to every lead, and the outreach agent signs and addresses emails with them.</DialogDescription>
@@ -456,8 +525,10 @@ function EditBrandDialog({
                     : 'None picked: social media runs use Instagram and Facebook.'}
                 </p>
               </div>
+              <SourceLinksField id="eb-links" value={links} onChange={setLinks} />
             </>
           )}
+          <BrandInstructionsField id="eb-instructions" value={instructions} onChange={setInstructions} />
 
           <fieldset className="space-y-1.5">
             <legend className="text-sm font-medium">Services</legend>

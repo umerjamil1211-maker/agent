@@ -129,6 +129,32 @@ author replied by email. A number printed on a web page is not an opt-in, and me
 the business number blocked. Everyone else gets the email only. A WhatsApp failure never undoes the email; it is shown
 in Activity and on the settings page. The token is stored encrypted like SMTP passwords.
 
+### Social accounts (optional)
+
+Under **Social & marketing** each brand connects its accounts; the agents only draft, and nothing is
+published or sent until you approve it.
+
+- **Facebook + Instagram** (Connections → Meta): a Page ID and a System User token. Ads need an ad
+  account too; posts and the inbox do not. The token needs `pages_show_list`, `pages_manage_posts`,
+  `pages_read_engagement`, `pages_manage_engagement`, `pages_messaging`, `instagram_basic`,
+  `instagram_content_publish`, `instagram_manage_comments`, `instagram_manage_messages` (and
+  `ads_management` for ads). Messaging permissions need Meta's app review for people outside your team.
+- **LinkedIn** (Connections → LinkedIn): set `LINKEDIN_CLIENT_ID` / `LINKEDIN_CLIENT_SECRET` from a
+  LinkedIn app with *Sign In with LinkedIn using OpenID Connect* and *Share on LinkedIn*, add
+  `LINKEDIN_REDIRECT_URL` to the app's redirect URLs, then press **Connect LinkedIn**. Posting as a
+  company page and answering its comments needs LinkedIn's *Community Management API* approval
+  (`LINKEDIN_PAGES=true`). LinkedIn offers no API for DMs, connection requests or comments on other
+  people's posts, and forbids automating them, so the agents do not do these.
+
+What the agents do with them:
+
+- **Content calendar**: the AI writes posts for Facebook, Instagram, your LinkedIn profile and the
+  LinkedIn page; approved posts go out at their time.
+- **Inbox**: every `INBOX_SYNC_MINUTES` (or on **Check now**) new comments and messages are fetched;
+  the Social replier tags each (lead, question, complaint, praise, spam) and drafts an answer in the
+  person's language. You edit and press **Approve and send**. Spam gets no draft. Meta accepts
+  message replies only within 24 hours of the person's last message.
+
 ## How the agents work
 
 **Sub-agents.** Each agent can run several sub-agents in parallel, each on its own live card in the dashboard (author, current action, elapsed time, last steps, contacts found):

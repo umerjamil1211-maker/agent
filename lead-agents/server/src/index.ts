@@ -13,6 +13,8 @@ import { whatsappRoutes } from './routes/whatsapp.js';
 import { sourceRoutes } from './routes/sources.js';
 import { brandRoutes } from './routes/brands.js';
 import { marketingRoutes, startPostScheduler } from './routes/marketing.js';
+import { socialRoutes } from './routes/social.js';
+import { startInboxSync } from './orchestrator/social-inbox.js';
 import { recoverStrategy } from './agents/strategist.js';
 import { streamRoutes } from './routes/stream.js';
 import { startAutopilot } from './orchestrator/autopilot.js';
@@ -38,6 +40,7 @@ await app.register(whatsappRoutes);
 await app.register(sourceRoutes);
 await app.register(brandRoutes);
 await app.register(marketingRoutes);
+await app.register(socialRoutes);
 
 await ensureAdminUser();
 
@@ -55,6 +58,8 @@ await recoverStrategy();
 const stopPosts = startPostScheduler();
 // Brands on autopilot start their lead hunt at their scheduled hour (drafts still wait for review).
 const stopAutopilot = startAutopilot();
+// New comments and messages are fetched and their replies drafted (sent only when the operator approves).
+const stopInbox = startInboxSync();
 
 let shuttingDown = false;
 async function shutdown(signal: string) {
@@ -64,6 +69,7 @@ async function shutdown(signal: string) {
   runManager.shutdown();
   stopPosts();
   stopAutopilot();
+  stopInbox();
   await app.close().catch(() => undefined);
   await closeBrowser();
   await prisma.$disconnect();

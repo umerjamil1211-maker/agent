@@ -7,6 +7,8 @@ export interface QualificationInput {
   email?: { value: string; sourceUrl: string; verified: boolean; isGeneric: boolean };
   phone?: { value: string; sourceUrl: string; isGeneric: boolean };
   fitScore: number;
+  /** Set when the competitor check or the team-instruction check rejected the lead: the reason. */
+  competitor?: string;
   suppressed: boolean;
   contactedRecently: boolean;
   fitThreshold: number;
@@ -22,6 +24,7 @@ export interface QualificationResult {
 }
 
 export function decideQualification(input: QualificationInput): QualificationResult {
+  if (input.competitor) return { status: 'REJECTED', missingFields: [], reason: input.competitor };
   if (input.suppressed) return { status: 'REJECTED', missingFields: [], reason: 'On the suppression list (unsubscribed or do-not-contact)' };
   if (input.contactedRecently) {
     return { status: 'REJECTED', missingFields: [], reason: `Already contacted in the last ${input.recontactDays} days` };

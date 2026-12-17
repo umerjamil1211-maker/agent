@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { api, post } from '@/lib/api';
 import { clockTime, DISCOVERY_LABEL, hostPath, MISSING_LABEL, postToAnswer, relative, serviceLabel, shortDate, SOURCE_LABEL } from '@/lib/format';
 import type { ContactEntry, Lead, LeadDetail } from '@/lib/types';
+import { countryName } from './CountryPicker';
 import { IconCheck, IconExternal, IconLinkedIn, IconMail, IconPhone, IconRefresh, IconShield, IconX } from './icons';
 import { Button, cx, FitScore, Flag, LeadStatusBadge } from './shared';
 import { Switch } from './ui/switch';
@@ -243,7 +244,7 @@ export function EvidenceDrawer({ leadId, live, services, runActive, whatsappRead
               </div>
               <p className="mt-1 text-[13px] text-ink-muted">
                 {lead.institution ?? 'Institution unknown'}
-                {lead.country ? ` · ${lead.country}` : ''}
+                {lead.country ? ` · ${countryName(lead.country)}` : ''}
                 {lead.institutionDomain ? ` · ${lead.institutionDomain}` : ''}
               </p>
               {lead.statusReason && <p className="mt-2 text-[13px] text-ink-soft">{lead.statusReason}</p>}

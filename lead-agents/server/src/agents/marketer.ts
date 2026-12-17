@@ -154,25 +154,36 @@ Existing headlines (do not repeat): ${existing.map((a) => `"${a.headline}"`).joi
   return parsed.ads.filter((a) => a.headline.trim() && a.primaryText.trim()).slice(0, count).map(cleanAd);
 }
 
+/** Where a content-calendar post can go: LinkedIn as the connected member, or as the company page. */
+export const POST_PLATFORMS = ['facebook', 'instagram', 'linkedin', 'linkedin_page'] as const;
+export type PostPlatform = (typeof POST_PLATFORMS)[number];
+
+const PLATFORM_NAMES: Record<PostPlatform, string> = {
+  facebook: 'facebook (the Facebook Page)',
+  instagram: 'instagram',
+  linkedin: 'linkedin (the founder / team member’s own LinkedIn profile, first person)',
+  linkedin_page: 'linkedin_page (the company’s LinkedIn page)',
+};
+
 const PostsSchema = z.object({
-  posts: z.array(z.object({ day: z.number(), time: z.string(), platform: z.enum(['facebook', 'instagram']), text: z.string(), imageBrief: z.string() })),
+  posts: z.array(z.object({ day: z.number(), time: z.string(), platform: z.enum(POST_PLATFORMS), text: z.string(), imageBrief: z.string() })),
 });
 
 export interface DraftPost {
-  platform: 'facebook' | 'instagram';
+  platform: PostPlatform;
   text: string;
   imageBrief: string;
   scheduledFor: Date;
 }
 
 /** A content calendar: one or two organic posts a day for the next `days` days. */
-export async function contentPlan(brand: BrandInfo, days: number, focus: string, platforms: ('facebook' | 'instagram')[], from = new Date()): Promise<DraftPost[]> {
+export async function contentPlan(brand: BrandInfo, days: number, focus: string, platforms: PostPlatform[], from = new Date()): Promise<DraftPost[]> {
   const parsed = await parseStructured(PostsSchema, 'content_plan', [
     {
       role: 'system',
       content: system(
         brand,
-        `You write the client's organic social media calendar for the next ${days} days on ${platforms.join(' and ')}. One post per platform per day at most. Mix: useful tips, behind the scenes, customer problems you solve, social proof the brief supports, and a soft offer at most every third post. For each post: day (1 = first day), time ("HH:MM", 24h, when this audience scrolls), platform, text (Facebook 300 to 900 characters; Instagram 150 to 600 characters ending with 3 to 6 relevant hashtags), imageBrief (what the picture shows, for a designer).`,
+        `You write the client's organic social media calendar for the next ${days} days on: ${platforms.map((p) => PLATFORM_NAMES[p]).join('; ')}. One post per platform per day at most. Mix: useful tips, behind the scenes, customer problems you solve, social proof the brief supports, and a soft offer at most every third post. For each post: day (1 = first day), time ("HH:MM", 24h, when this audience scrolls), platform (one of: ${platforms.join(', ')}), text (Facebook 300 to 900 characters; Instagram 150 to 600 characters ending with 3 to 6 relevant hashtags; LinkedIn 600 to 1300 characters, professional, a strong first line, short paragraphs, a lesson or insight from the business's work, ending with a question and 2 to 3 hashtags; the personal profile writes as "I", the company page as "we"), imageBrief (what the picture shows, for a designer).`,
       ),
     },
     { role: 'user', content: `Focus for this period: ${focus || '(none: choose from the client profile)'}` },
@@ -190,7 +201,7 @@ export function cleanPosts(posts: z.infer<typeof PostsSchema>['posts'], days: nu
       const [h, m] = (p.time.match(/^(\d{1,2}):(\d{2})/)?.slice(1) ?? ['10', '00']).map(Number);
       const when = new Date(start.getTime() + day * 24 * 60 * 60 * 1000);
       when.setHours(Math.min(23, h ?? 10), Math.min(59, m ?? 0), 0, 0);
-      return { platform: p.platform, text: truncate(p.text.trim(), 2000), imageBrief: truncate(p.imageBrief.trim(), 400), scheduledFor: when };
+      return { platform: p.platform, text: truncate(p.text.trim(), 2900), imageBrief: truncate(p.imageBrief.trim(), 400), scheduledFor: when };
     })
     .slice(0, days * platforms.length);
 }

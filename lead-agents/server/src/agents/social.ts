@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { BrandInfo } from '../lib/brands.js';
 import { normalizePhone } from '../lib/contact.js';
-import { instructionsBlock } from '../lib/instructions.js';
+import { instructionsBlock, instructionsReminder } from '../lib/instructions.js';
 import { parseStructured } from '../lib/llm.js';
 import { anyCountryName } from '../lib/regions.js';
 import { searchWeb, type SearchResult } from '../lib/search.js';
@@ -251,7 +251,7 @@ export async function judgeAccounts(accounts: SocialAccount[], brand: BrandInfo)
     .join('\n');
   const parsed = await parseStructured(JudgeSchema, 'social_judge', [
     { role: 'system', content: `${JUDGE_PROMPT}\n\n${brandBrief(brand)}${instructionsBlock(brand, 'finder')}` },
-    { role: 'user', content: list },
+    { role: 'user', content: list + instructionsReminder(brand, 'finder') },
   ]);
   return keepGoodAccounts(parsed.accounts, accounts, brand);
 }

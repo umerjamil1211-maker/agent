@@ -72,9 +72,62 @@ export interface GoalOption {
   hint: string;
 }
 
+/** Where a post goes: LinkedIn as the connected member, or as the company page. */
+export type PostPlatform = 'facebook' | 'instagram' | 'linkedin' | 'linkedin_page';
+
+export const PLATFORM_LABEL: Record<PostPlatform, string> = {
+  facebook: 'Facebook',
+  instagram: 'Instagram',
+  linkedin: 'LinkedIn profile',
+  linkedin_page: 'LinkedIn page',
+};
+
+export interface LinkedInSettings {
+  appConfigured: boolean;
+  pagesEnabled: boolean;
+  redirectUrl: string;
+  scopesWanted: string[];
+  connected: boolean;
+  memberName: string | null;
+  scopes: string[];
+  organizations: { urn: string; name: string }[];
+  organizationUrn: string | null;
+  organizationName: string | null;
+  expiresAt: string | null;
+  connectedAt: string | null;
+  lastError: string | null;
+}
+
+export type Intent = 'lead' | 'question' | 'complaint' | 'praise' | 'spam' | 'other';
+
+export interface InboxItem {
+  id: string;
+  platform: 'facebook' | 'instagram' | 'linkedin';
+  kind: 'comment' | 'message';
+  authorName: string;
+  text: string;
+  context: string;
+  receivedAt: string;
+  intent: Intent | null;
+  isLead: boolean;
+  summary: string | null;
+  replyText: string | null;
+  status: 'NEW' | 'DRAFTED' | 'SENT' | 'IGNORED' | 'FAILED';
+  error: string | null;
+  sentAt: string | null;
+  canReply: boolean;
+}
+
+export interface SyncResult {
+  fetched: number;
+  added: number;
+  drafted: number;
+  problems: string[];
+}
+
 export interface MarketingPost {
   id: string;
-  platform: 'facebook' | 'instagram';
+  platform: PostPlatform;
   text: string;
   imageBrief: string;
   imageUrl: string | null;
@@ -107,11 +160,24 @@ export const marketing = {
   insights: (brandId: string, id: string) => post<MarketingCampaign>(`/api/marketing/campaigns/${id}/insights?${q(brandId)}`, {}),
 
   posts: (brandId: string) => api<{ posts: MarketingPost[] }>(`/api/marketing/posts?${q(brandId)}`),
-  generatePosts: (brandId: string, body: { days: number; focus: string; platforms: ('facebook' | 'instagram')[] }) =>
+  generatePosts: (brandId: string, body: { days: number; focus: string; platforms: PostPlatform[] }) =>
     post<{ posts: MarketingPost[] }>(`/api/marketing/posts/generate?${q(brandId)}`, body),
   updatePost: (brandId: string, id: string, body: Record<string, unknown>) => patch<MarketingPost>(`/api/marketing/posts/${id}?${q(brandId)}`, body),
   deletePost: (brandId: string, id: string) => api<{ ok: true }>(`/api/marketing/posts/${id}?${q(brandId)}`, { method: 'DELETE' }),
   publishPost: (brandId: string, id: string) => post<MarketingPost>(`/api/marketing/posts/${id}/publish?${q(brandId)}`, {}),
+
+  linkedin: (brandId: string) => api<LinkedInSettings>(`/api/social/linkedin?${q(brandId)}`),
+  connectLinkedIn: (brandId: string) => post<{ url: string }>(`/api/social/linkedin/connect?${q(brandId)}`, {}),
+  pickLinkedInPage: (brandId: string, organizationUrn: string) =>
+    api<LinkedInSettings>(`/api/social/linkedin?${q(brandId)}`, { method: 'PUT', body: JSON.stringify({ organizationUrn }) }),
+  disconnectLinkedIn: (brandId: string) => api<LinkedInSettings>(`/api/social/linkedin?${q(brandId)}`, { method: 'DELETE' }),
+
+  inbox: (brandId: string, status: 'open' | 'SENT' | 'IGNORED' | 'all' = 'open') =>
+    api<{ items: InboxItem[]; open: number; leads: number; syncMinutes: number }>(`/api/social/inbox?${q(brandId)}&status=${status}`),
+  syncInbox: (brandId: string) => post<SyncResult>(`/api/social/inbox/sync?${q(brandId)}`, {}),
+  updateInboxItem: (brandId: string, id: string, body: { replyText?: string; status?: 'IGNORED' | 'DRAFTED' }) => patch<InboxItem>(`/api/social/inbox/${id}?${q(brandId)}`, body),
+  redraft: (brandId: string, id: string) => post<InboxItem>(`/api/social/inbox/${id}/redraft?${q(brandId)}`, {}),
+  sendReply: (brandId: string, id: string, replyText: string) => post<InboxItem>(`/api/social/inbox/${id}/send?${q(brandId)}`, { replyText }),
 };
 
 export function errorText(error: unknown): string {

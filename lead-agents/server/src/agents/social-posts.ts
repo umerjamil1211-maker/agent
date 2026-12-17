@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { BrandInfo } from '../lib/brands.js';
-import { instructionsBlock } from '../lib/instructions.js';
+import { instructionsBlock, instructionsReminder } from '../lib/instructions.js';
 import { parseStructured } from '../lib/llm.js';
 import { anyCountryName } from '../lib/regions.js';
 import { searchWeb, type SearchResult } from '../lib/search.js';
@@ -320,7 +320,7 @@ export async function judgePosts(posts: SocialPost[], brand: BrandInfo): Promise
     .join('\n');
   const parsed = await parseStructured(JudgeSchema, 'intent_judge', [
     { role: 'system', content: `${JUDGE_PROMPT}\n\n${brandBrief(brand)}\nServices: ${brand.services.map((s) => s.name).join('; ')}${instructionsBlock(brand, 'finder')}` },
-    { role: 'user', content: list },
+    { role: 'user', content: list + instructionsReminder(brand, 'finder') },
   ]);
   return keepBuyers(parsed.posts, posts, brand);
 }

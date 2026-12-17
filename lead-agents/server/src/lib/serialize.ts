@@ -1,9 +1,18 @@
 import type { Draft, Lead, Run } from '@prisma/client';
+import { leadCountry } from './country-gate.js';
 import { whatsappEligibility } from './whatsapp.js';
 
+/** Phones saved on a lead: [{value}] */
+function savedPhones(value: unknown): string[] {
+  return Array.isArray(value) ? value.map((p) => (p && typeof p === 'object' && 'value' in p ? String((p as { value: unknown }).value) : '')).filter(Boolean) : [];
+}
+
 export function serializeLead(lead: Lead) {
+  // Leads saved before the country was worked out: read it from their phone, site or LinkedIn now.
+  const guessed = lead.country ? undefined : leadCountry({ phones: [lead.phone, ...savedPhones(lead.phones)], website: lead.website, linkedinLocation: lead.linkedinLocation });
   return {
     ...lead,
+    country: lead.country ?? guessed ?? null,
     publishedAt: lead.publishedAt?.toISOString() ?? null,
     contactedAt: lead.contactedAt?.toISOString() ?? null,
     repliedAt: lead.repliedAt?.toISOString() ?? null,

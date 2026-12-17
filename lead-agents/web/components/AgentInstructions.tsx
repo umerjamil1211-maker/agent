@@ -113,9 +113,15 @@ export function AgentInstructionsDialog({
     try {
       const instructions = Object.fromEntries(AGENTS.map((a) => [a.key, (form[a.key] ?? '').trim()]));
       const path = target.kind === 'brand' ? `/api/brands/${target.brand.id}` : `/api/categories/${target.category.id}`;
-      await api(path, { method: 'PATCH', body: JSON.stringify({ instructions }) });
+      const saved = await api<{ replanning?: boolean }>(path, { method: 'PATCH', body: JSON.stringify({ instructions }) });
       setBaseline(instructions);
-      toast.success(target.kind === 'brand' ? `${name}’s agents use these instructions from the next step on` : `Every ${name} brand’s agents use these instructions`);
+      toast.success(
+        saved?.replanning
+          ? `${name}’s agents follow these instructions from now on. The Source strategist is planning new searches with them for the next run.`
+          : target.kind === 'brand'
+            ? `${name}’s agents follow these instructions from the next step on`
+            : `Every ${name} brand’s agents follow these instructions`,
+      );
       onSaved();
       if (showPrompt) await loadPrompts();
       else onOpenChange(false);

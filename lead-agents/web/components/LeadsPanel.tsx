@@ -3,6 +3,7 @@
 import { useMemo, useState } from 'react';
 import { MISSING_LABEL, postToAnswer, serviceLabel, shortDate, socialNetworkOf, socialPostName } from '@/lib/format';
 import type { Lead, LeadStatus, LinkedInJob, Stats } from '@/lib/types';
+import { countryName } from './CountryPicker';
 import { IconCheck, IconLinkedIn, IconRefresh, IconSearch } from './icons';
 import { Button, Card, cx, FitScore, Flag, LeadStatusBadge, SectionTitle, SourceBadge } from './shared';
 
@@ -196,7 +197,7 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
     const q = query.trim().toLowerCase();
     return leads
       .filter((l) => inTab(l, tab))
-      .filter((l) => !q || [l.name, l.institution, l.email, l.paperTitle, l.country, l.linkedinHeadline, l.website].some((v) => v?.toLowerCase().includes(q)))
+      .filter((l) => !q || [l.name, l.institution, l.email, l.paperTitle, l.country, l.country ? countryName(l.country) : null, l.linkedinHeadline, l.website].some((v) => v?.toLowerCase().includes(q)))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }, [leads, tab, query]);
 
@@ -253,21 +254,23 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
       </div>
 
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[940px] table-fixed text-left">
+        <table className="w-full min-w-[1040px] table-fixed text-left">
           <colgroup>
-            <col className="w-[16%]" />
-            <col className="w-[19%]" />
+            <col className="w-[15%]" />
+            <col className="w-[17%]" />
+            <col className="w-[12%]" />
+            <col className="w-[9%]" />
+            <col className="w-[17%]" />
             <col className="w-[13%]" />
-            <col className="w-[18%]" />
-            <col className="w-[14%]" />
-            <col className="w-[6%]" />
-            <col className="w-[14%]" />
+            <col className="w-[5%]" />
+            <col className="w-[12%]" />
           </colgroup>
           <thead>
             <tr className="border-b border-line text-[11px] font-medium text-ink-muted">
               <th className="py-2 pl-5 pr-3 font-medium">{business ? 'Lead' : 'Author'}</th>
               <th className="px-3 py-2 font-medium">Email</th>
               <th className="px-3 py-2 font-medium">Phone</th>
+              <th className="px-3 py-2 font-medium">Country</th>
               <th className="px-3 py-2 font-medium">{business ? 'Why now' : 'Paper'}</th>
               <th className="px-3 py-2 font-medium">Services</th>
               <th className="px-3 py-2 font-medium">Fit</th>
@@ -304,7 +307,6 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
                             .filter(Boolean)
                             .join(' · ') || 'Business'
                         : (lead.institution ?? 'Institution unknown')}
-                    {lead.country ? ` · ${lead.country}` : ''}
                   </div>
                 </td>
                 <td className="px-3 py-3">
@@ -312,6 +314,17 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
                 </td>
                 <td className="px-3 py-3">
                   <PhoneCell lead={lead} />
+                </td>
+                <td className="px-3 py-3">
+                  {lead.country ? (
+                    <span className="block truncate text-[13px] text-ink" title={countryName(lead.country)}>
+                      {countryName(lead.country)}
+                    </span>
+                  ) : (
+                    <span className="text-xs text-ink-muted" title="The lead’s pages, phone and profile do not say where it is">
+                      Not known
+                    </span>
+                  )}
                 </td>
                 <td className="px-3 py-3">
                   <div className="line-clamp-2 text-[13px] leading-snug text-ink" title={lead.paperTitle}>

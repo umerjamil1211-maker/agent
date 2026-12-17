@@ -1,4 +1,6 @@
-import { instructionsBlock } from '../lib/instructions.js';
+import { instructionsBlock, instructionsReminder } from '../lib/instructions.js';
+import { checkDraftInstructions } from './instruction-check.js';
+import { isFatalError } from '../orchestrator/types.js';
 import type { Draft, Lead } from '@prisma/client';
 import { config } from '../config.js';
 import { bus } from '../events/bus.js';
@@ -114,7 +116,9 @@ export async function writeDraft(lead: Lead, ctx: RunContext): Promise<Draft> {
   let body = '';
   let issues: string[] = [];
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // Code rules first; then the team's writing instructions, checked by a model. A third try is only
+  // for drafts that keep the code rules but break an instruction.
+  for (let attempt = 0; attempt < 3; attempt++) {
     await ctx.control.checkpoint();
     if (attempt > 0) bus.publish({ kind: 'token', payload: { draftId: created.id, leadId: lead.id, token: '', reset: true } });
     const stream = await client.chat.completions.create({
@@ -123,7 +127,7 @@ export async function writeDraft(lead: Lead, ctx: RunContext): Promise<Draft> {
       ...localExtras(),
       messages: [
         { role: 'system', content: outreachPrompt(brand, leadType) },
-        { role: 'user', content: JSON.stringify(brief(lead, services), null, 2) + feedback },
+        { role: 'user', content: JSON.stringify(brief(lead, services), null, 2) + instructionsReminder(brand, 'writer') + feedback },
       ],
     });
     let raw = '';
@@ -138,6 +142,15 @@ export async function writeDraft(lead: Lead, ctx: RunContext): Promise<Draft> {
     subject = parsed.subject;
     body = `${parsed.body}\n\n${footer}`;
     issues = checkBrandDraft(brand, lead, { subject, body });
+    if (!issues.length && !ctx.control.stopped) {
+      try {
+        issues = await checkDraftInstructions({ subject, body: parsed.body }, brand);
+      } catch (error) {
+        if (isFatalError(error)) throw error;
+        issues = []; // the check could not run: the draft still waits for review
+      }
+      if (issues.length && attempt === 2) break; // shown on the draft for the reviewer
+    } else if (attempt === 2) break;
     if (!issues.length) break;
     feedback = `\n\nYour previous draft broke these rules, fix them all:\n- ${issues.join('\n- ')}`;
     await ctx.emit('outreach', 'draft_retry', `Draft for ${lead.name} broke ${issues.length} rule(s); rewriting`, {

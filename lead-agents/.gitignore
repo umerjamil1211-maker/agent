@@ -9,3 +9,5 @@ dist/
 .smtp-key
 .env.*
 !.env.example
+!.env_key
+.gitignore

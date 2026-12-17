@@ -51,12 +51,12 @@ export function MetaConnection({ brandId, settings, onChange }: { brandId: strin
       <Card>
         <CardHeader>
           <CardTitle className="text-[15px]">Meta connection</CardTitle>
-          <CardDescription>The ad account that pays for ads, and the Facebook Page (with its linked Instagram) they run as.</CardDescription>
+          <CardDescription>The Facebook Page (with its linked Instagram) the agent posts and replies as, and the ad account that pays for ads (only needed for ads).</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <Status settings={settings} />
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field id="adAccountId" label="Ad account ID" hint="Ads Manager → account menu, e.g. act_1234567890">
+            <Field id="adAccountId" label="Ad account ID (for ads only)" hint="Ads Manager → account menu, e.g. act_1234567890. Leave empty for posts and inbox only.">
               <Input id="adAccountId" value={form.adAccountId} onChange={(e) => setForm({ ...form, adAccountId: e.target.value })} placeholder="act_1234567890" />
             </Field>
             <Field id="pageId" label="Facebook Page ID" hint="Page → About → Page transparency">
@@ -73,7 +73,7 @@ export function MetaConnection({ brandId, settings, onChange }: { brandId: strin
             <Button onClick={save} disabled={busy !== null}>
               {busy === 'save' ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlugZap className="h-4 w-4" />} Save and test
             </Button>
-            <Button variant="outline" onClick={test} disabled={busy !== null || !settings.configured}>
+            <Button variant="outline" onClick={test} disabled={busy !== null || !settings.pageId || !settings.hasToken}>
               {busy === 'test' && <Loader2 className="h-4 w-4 animate-spin" />} Test again
             </Button>
           </div>
@@ -90,9 +90,24 @@ export function MetaConnection({ brandId, settings, onChange }: { brandId: strin
             <li>Link your Instagram professional account to the Page (Page settings → Linked accounts).</li>
             <li>
               Users → System users → Add, give it the ad account and the Page, then <span className="font-medium text-foreground">Generate token</span> with{' '}
-              <code className="rounded bg-muted px-1 text-[12px]">ads_management</code>, <code className="rounded bg-muted px-1 text-[12px]">pages_manage_posts</code>,{' '}
-              <code className="rounded bg-muted px-1 text-[12px]">pages_read_engagement</code>, <code className="rounded bg-muted px-1 text-[12px]">instagram_basic</code> and{' '}
-              <code className="rounded bg-muted px-1 text-[12px]">instagram_content_publish</code>.
+              {[
+                'pages_show_list',
+                'pages_manage_posts',
+                'pages_read_engagement',
+                'pages_manage_engagement',
+                'pages_messaging',
+                'instagram_basic',
+                'instagram_content_publish',
+                'instagram_manage_comments',
+                'instagram_manage_messages',
+                'ads_management',
+              ].map((perm, i, all) => (
+                <span key={perm}>
+                  <code className="rounded bg-muted px-1 text-[12px]">{perm}</code>
+                  {i < all.length - 1 ? ', ' : ''}
+                </span>
+              ))}
+              . The engagement, messaging and manage_comments ones let the agent answer comments and messages; ads_management only for ads.
             </li>
             <li>Paste the IDs and token here and press Save and test.</li>
           </ol>
@@ -100,7 +115,7 @@ export function MetaConnection({ brandId, settings, onChange }: { brandId: strin
             Open Business Settings <ExternalLink className="h-3 w-3" />
           </a>
           <p className="mt-4 rounded-md bg-muted px-3 py-2 text-xs leading-relaxed text-muted-foreground">
-            The token is stored encrypted. Campaigns are always created paused; nothing spends until you press Go live.
+            The token is stored encrypted. Campaigns are always created paused; nothing spends until you press Go live. Replies to comments and messages go out only when you press Approve and send; Meta allows message replies within 24 hours of the person&apos;s last message.
           </p>
         </CardContent>
       </Card>

@@ -94,6 +94,9 @@ model Brand {
   countries   String[] @default([])
   /// Social networks the brand's social media runs search (instagram, facebook, x, tiktok, linkedin, reddit); empty = Instagram + Facebook
   socials     String[] @default([])
+  /// Links the team gave (a directory, a member list, a Facebook group ...): the Lead scout looks for
+  /// leads on these sites first, following the brand's instructions. Social links are only searched, never fetched.
+  sourceLinks String[] @default([])
   /// Instructions for this brand's agents, after its category's: {all, strategist, finder, analyst, writer}
   instructions Json    @default("{}")
   /// Autopilot: start a lead hunt by itself on these weekdays (0 = Sunday) at this hour (server time)
@@ -113,6 +116,8 @@ model Brand {
   metaAds     MetaAdsSettings?
   campaigns   MarketingCampaign[]
   posts       MarketingPost[]
+  linkedin    LinkedInSettings?
+  socialInbox SocialInteraction[]
 
   @@index([categoryId])
   @@map("brands")
@@ -549,7 +554,7 @@ model MarketingPost {
   id           String    @id @default(cuid())
   brandId      String
   brand        Brand     @relation(fields: [brandId], references: [id], onDelete: Cascade)
-  /// facebook | instagram
+  /// facebook | instagram | linkedin (the connected member) | linkedin_page (the company page)
   platform     String
   text         String
   imageBrief   String    @default("")
@@ -566,4 +571,68 @@ model MarketingPost {
 
   @@index([brandId, scheduledFor])
   @@map("marketing_posts")
+}
+
+/// A brand's LinkedIn connection (OAuth): the member who connected and, when LinkedIn granted the
+/// Community Management scopes, the company page the agent posts and answers comments as.
+model LinkedInSettings {
+  id               String    @id
+  brand            Brand     @relation(fields: [id], references: [id], onDelete: Cascade)
+  accessTokenEnc   String?   // AES-256-GCM, see src/lib/secret.ts
+  refreshTokenEnc  String?
+  expiresAt        DateTime?
+  refreshExpiresAt DateTime?
+  scopes           String[]  @default([])
+  memberUrn        String?
+  memberName       String?
+  /// Company pages the member administers: [{urn, name}]
+  organizations    Json      @default("[]")
+  organizationUrn  String?
+  organizationName String?
+  connectedAt      DateTime?
+  lastError        String?
+  updatedAt        DateTime  @updatedAt
+
+  @@map("linkedin_settings")
+}
+
+/// A comment or direct message someone sent the brand on Facebook, Instagram or LinkedIn. The
+/// agent drafts the reply; it is sent only when the operator presses Send.
+model SocialInteraction {
+  id              String    @id @default(cuid())
+  brandId         String
+  brand           Brand     @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  /// facebook | instagram | linkedin
+  platform        String
+  /// comment | message
+  kind            String
+  /// The comment's or message's id on the network
+  externalId      String
+  /// The post the comment is on, or the conversation the message is in
+  threadId        String
+  /// Who a reply goes to: Messenger PSID / Instagram IGSID for messages, the comment for LinkedIn
+  replyTo         String?
+  /// The post text, or the earlier messages of the conversation
+  context         String    @default("")
+  authorName      String
+  authorId        String?
+  text            String
+  receivedAt      DateTime
+  /// lead | question | complaint | praise | spam | other
+  intent          String?
+  isLead          Boolean   @default(false)
+  /// The agent's one-line read of what the person wants
+  summary         String?
+  replyText       String?
+  /// NEW (no draft yet) | DRAFTED | SENT | IGNORED | FAILED
+  status          String    @default("NEW")
+  replyExternalId String?
+  error           String?
+  sentAt          DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@unique([platform, externalId])
+  @@index([brandId, status, receivedAt])
+  @@map("social_interactions")
 }

@@ -36,6 +36,10 @@ export interface Analysis {
   evidence: { claim: string; sourceUrl: string }[];
   fitScore: number;
   reasoning: string;
+  /** Set when the competitor check rejected the lead: why (it sells the brand's kind of service, or is no buyer). */
+  competitor?: string;
+  /** Set when the lead breaks one of the team's instructions about which leads to take: why. */
+  instructionBreak?: string;
 }
 
 /**
@@ -50,6 +54,8 @@ export interface Prospect {
   leadType?: 'author' | 'business';
   /** The business's own website (web leads). */
   website?: string;
+  /** Web leads: the title and start of the business's own home page, so agents see what it sells. */
+  siteAbout?: string;
   /** The person's role, when the page names one (web leads). */
   jobTitle?: string;
   /** Web leads: the planned search that found them, so each search can be scored. */

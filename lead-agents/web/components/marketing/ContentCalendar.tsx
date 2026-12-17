@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import { CalendarDays, Check, ImageIcon, Loader2, Pencil, Send, Sparkles, Trash2, Undo2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { errorText, marketing, type MarketingPost, type MetaSettings } from '@/lib/marketing';
+import { errorText, marketing, PLATFORM_LABEL, type LinkedInSettings, type MarketingPost, type MetaSettings, type PostPlatform } from '@/lib/marketing';
 import { cn } from '@/lib/utils';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -32,9 +32,10 @@ function dayLabel(iso: string | null): string {
   return new Date(iso).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'short' });
 }
 
-export function ContentCalendar({ brandId, meta, posts, onPosts, onPost, onRemove }: {
+export function ContentCalendar({ brandId, meta, linkedin, posts, onPosts, onPost, onRemove }: {
   brandId: string;
   meta: MetaSettings | null;
+  linkedin: LinkedInSettings | null;
   posts: MarketingPost[];
   onPosts: (p: MarketingPost[]) => void;
   onPost: (p: MarketingPost) => void;
@@ -42,7 +43,8 @@ export function ContentCalendar({ brandId, meta, posts, onPosts, onPost, onRemov
 }) {
   const [days, setDays] = useState('7');
   const [focus, setFocus] = useState('');
-  const [platforms, setPlatforms] = useState<('facebook' | 'instagram')[]>(['facebook', 'instagram']);
+  const [platforms, setPlatforms] = useState<PostPlatform[]>(['facebook', 'instagram']);
+  const choices: PostPlatform[] = ['facebook', 'instagram', 'linkedin', ...(linkedin?.pagesEnabled ? (['linkedin_page'] as const) : [])];
   const [busy, setBusy] = useState(false);
 
   const generate = async () => {
@@ -73,8 +75,8 @@ export function ContentCalendar({ brandId, meta, posts, onPosts, onPost, onRemov
             <Sparkles className="h-4 w-4 text-brand-600" /> Write posts with AI
           </CardTitle>
           <CardDescription>
-            The AI plans a calendar of Facebook and Instagram posts. Approved posts are published by themselves at their time
-            {meta?.connected ? '' : ' once Meta is connected'}.
+            The AI plans a calendar of Facebook, Instagram and LinkedIn posts. Approved posts are published by themselves at their time, once their account is
+            connected.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -89,7 +91,7 @@ export function ContentCalendar({ brandId, meta, posts, onPosts, onPost, onRemov
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Platforms">
-            {(['facebook', 'instagram'] as const).map((p) => {
+            {choices.map((p) => {
               const on = platforms.includes(p);
               return (
                 <button
@@ -99,13 +101,14 @@ export function ContentCalendar({ brandId, meta, posts, onPosts, onPost, onRemov
                   onClick={() => setPlatforms((list) => (on ? (list.length > 1 ? list.filter((x) => x !== p) : list) : [...list, p]))}
                   className={cn('h-8 rounded-full px-3.5 text-[13px] ring-1 ring-inset transition-colors', on ? 'bg-brand-50 font-medium text-brand-700 ring-brand-400' : 'text-muted-foreground ring-border hover:bg-accent')}
                 >
-                  {p === 'facebook' ? 'Facebook' : 'Instagram'}
+                  {PLATFORM_LABEL[p]}
                 </button>
               );
             })}
             {platforms.includes('instagram') && meta?.connected && !meta.instagramUsername && (
               <span className="text-xs text-amber-600">No Instagram account is linked to the Page yet</span>
             )}
+            {platforms.some((p) => p.startsWith('linkedin')) && !linkedin?.connected && <span className="text-xs text-amber-600">LinkedIn is not connected yet (Connections tab)</span>}
           </div>
           <Button onClick={generate} disabled={busy}>
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
@@ -179,7 +182,7 @@ function PostCard({ brandId, post: p, onPost, onRemove }: { brandId: string; pos
       </div>
       <div className="min-w-0 flex-1 space-y-2 text-[13px]">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-medium">{p.platform === 'instagram' ? 'Instagram' : 'Facebook'}</span>
+          <span className="font-medium">{PLATFORM_LABEL[p.platform] ?? p.platform}</span>
           {p.scheduledFor && <span className="tabular-nums text-muted-foreground">{new Date(p.scheduledFor).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}</span>}
           <Badge variant={status.variant}>{status.label}</Badge>
         </div>

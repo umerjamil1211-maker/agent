@@ -1,27 +1,43 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { CalendarDays, CircleAlert, Megaphone, PlugZap } from 'lucide-react';
-import { errorText, marketing, type GoalOption, type MarketingCampaign, type MarketingPost, type MetaSettings } from '@/lib/marketing';
+import { CalendarDays, CircleAlert, Inbox as InboxIcon, Megaphone, PlugZap } from 'lucide-react';
+import { toast } from 'sonner';
+import { errorText, marketing, type GoalOption, type LinkedInSettings, type MarketingCampaign, type MarketingPost, type MetaSettings } from '@/lib/marketing';
 import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
 import { Skeleton } from '../ui/skeleton';
 import { Campaigns } from './Campaigns';
 import { ContentCalendar } from './ContentCalendar';
+import { Inbox } from './Inbox';
+import { LinkedInConnection } from './LinkedInConnection';
 import { MetaConnection } from './MetaConnection';
 
-type Tab = 'campaigns' | 'content' | 'connection';
+type Tab = 'campaigns' | 'content' | 'inbox' | 'connection';
 
 const TABS: { key: Tab; label: string; icon: typeof Megaphone }[] = [
   { key: 'campaigns', label: 'Ad campaigns', icon: Megaphone },
   { key: 'content', label: 'Content calendar', icon: CalendarDays },
-  { key: 'connection', label: 'Meta connection', icon: PlugZap },
+  { key: 'inbox', label: 'Inbox', icon: InboxIcon },
+  { key: 'connection', label: 'Connections', icon: PlugZap },
 ];
 
-/** AI marketing for one brand: Facebook + Instagram ad campaigns, organic posts and the Meta connection. */
+/** "?linkedin=connected" (or "error&message=…") when LinkedIn sent the browser back: read once, then removed. */
+function takeLinkedInOutcome(): { outcome: string; message: string | null } | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const outcome = params.get('linkedin');
+  if (!outcome) return null;
+  const message = params.get('message');
+  window.history.replaceState(null, '', `${window.location.pathname}${window.location.hash}`);
+  return { outcome, message };
+}
+
+/** Social media and marketing for one brand: ads, organic posts, the inbox and the account connections. */
 export function Marketing({ brandId, websiteUrl }: { brandId: string; websiteUrl: string }) {
   const [tab, setTab] = useState<Tab>('campaigns');
   const [meta, setMeta] = useState<MetaSettings | null>(null);
+  const [linkedin, setLinkedIn] = useState<LinkedInSettings | null>(null);
   const [campaigns, setCampaigns] = useState<MarketingCampaign[] | null>(null);
   const [goals, setGoals] = useState<GoalOption[]>([]);
   const [ctaTypes, setCtaTypes] = useState<string[]>([]);
@@ -30,8 +46,9 @@ export function Marketing({ brandId, websiteUrl }: { brandId: string; websiteUrl
 
   const load = useCallback(async () => {
     try {
-      const [m, c, p] = await Promise.all([marketing.meta(brandId), marketing.campaigns(brandId), marketing.posts(brandId)]);
+      const [m, c, p, li] = await Promise.all([marketing.meta(brandId), marketing.campaigns(brandId), marketing.posts(brandId), marketing.linkedin(brandId)]);
       setMeta(m);
+      setLinkedIn(li);
       setCampaigns(c.campaigns);
       setGoals(c.goals);
       setCtaTypes(c.ctaTypes);
@@ -45,6 +62,14 @@ export function Marketing({ brandId, websiteUrl }: { brandId: string; websiteUrl
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    const back = takeLinkedInOutcome();
+    if (!back) return;
+    setTab('connection');
+    if (back.outcome === 'connected') toast.success('LinkedIn connected');
+    else toast.error(back.message ?? 'LinkedIn could not be connected');
+  }, []);
 
   const upsertCampaign = (c: MarketingCampaign) => setCampaigns((list) => (list?.some((x) => x.id === c.id) ? list.map((x) => (x.id === c.id ? c : x)) : [c, ...(list ?? [])]));
   const upsertPost = (p: MarketingPost) => setPosts((list) => list.map((x) => (x.id === p.id ? p : x)));
@@ -82,14 +107,14 @@ export function Marketing({ brandId, websiteUrl }: { brandId: string; websiteUrl
             </button>
           ))}
         </div>
-        {meta && !meta.connected && tab !== 'connection' && (
+        {meta && linkedin && !meta.connected && !linkedin.connected && tab !== 'connection' && (
           <button type="button" onClick={() => setTab('connection')} className="text-[13px] text-amber-600 hover:underline">
-            Meta is not connected yet: the AI can plan and write, launching needs the connection
+            No account connected yet: the AI can plan and write, publishing and replying need a connection
           </button>
         )}
       </div>
 
-      {!campaigns || !meta ? (
+      {!campaigns || !meta || !linkedin ? (
         <div className="space-y-3">
           <Skeleton className="h-48 w-full" />
           <Skeleton className="h-64 w-full" />
@@ -110,9 +135,15 @@ export function Marketing({ brandId, websiteUrl }: { brandId: string; websiteUrl
             />
           )}
           {tab === 'content' && (
-            <ContentCalendar brandId={brandId} meta={meta} posts={posts} onPosts={setPosts} onPost={upsertPost} onRemove={(id) => setPosts((list) => list.filter((p) => p.id !== id))} />
+            <ContentCalendar brandId={brandId} meta={meta} linkedin={linkedin} posts={posts} onPosts={setPosts} onPost={upsertPost} onRemove={(id) => setPosts((list) => list.filter((p) => p.id !== id))} />
           )}
-          {tab === 'connection' && <MetaConnection brandId={brandId} settings={meta} onChange={setMeta} />}
+          {tab === 'inbox' && <Inbox brandId={brandId} connected={Boolean((meta.pageId && meta.hasToken) || linkedin.organizationUrn)} />}
+          {tab === 'connection' && (
+            <div className="space-y-8">
+              <MetaConnection brandId={brandId} settings={meta} onChange={setMeta} />
+              <LinkedInConnection brandId={brandId} settings={linkedin} onChange={setLinkedIn} />
+            </div>
+          )}
         </>
       )}
     </div>

@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { analyzeProspect } from '../agents/analyst.js';
+import { attachPost, type JudgedPost } from '../agents/social-posts.js';
+import { alignSearches, guardRules } from '../agents/search-guard.js';
+import { freshYears } from '../agents/strategist.js';
+import { prisma } from '../lib/db.js';
 import { writeDraft } from '../agents/outreach.js';
 import { findDuplicate } from '../agents/qualifier.js';
 import {
@@ -20,6 +24,7 @@ import { searchWeb } from '../lib/search.js';
 import { errorMessage, normalizeName, truncate } from '../lib/util.js';
 import { StopSignal } from './control.js';
 import type { PipelineHandlers } from './pipeline.js';
+import { huntSourceLinks } from './source-links.js';
 import { LeadTarget } from './target.js';
 import { isFatalError, type Prospect, type RunContext } from './types.js';
 import { WorkerPool } from './workers.js';
@@ -96,6 +101,7 @@ export async function researchBusiness(p: Prospect, ctx: RunContext, worker: str
       await ctx.emit('researcher', 'page_fetched', `Read ${truncate(url, 90)}`, { data: { url, ...w } });
     });
     p.sources.push(...site.pages);
+    if (site.about) p.siteAbout = site.about;
     const emails = [...(p.email ? [p.email] : []), ...site.emails.filter((e) => e.value !== p.email?.value)].slice(0, 3);
     const phones = [...(p.phone ? [p.phone] : []), ...site.phones.filter((ph) => ph.value !== p.phone?.value)].slice(0, 3);
     if (emails.length) {
@@ -243,14 +249,40 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
       const ownHost = hostname(ctx.brand.websiteUrl);
       const seenPages = new Set<string>();
       const strict = Boolean(params.onlyCountries?.length);
-      const searches = params.queries.flatMap((q) => localizedQueries(q, params.countries, strict));
+      // The search guard: every planned search must follow the team's instructions before it runs.
+      const planned = await guardSearches(ctx, params.queries, params.onlyCountries?.length ? params.onlyCountries : params.countries);
+      const searches = planned.flatMap((q) => localizedQueries(q, params.countries, strict));
+
+      // The links the team gave come first: the scouts look on those sites before the planned searches.
+      const linkPosts = new Map<string, JudgedPost>();
+      const pursuer = businessPursuer(
+        ctx,
+        researchers,
+        target,
+        handOff,
+        (p, c) => {
+          const post = linkPosts.get(c.sourceUrl);
+          if (post) attachPost(p, post);
+        },
+        params.onlyCountries,
+      );
+      const pursue = pursuer.pursue;
+      const fromLinks = ctx.brand.sourceLinks.length;
+      if (fromLinks) {
+        await huntSourceLinks(ctx, { scouts, target, pursue, posts: linkPosts });
+        if (target.reached) {
+          await researchers.drain();
+          return;
+        }
+      }
       if (!searches.length) {
         await ctx.emit(
           'scout',
           'no_results',
           `Every planned search names a place outside ${ctx.brand.name}'s countries (${params.countries.map((c) => anyCountryName(c) ?? c).join(', ')}): press “Analyse again” on Lead sources so the AI writes searches for these countries`,
-          { level: 'error' },
+          { level: fromLinks ? 'warn' : 'error' },
         );
+        await researchers.drain();
         return;
       }
       let quiet = true;
@@ -263,8 +295,6 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
       );
       updateAgent('phone', { status: 'idle', currentTask: 'Off for web leads: researchers read each business’s contact page' });
 
-      const pursuer = businessPursuer(ctx, researchers, target, handOff, undefined, params.onlyCountries);
-      const pursue = pursuer.pursue;
 
       /** One search: read every result page and hand each business spotted on it to the researchers. */
       const runSearch = async (search: { query: string; country?: string; base: string }, page: number, worker: string) => {
@@ -351,4 +381,42 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
       await writeDraft(lead, ctx);
     },
   };
+}
+
+/**
+ * Holds the run's searches to the team's instructions. Searches that do not follow them are replaced,
+ * and the brand's plan in use is updated too, so Lead sources shows what is really searched.
+ */
+async function guardSearches(ctx: RunContext, queries: string[], countries: readonly string[]): Promise<string[]> {
+  if (!queries.length || !guardRules(ctx.brand)) return queries;
+  updateAgent('scout', { status: 'running', currentTask: `Checking the ${queries.length} planned searches against ${ctx.brand.name}'s instructions` });
+  await ctx.emit('scout', 'search_guard', `Checking the ${queries.length} planned searches against the team's instructions`);
+  let result;
+  try {
+    result = await alignSearches(ctx.brand, queries, countries);
+  } catch (error) {
+    if (isFatalError(error)) throw error;
+    ctx.stats.errors += 1;
+    await ctx.emit('scout', 'search_guard_failed', `Could not check the searches against the instructions (${errorMessage(error)}): running the plan as it is`, { level: 'warn' });
+    return queries;
+  }
+  if (!result.dropped.length && !result.added.length) {
+    await ctx.emit('scout', 'search_guard', `All ${queries.length} planned searches follow the team's instructions`, { level: 'success' });
+    return queries;
+  }
+  await ctx.emit(
+    'scout',
+    'search_guard',
+    `${result.dropped.length} planned search(es) did not follow the team's instructions and were replaced: now searching “${result.added.slice(0, 4).join('”, “')}”${result.added.length > 4 ? ` and ${result.added.length - 4} more` : ''}`,
+    { level: 'warn', data: { dropped: result.dropped, added: result.added } },
+  );
+  const strategy = await prisma.sourceStrategy.findUnique({ where: { id: ctx.brand.id }, select: { applied: true, appliedQueries: true } });
+  if (strategy?.applied) {
+    const inUse = new Set(strategy.appliedQueries.map((q) => q.toLowerCase()));
+    // Only when this run used the plan in use (not searches typed for this run alone).
+    if (queries.every((q) => inUse.has(q.toLowerCase()) || [...inUse].some((u) => freshYears(u).toLowerCase() === q.toLowerCase()))) {
+      await prisma.sourceStrategy.update({ where: { id: ctx.brand.id }, data: { appliedQueries: result.queries } });
+    }
+  }
+  return result.queries;
 }

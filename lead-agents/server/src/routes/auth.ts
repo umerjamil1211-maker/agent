@@ -28,7 +28,8 @@ declare module 'fastify' {
 }
 
 /** Routes anyone may call. Everything else needs a signed-in session. */
-const PUBLIC_ROUTES = new Set(['GET /api/health', 'POST /api/auth/login']);
+// The LinkedIn callback is a redirect from linkedin.com: it carries a signed state instead of a session.
+const PUBLIC_ROUTES = new Set(['GET /api/health', 'POST /api/auth/login', 'GET /api/social/linkedin/callback']);
 
 /**
  * Header every state-changing request from the dashboard carries. A plain HTML form on another site

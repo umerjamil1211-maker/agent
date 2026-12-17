@@ -181,6 +181,7 @@ export async function qualifyProspect(p: Prospect, ctx: RunContext): Promise<Lea
     email: p.email,
     phone: p.phone,
     fitScore: p.analysis?.fitScore ?? 0,
+    competitor: p.analysis?.competitor ?? p.analysis?.instructionBreak,
     suppressed: await isSuppressed(p),
     contactedRecently: await contactedRecently(p, ctx.brand.id),
     fitThreshold: config.FIT_THRESHOLD,

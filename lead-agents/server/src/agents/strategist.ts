@@ -1,3 +1,4 @@
+import { alignSearches, guardRules } from './search-guard.js';
 import { load, type CheerioAPI } from 'cheerio';
 import { z } from 'zod';
 import { bus } from '../events/bus.js';
@@ -248,11 +249,12 @@ const WEB_PROMPT = `You are the Source strategist. The client's customers are fo
 
 Return:
 - queries: 8 to 12 Google search queries, each with "why" (one sentence: which customers it finds and what signal). Good queries find:
-  - customers showing a buying signal: new openings, launches, expansions, funding, tenders and RFPs, "hiring" posts for work the client does, events, admissions;
+  - customers showing a buying signal: new openings, launches, expansions, funding, tenders and RFPs for the client's kind of service, events, admissions;
   - public business directories and member lists of the customer type, with site: (e.g. "site:yellowpages.ae restaurants Dubai", "chamber of commerce members list Riyadh construction");
   - news of the customer type in the client's markets.
   Write each query as a person would type it into Google, in English, 3-10 words, with the country or city in it when the client has markets. Use quotes or site: only when they help.
   NEVER queries that find the client itself, its competitors (other agencies or consultants offering the same service), job seekers, or how-to articles. Never search linkedin.com, facebook.com or instagram.com.
+  NEVER job posts, salary surveys or "hiring developers / engineers" searches for the work the client itself does: they find companies in the client's own line of work (for a software client: software houses and IT firms), who are competitors, not customers. Never search for companies by the client's own service words ("ERP company", "software house", "IT solutions"): that finds sellers, not buyers. Search for the BUYERS' industries and their signals instead.
 - ideas: 3 to 6 further public sources (business registries, open data portals, tender portals, public directories, trade-show exhibitor lists) that would find this client's customers: name, url (homepage, or "" if unsure), why it fits, and leads (what a lead from it carries).
 
 Rules: public data only. Never bought lists, scraped social networks, or anything behind a login.`;
@@ -451,7 +453,11 @@ const emit = (brandId: string, type: string, message: string, level: 'info' | 's
   bus.event({ brandId, agent: 'system', type, message, level, data: { strategist: true, ...data } });
 
 /** Start reading the brand's site and planning in the background; the row's status tells the outcome. */
-export async function startStrategy(brandId: string, websiteInput?: string, options: { engine?: 'papers' | 'web' } = {}): Promise<void> {
+/**
+ * `reapply`: the team's instructions changed, so a plan the team already uses is replaced by the new
+ * one at once (the same searches would otherwise run on, written for the old instructions).
+ */
+export async function startStrategy(brandId: string, websiteInput?: string, options: { engine?: 'papers' | 'web'; reapply?: boolean } = {}): Promise<void> {
   if (running.has(brandId)) throw new Error('The Source strategist is already analysing this brand’s website');
   const brand = await getBrand(brandId);
   const website = normalizeWebsite(websiteInput || brand.websiteUrl);
@@ -479,6 +485,19 @@ export async function startStrategy(brandId: string, websiteInput?: string, opti
       const plan = await planFromSite(website, pages, async (message) => void (await emit(brandId, 'strategy_profile', `Source strategist: ${message}`)), engine, brand);
 
       let queries = plan.queries;
+      // The searches must follow the team's instructions: those that do not are replaced before testing.
+      if (plan.engine === 'web' && queries.length && guardRules(brand)) {
+        try {
+          const guarded = await alignSearches(brand, queries.map((q) => q.query), brand.countries);
+          if (guarded.dropped.length || guarded.added.length) {
+            const why = new Map(queries.map((q) => [q.query, q.why]));
+            queries = guarded.queries.map((query) => ({ query, why: why.get(query) ?? 'Written to follow the team’s instructions', results: null, sample: [] }));
+            await emit(brandId, 'strategy_guard', `Source strategist: ${guarded.dropped.length} search(es) did not follow the team's instructions and were replaced`, 'warn', { dropped: guarded.dropped, added: guarded.added });
+          }
+        } catch (error) {
+          logger.warn({ err: errorMessage(error), brandId }, 'search guard failed during planning');
+        }
+      }
       if (plan.engine === 'web' && queries.length) {
         await emit(brandId, 'strategy_connecting', `Source strategist: trying ${queries.length} web searches to connect the ones that find customers`);
         let tried = 0;
@@ -511,8 +530,18 @@ export async function startStrategy(brandId: string, websiteInput?: string, opti
           queries: queries as unknown as object[],
           ideas: plan.ideas,
           analyzedAt: new Date(),
+          ...(options.reapply && existing.applied
+            ? plan.engine === 'web'
+              ? queries.length
+                ? { appliedQueries: queries.map((q) => q.query) }
+                : {}
+              : { appliedTopics: plan.topics, appliedSources: plan.sources.filter((s) => s.use).map((s) => s.key) }
+            : {}),
         },
       });
+      if (options.reapply && existing.applied) {
+        await emit(brandId, 'strategy_applied', `Source strategist: the new plan follows the changed instructions and is used from the next run`, 'success');
+      }
       // The brand learns what it sells (when it had no list yet) and how its leads are found.
       const current = await prisma.brand.findUnique({ where: { id: brandId } });
       if (current) {

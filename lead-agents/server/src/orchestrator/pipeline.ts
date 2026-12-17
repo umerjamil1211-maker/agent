@@ -1,6 +1,6 @@
 import type { Lead } from '@prisma/client';
 import { qualifyProspect } from '../agents/qualifier.js';
-import { outsideAllowedCountries } from '../lib/country-gate.js';
+import { outsideAllowedCountries, prospectCountry } from '../lib/country-gate.js';
 import { configureWorkers, updateAgent, workerEnd, workerStart, type Assignment } from '../events/agents.js';
 import { config } from '../config.js';
 import type { AgentKey } from '../events/bus.js';
@@ -215,6 +215,9 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
         });
         return;
       }
+      // The country shown in the leads table: an author's comes from their institution; a business's
+      // from its phones, site and profile before the country the search ran in.
+      if (p.leadType === 'business' || !p.author.country) p.author.country = prospectCountry(p, ctx.brand?.countries ?? []) ?? p.author.country;
       let lead: Lead | null = null;
       try {
         lead = await qualifyProspect(p, ctx);

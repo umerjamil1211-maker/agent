@@ -254,7 +254,7 @@ class RunManager {
       if (mode !== 'LIVE') throw new RunConfigError('Web lead hunting needs live mode: it searches the real web with the model');
       if (!searchConfigured()) throw new RunConfigError('Web lead hunting needs web search: set SEARCH_PROVIDER and SEARCH_API_KEY (or SEARXNG_URL) in server/.env');
       const queries = [...new Set((params.queries?.length ? params.queries : (strategy?.queries ?? [])).map((q) => q.trim()).filter(Boolean))].slice(0, 20);
-      if (!queries.length) {
+      if (!queries.length && !brand.sourceLinks.length) {
         throw new RunConfigError(`No web searches are planned for ${brand.name} yet: open Lead sources, let the AI analyse the website, then press “Use for next runs”`);
       }
       const normalized = {
@@ -379,7 +379,7 @@ class RunManager {
         : params.source === 'social'
           ? `${brand.name}: social media lead hunt started on ${normalizeNetworks(params.networks as string[]).map((n) => NETWORK_LABEL[n]).join(', ')} · ${params.find === 'pages' ? 'business pages' : params.find === 'posts' ? 'posts asking for the service' : 'posts asking for the service, then business pages'}${(params.niches as string[]).length ? ` · your “${(params.niches as string[]).join('”, “')}” first` : ''} · target ${String(params.maxLeads)} leads with an email or phone`
           : params.source === 'web'
-          ? `${brand.name}: web lead hunt started · ${queries.length} AI-planned searches · target ${String(params.maxLeads)} leads with an email or phone`
+          ? `${brand.name}: web lead hunt started · ${brand.sourceLinks.length ? `your ${brand.sourceLinks.length} link(s) first, then ` : ''}${queries.length} AI-planned searches · target ${String(params.maxLeads)} leads with an email or phone`
           : params.source === 'linkedin' && Array.isArray(params.niches)
           ? `${brand.name}: LinkedIn run started · the LinkedIn agent plans buyer searches from the website${(params.niches as string[]).length ? ` and your niches “${(params.niches as string[]).join('”, “')}”` : ''} · target ${String(params.maxLeads)} leads with an email or phone`
           : params.source === 'linkedin'

@@ -1,4 +1,5 @@
 import { normalizeNetworks } from '../lib/socials.js';
+import { MAX_SOURCE_LINKS, normalizeSourceLinks } from '../lib/source-links.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { bus } from '../events/bus.js';
@@ -38,6 +39,10 @@ const brandCreate = z.object({
   countries: z.array(z.string().trim().length(2)).max(12).optional(),
   /** Social networks to find leads on (instagram, facebook, x, tiktok, linkedin, reddit). */
   socials: z.array(z.string().trim().max(20)).max(10).optional(),
+  /** Sites to look for leads on first (a directory, a Facebook group ...); optional. */
+  sourceLinks: z.array(z.string().trim().max(500)).max(MAX_SOURCE_LINKS).optional(),
+  /** What every agent of this brand should follow (stored as the "All agents" instructions). */
+  instructions: instructionsSchema.optional(),
   /** Read the website with the Source strategist right away (default on). */
   analyze: z.boolean().default(true),
 });
@@ -52,6 +57,7 @@ const brandUpdate = z.object({
   services: z.array(z.string().trim().min(2).max(80)).max(12).optional(),
   countries: z.array(z.string().trim().length(2)).max(12).optional(),
   socials: z.array(z.string().trim().max(20)).max(10).optional(),
+  sourceLinks: z.array(z.string().trim().max(500)).max(MAX_SOURCE_LINKS).optional(),
   senderName: z.string().trim().max(80).nullable().optional(),
   address: z.string().trim().max(200).nullable().optional(),
   logoUrl: z
@@ -130,6 +136,7 @@ export async function workspaces() {
           logoUrl: b.logoUrl,
           countries: normalizeCountryCodes(b.countries).map((code) => ({ code, name: anyCountryName(code) ?? code })),
           socials: normalizeNetworks(b.socials),
+          sourceLinks: normalizeSourceLinks(b.sourceLinks),
           instructions: parseInstructions(b.instructions),
           channels: {
             mailboxes: mailboxes.find((m) => m.brandId === b.id)?._count._all ?? 0,
@@ -227,7 +234,7 @@ export async function brandRoutes(app: FastifyInstance) {
       const slug = await uniqueSlug(body.name, async (s) => (await prisma.brand.count({ where: { slug: s } })) > 0);
       const position = await prisma.brand.count({ where: { categoryId: category.id } });
       const brand = await prisma.brand.create({
-        data: { categoryId: category.id, name: body.name, slug, websiteUrl, color: body.color ?? category.color, position, senderName: `The ${body.name} team`, countries: normalizeCountryCodes(body.countries), socials: normalizeNetworks(body.socials) },
+        data: { categoryId: category.id, name: body.name, slug, websiteUrl, color: body.color ?? category.color, position, senderName: `The ${body.name} team`, countries: normalizeCountryCodes(body.countries), socials: normalizeNetworks(body.socials), sourceLinks: normalizeSourceLinks(body.sourceLinks), instructions: mergeInstructions({}, body.instructions ?? {}) },
       });
       await bus.event({ brandId: brand.id, agent: 'system', type: 'brand_created', level: 'success', message: `${brand.name} added to ${category.name}` });
       if (body.analyze) await startStrategy(brand.id, websiteUrl);
@@ -244,7 +251,7 @@ export async function brandRoutes(app: FastifyInstance) {
       const existing = await prisma.brand.findUnique({ where: { id: request.params.id } });
       if (!existing) return reply.code(404).send({ error: 'Brand not found' });
       if (body.categoryId && !(await prisma.category.count({ where: { id: body.categoryId } }))) return reply.code(404).send({ error: 'Category not found' });
-      const { services, websiteUrl, logoUrl, instructions, countries, socials, ...rest } = body;
+      const { services, websiteUrl, logoUrl, instructions, countries, socials, sourceLinks, ...rest } = body;
       const brand = await prisma.brand.update({
         where: { id: existing.id },
         data: {
@@ -253,13 +260,27 @@ export async function brandRoutes(app: FastifyInstance) {
           ...(logoUrl !== undefined ? { logoUrl: logoUrl || null } : {}),
           ...(countries ? { countries: normalizeCountryCodes(countries) } : {}),
           ...(socials ? { socials: normalizeNetworks(socials) } : {}),
+          ...(sourceLinks ? { sourceLinks: normalizeSourceLinks(sourceLinks) } : {}),
           ...(instructions ? { instructions: mergeInstructions(existing.instructions, instructions) } : {}),
           ...(services ? { services: parseServices(services) as unknown as object[] } : {}),
         },
       });
       forgetBrand(brand.id);
+      // New instructions for the searches: the Source strategist plans again with them, so the next
+      // run searches for what the team asked, not for what the old plan was written for.
+      let replanning = false;
+      if (instructions) {
+        const before = parseInstructions(existing.instructions);
+        const after = parseInstructions(brand.instructions);
+        if ((before.all ?? '') !== (after.all ?? '') || (before.strategist ?? '') !== (after.strategist ?? '')) {
+          if (!strategistBusy(brand.id) && (await prisma.sourceStrategy.count({ where: { id: brand.id } }))) {
+            await startStrategy(brand.id, undefined, { reapply: true }).catch(() => undefined);
+            replanning = true;
+          }
+        }
+      }
       brandsChanged();
-      return brand;
+      return { ...brand, replanning };
     } catch (error) {
       return fail(reply, error);
     }

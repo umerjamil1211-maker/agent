@@ -98,6 +98,21 @@ const schema = z.object({
 
   // Logo shown at the top of every outreach email (HTML part). Empty = no logo.
   EMAIL_LOGO_URL: z.string().default('https://macwillpublishers.com/assets/img/resource/logo%20of%20Macwill%20Publishers%202.webp'),
+
+  // LinkedIn app (developer.linkedin.com → My apps) for connecting brands' LinkedIn accounts.
+  LINKEDIN_CLIENT_ID: optionalString,
+  LINKEDIN_CLIENT_SECRET: optionalString,
+  // Must be listed under the app's Auth → Authorized redirect URLs, exactly.
+  LINKEDIN_REDIRECT_URL: z.string().default('http://localhost:4000/api/social/linkedin/callback'),
+  // LinkedIn REST API version (YYYYMM). LinkedIn retires each version after about a year.
+  LINKEDIN_API_VERSION: z.string().regex(/^\d{6}$/).default('202610'),
+  // true once LinkedIn approved the app for the Community Management API: the agent then also posts
+  // as the company page and answers comments on its posts.
+  LINKEDIN_PAGES: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+  // Where the browser goes back to after connecting an account. Empty = the first CORS_ORIGIN.
+  DASHBOARD_URL: optionalString,
+  // How often new comments and messages are fetched and drafted (0 = only when "Check now" is pressed).
+  INBOX_SYNC_MINUTES: z.coerce.number().int().min(0).max(1440).default(10),
 });
 
 const parsed = schema.safeParse(process.env);

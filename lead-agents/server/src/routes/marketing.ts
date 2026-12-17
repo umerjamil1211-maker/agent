@@ -1,7 +1,9 @@
 import type { MarketingAd, MarketingCampaign, MarketingPost, MetaAdsSettings } from '@prisma/client';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { adviseOnResults, contentPlan, moreAds, planCampaign } from '../agents/marketer.js';
+import { adviseOnResults, contentPlan, moreAds, planCampaign, POST_PLATFORMS } from '../agents/marketer.js';
+import { getLinkedInSettings, LinkedInError, publishLinkedInPost } from '../lib/linkedin-api.js';
+import { pageConnectionOf } from '../lib/meta-inbox.js';
 import { bus } from '../events/bus.js';
 import { BrandNotFound, getBrand, resolveBrandId } from '../lib/brands.js';
 import { prisma } from '../lib/db.js';
@@ -74,7 +76,7 @@ const adPatch = z.object({
 const postsBody = z.object({
   days: z.number().int().min(1).max(14).default(7),
   focus: z.string().trim().max(1000).default(''),
-  platforms: z.array(z.enum(['facebook', 'instagram'])).min(1).max(2).default(['facebook', 'instagram']),
+  platforms: z.array(z.enum(POST_PLATFORMS)).min(1).max(POST_PLATFORMS.length).default(['facebook', 'instagram']),
 });
 
 const postPatch = z.object({
@@ -98,7 +100,7 @@ async function brandOf(request: FastifyRequest): Promise<string> {
 function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof z.ZodError) return reply.code(400).send({ error: error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   if (error instanceof Refused) return reply.code(409).send({ error: error.message });
-  if (error instanceof MetaError) return reply.code(502).send({ error: error.message });
+  if (error instanceof MetaError || error instanceof LinkedInError) return reply.code(502).send({ error: error.message });
   if (error instanceof BrandNotFound) return reply.code(404).send({ error: error.message });
   return reply.code(500).send({ error: errorMessage(error) });
 }
@@ -518,13 +520,20 @@ export async function marketingRoutes(app: FastifyInstance) {
   });
 }
 
+const PLATFORM_LABEL: Record<string, string> = { facebook: 'Facebook', instagram: 'Instagram', linkedin: 'LinkedIn', linkedin_page: 'the LinkedIn company page' };
+
 /** Publish one post and record the outcome on it. */
 async function publishOne(post: MarketingPost): Promise<MarketingPost> {
   try {
-    const conn = connectionOf(await getMetaSettings(post.brandId));
-    const externalId = await publishPost(conn, post);
+    let externalId: string;
+    if (post.platform === 'linkedin' || post.platform === 'linkedin_page') {
+      const brand = await getBrand(post.brandId);
+      externalId = await publishLinkedInPost(await getLinkedInSettings(post.brandId), post, brand.name);
+    } else {
+      externalId = await publishPost(pageConnectionOf(await getMetaSettings(post.brandId)), post);
+    }
     const saved = await prisma.marketingPost.update({ where: { id: post.id }, data: { status: 'PUBLISHED', externalId, publishedAt: new Date(), error: null } });
-    await note(post.brandId, 'post_published', `Published on ${post.platform === 'instagram' ? 'Instagram' : 'Facebook'}: “${truncate(post.text, 70)}”`, 'success');
+    await note(post.brandId, 'post_published', `Published on ${PLATFORM_LABEL[post.platform] ?? post.platform}: “${truncate(post.text, 70)}”`, 'success');
     return saved;
   } catch (error) {
     const message = errorMessage(error).slice(0, 1000);

@@ -67,6 +67,48 @@ export function countryOfText(text: string | undefined | null): string | undefin
   return undefined;
 }
 
+/** What a saved lead carries that tells where it is. */
+export interface CountryClues {
+  post?: string | null;
+  phones?: (string | null | undefined)[];
+  website?: string | null;
+  linkedinLocation?: string | null;
+  country?: string | null;
+}
+
+/**
+ * The lead's country for the leads table, best clue first: what its post says, its phones, its
+ * website's country domain, its LinkedIn location, then the country the search ran in. With
+ * `prefer` (the brand's countries), a clue inside them wins. Undefined when nothing tells.
+ */
+export function leadCountry(clues: CountryClues, prefer: readonly string[] = []): string | undefined {
+  const found: string[] = [];
+  const add = (code: string | null | undefined) => {
+    const c = code?.trim().toUpperCase();
+    if (c && anyCountryName(c) && !found.includes(c)) found.push(c);
+  };
+  add(clues.post);
+  for (const phone of clues.phones ?? []) if (phone) add(normalizePhone(phone)?.country);
+  add(countryOfDomain(clues.website));
+  add(countryOfText(clues.linkedinLocation));
+  add(clues.country);
+  return found.find((c) => prefer.includes(c)) ?? found[0];
+}
+
+/** The same clues read from a prospect before it is saved. */
+export function prospectCountry(p: Prospect, prefer: readonly string[] = []): string | undefined {
+  return leadCountry(
+    {
+      post: p.post ? p.author.country : undefined,
+      phones: [p.phone?.value, ...(p.phones ?? []).map((ph) => ph.value)],
+      website: p.website,
+      linkedinLocation: p.linkedin?.location,
+      country: p.author.country,
+    },
+    prefer,
+  );
+}
+
 /**
  * Why the lead is outside the allowed countries ("in Pakistan (phone)"), or undefined when it may be
  * kept. A lead is kept when any clue points inside the allowed countries: a business in Dubai with a

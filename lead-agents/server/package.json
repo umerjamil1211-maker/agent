@@ -15,7 +15,9 @@
     "postinstall": "prisma generate",
     "user:create": "tsx src/cli/user.ts create",
     "user:list": "tsx src/cli/user.ts list",
-    "user:delete": "tsx src/cli/user.ts delete"
+    "user:delete": "tsx src/cli/user.ts delete",
+    "leads:recheck": "tsx src/cli/recheck-competitors.ts",
+    "leads:eval": "tsx src/cli/lead-eval.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.1.0",

@@ -380,6 +380,8 @@ export interface BrandSummary {
   countries: { code: string; name: string }[];
   /** Social networks its social media runs search; empty = Instagram + Facebook. */
   socials?: SocialNetwork[];
+  /** Sites the team pointed the Lead scout at (a directory, a Facebook group ...): searched first in every run. */
+  sourceLinks?: string[];
   /** Where its approved drafts can go out: its own mailboxes (or the .env one for MacWill), its WhatsApp number. */
   channels: { mailboxes: number; envMailbox: boolean; whatsapp: boolean };
   instructions: Instructions;

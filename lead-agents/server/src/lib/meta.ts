@@ -116,15 +116,19 @@ export interface ConnectionCheck {
 
 /** Reads the ad account and Page with the saved token: proves the connection works. */
 export async function checkConnection(s: MetaAdsSettings): Promise<ConnectionCheck> {
-  const conn = connectionOf(s);
-  const account = await graph<{ name?: string; currency?: string; account_status?: number }>(conn, 'GET', conn.adAccount, { fields: 'name,currency,account_status' });
+  if (!s.pageId || !s.accessTokenEnc) throw new MetaError('Fill in the Facebook Page ID and the access token first');
+  const conn = { token: decryptSecret(s.accessTokenEnc), version: s.apiVersion, pageId: s.pageId };
+  // Without an ad account the connection still serves posts and the inbox; ads need one.
+  const account = s.adAccountId
+    ? await graph<{ name?: string; currency?: string; account_status?: number }>(conn, 'GET', adAccountPath(s.adAccountId), { fields: 'name,currency,account_status' })
+    : null;
   const page = await graph<{ name?: string; instagram_business_account?: { id: string; username?: string } }>(conn, 'GET', conn.pageId, {
     fields: 'name,instagram_business_account{id,username}',
   });
   return {
-    accountName: account.name ?? conn.adAccount,
-    currency: account.currency ?? 'USD',
-    accountActive: account.account_status === 1,
+    accountName: account ? (account.name ?? adAccountPath(s.adAccountId!)) : 'No ad account (posts and inbox only)',
+    currency: account?.currency ?? 'USD',
+    accountActive: account ? account.account_status === 1 : true,
     pageName: page.name ?? conn.pageId,
     instagramUserId: page.instagram_business_account?.id ?? null,
     instagramUsername: page.instagram_business_account?.username ?? null,
@@ -325,14 +329,17 @@ export function parseInsights(row: Record<string, unknown> | undefined): Insight
 // ---------------------------------------------------------------- organic posts
 
 /** The Page's own token (posting as the Page needs it; the saved token can read it). */
-async function pageToken(conn: MetaConnection): Promise<string> {
+async function pageToken(conn: PostConnection): Promise<string> {
   const page = await graph<{ access_token?: string }>(conn, 'GET', conn.pageId, { fields: 'access_token' });
   if (!page.access_token) throw new MetaError('The token cannot post as this Page: it needs the pages_manage_posts permission');
   return page.access_token;
 }
 
+/** What publishing a post needs: the Page and its Instagram, no ad account. */
+export type PostConnection = Pick<MetaConnection, 'token' | 'version' | 'pageId' | 'instagramUserId'>;
+
 /** Publish an approved post on the Facebook Page or Instagram. Returns the post's ID on Meta. */
-export async function publishPost(conn: MetaConnection, post: MarketingPost): Promise<string> {
+export async function publishPost(conn: PostConnection, post: MarketingPost): Promise<string> {
   const text = post.link && post.platform === 'instagram' ? `${post.text}\n\n${post.link}` : post.text;
   if (post.platform === 'instagram') {
     if (!conn.instagramUserId) throw new MetaError('No Instagram business account is linked to the Page: link one in Meta Business Suite, then test the connection again');

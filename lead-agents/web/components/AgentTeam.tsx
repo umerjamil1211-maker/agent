@@ -49,6 +49,14 @@ const STEP_ICON: Record<string, LucideIcon> = {
   agent_error: CircleAlert,
   tool_failed: CircleAlert,
   no_contact_skipped: Ban,
+  judging: ScanSearch,
+  leads_spotted: CircleCheck,
+  link_plan: ListFilter,
+  link_unreadable: CircleAlert,
+  posts_dropped: Ban,
+  pages_dropped: Ban,
+  ads_dropped: Ban,
+  country_unknown: Ban,
 };
 
 const LEVEL_TEXT: Record<WorkerStep['level'], string> = {

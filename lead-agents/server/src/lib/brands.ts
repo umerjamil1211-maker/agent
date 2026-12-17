@@ -1,4 +1,5 @@
 import { normalizeNetworks, type SocialNetwork } from './socials.js';
+import { normalizeSourceLinks } from './source-links.js';
 import type { Brand, Category } from '@prisma/client';
 import { prisma } from './db.js';
 import { config } from '../config.js';
@@ -30,6 +31,8 @@ export interface BrandInfo {
   countries: string[];
   /** Social networks the team picked for social media runs; empty = Instagram + Facebook. */
   socials: SocialNetwork[];
+  /** Sites the team pointed the Lead scout at (a directory, a Facebook group ...); searched first in every web and social run. */
+  sourceLinks: string[];
   /** What the team wrote for the agents' system prompts, the category's and the brand's own. */
   instructions: { category: Instructions; brand: Instructions };
   /** From the Source strategist's reading of the website, when it ran. */
@@ -100,6 +103,7 @@ function toInfo(brand: Brand & { category: Category }, profile: Record<string, u
     logoUrl: brand.logoUrl?.trim() || (brand.id === DEFAULT_BRAND_ID ? config.EMAIL_LOGO_URL || null : null),
     countries: normalizeCountryCodes(brand.countries),
     socials: normalizeNetworks(brand.socials),
+    sourceLinks: normalizeSourceLinks(brand.sourceLinks),
     instructions: { category: parseInstructions(brand.category.instructions), brand: parseInstructions(brand.instructions) },
     summary: typeof profile?.summary === 'string' ? profile.summary : brand.description,
     idealCustomers: list(profile?.idealCustomers),

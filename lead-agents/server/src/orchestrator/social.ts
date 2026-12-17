@@ -34,6 +34,7 @@ import { errorMessage, truncate } from '../lib/util.js';
 import { needsPhone, type PipelineHandlers } from './pipeline.js';
 import { LeadTarget } from './target.js';
 import { isFatalError, type Prospect, type RunContext } from './types.js';
+import { huntSourceLinks } from './source-links.js';
 import { businessPursuer } from './web.js';
 import { WorkerPool } from './workers.js';
 
@@ -84,6 +85,8 @@ export function socialHandlers(params: SocialParams): PipelineHandlers {
     async research(ctx, handOff) {
       const target = ctx.target ?? new LeadTarget(params.maxLeads);
       const researchers = new WorkerPool('researcher', Math.max(1, Math.min(10, params.researchers ?? config.RESEARCH_CONCURRENCY)));
+      // Scout sub-agents: each runs one search on one network, so the dashboard shows every one at work.
+      const scouts = new WorkerPool('scout', Math.max(2, config.SCOUT_CONCURRENCY));
       const accounts = new Map<string, JudgedAccount>();
       const posts = new Map<string, JudgedPost>();
       const pursuer = businessPursuer(
@@ -116,12 +119,16 @@ export function socialHandlers(params: SocialParams): PipelineHandlers {
       }
 
       let answerByHand = 0;
-      if (find !== 'pages') {
-        answerByHand = await huntPosts(ctx, target, networks, countries, params.niches, posts, pursuer.pursue, params.onlyCountries ?? []);
+      // The links the team gave come first, then the networks the brand picked.
+      if (ctx.brand.sourceLinks.length) {
+        answerByHand += await huntSourceLinks(ctx, { scouts, target, pursue: pursuer.pursue, posts, goalMet: (found) => target.reached || target.accepted + found >= target.goal });
+      }
+      if (find !== 'pages' && !target.reached && target.accepted + answerByHand < target.goal) {
+        answerByHand += await huntPosts(ctx, scouts, target, networks, countries, params.niches, posts, pursuer.pursue, params.onlyCountries ?? []);
       }
       const pageNetworks = networks.filter((n) => PAGE_NETWORKS.includes(n));
       if (find !== 'posts' && !target.reached && target.accepted + answerByHand < target.goal) {
-        if (pageNetworks.length) await huntPages(ctx, target, pageNetworks, countries, params.niches, accounts, pursuer.pursue);
+        if (pageNetworks.length) await huntPages(ctx, scouts, target, pageNetworks, countries, params.niches, accounts, pursuer.pursue);
         else if (find === 'pages') await ctx.emit('scout', 'no_results', `${on} has no business pages to search: pick Instagram, Facebook, X or TikTok`, { level: 'warn' });
       }
 
@@ -146,6 +153,7 @@ type Pursue = ReturnType<typeof businessPursuer>['pursue'];
 /** Posts asking for the brand's service. Returns how many buyers printed no contact (kept to answer on the post). */
 async function huntPosts(
   ctx: RunContext,
+  scouts: WorkerPool,
   target: LeadTarget,
   networks: SocialNetwork[],
   countries: (string | undefined)[],
@@ -178,89 +186,104 @@ async function huntPosts(
   let processed = 0;
   let answerByHand = 0;
   let unplaced = 0;
-  for (let round = 1; round <= POST_ROUNDS && !target.reached; round++) {
-    let fresh = 0;
-    for (const plan of plans) {
-      for (const network of networks) {
-        for (const country of countries) {
-          if (!(await target.waitForRoom(ctx.control))) return answerByHand;
-          // Buyers to answer on their post count toward the run's target too, so the hunt does not search on forever.
-          if (target.accepted + answerByHand >= target.goal) {
-            await ctx.emit('scout', 'target_reached', `${target.accepted + answerByHand} buyer leads found (${answerByHand} to answer on their post): the target of ${target.goal} is reached`, { level: 'success' });
-            return answerByHand;
-          }
-          await ctx.control.checkpoint();
-          const where = country ? ` in ${anyCountryName(country) ?? country}` : '';
-          updateAgent('scout', { status: 'running', currentTask: `Posts asking for “${plan.topic}”${where} on ${NETWORK_LABEL[network]} · ${target.accepted}/${target.goal} leads`, active: null });
-          let found: { query: string; posts: SocialPost[] };
-          try {
-            found = await searchPosts(plan, network, country, round);
-          } catch (error) {
-            if (isFatalError(error)) throw error;
-            ctx.stats.errors += 1;
-            await ctx.emit('scout', 'search_failed', `${NETWORK_LABEL[network]} search failed: ${errorMessage(error)}`, { level: 'warn', data: { topic: plan.topic, country } });
-            continue;
-          }
-          const unseen = found.posts.filter((p) => !seen.has(p.url));
-          unseen.forEach((p) => seen.add(p.url));
-          fresh += unseen.length;
-          // Adverts ("Cisco switches available, call +971…") are sellers: dropped before the model reads them.
-          const ads = unseen.filter((p) => isSellerAd(p));
-          const fresh_ = unseen.filter((p) => !isSellerAd(p));
-          if (ads.length) {
-            await ctx.emit('scout', 'ads_dropped', `${ads.length} post(s) were adverts by sellers, not requests: left out · ${ads.slice(0, 3).map((p) => truncate(p.title, 60)).join(' · ')}`, {
-              data: { source: network, ads: ads.slice(0, 10).map((p) => ({ title: truncate(p.title, 100), url: p.url })) },
-            });
-          }
-          await ctx.emit('scout', 'search_results', `${found.query}: ${fresh_.length} new post(s)`, {
-            data: { source: network, query: found.query, round, results: fresh_.slice(0, 10).map((p) => ({ title: truncate(p.title, 100), url: p.url })) },
+  // Buyers to answer on their post count toward the run's target too, so the hunt does not search on forever.
+  const goalMet = () => target.reached || target.accepted + answerByHand >= target.goal;
+
+  /** One search on one network, run by one scout sub-agent: search, drop adverts, judge, hand buyers on. */
+  const runSearch = async (plan: IntentPlan, network: SocialNetwork, country: string | undefined, round: number, worker: string): Promise<number> => {
+    const where = country ? ` in ${anyCountryName(country) ?? country}` : '';
+    await ctx.emit('scout', 'search_started', `Searching ${NETWORK_LABEL[network]} for posts asking for “${plan.topic}”${where}`, { data: { topic: plan.topic, network, country, round, worker } });
+    let found: { query: string; posts: SocialPost[] };
+    try {
+      found = await searchPosts(plan, network, country, round);
+    } catch (error) {
+      if (isFatalError(error)) throw error;
+      ctx.stats.errors += 1;
+      await ctx.emit('scout', 'search_failed', `${NETWORK_LABEL[network]} search failed: ${errorMessage(error)}`, { level: 'warn', data: { topic: plan.topic, country, worker } });
+      return 0;
+    }
+    const unseen = found.posts.filter((p) => !seen.has(p.url));
+    unseen.forEach((p) => seen.add(p.url));
+    // Adverts ("Cisco switches available, call +971…") are sellers: dropped before the model reads them.
+    const ads = unseen.filter((p) => isSellerAd(p));
+    const fresh = unseen.filter((p) => !isSellerAd(p));
+    if (ads.length) {
+      await ctx.emit('scout', 'ads_dropped', `${ads.length} post(s) were adverts by sellers, not requests: left out · ${ads.slice(0, 3).map((p) => truncate(p.title, 60)).join(' · ')}`, {
+        data: { source: network, ads: ads.slice(0, 10).map((p) => ({ title: truncate(p.title, 100), url: p.url })), worker },
+      });
+    }
+    await ctx.emit('scout', 'search_results', `${found.query}: ${fresh.length} new post(s)`, {
+      data: { source: network, query: found.query, round, results: fresh.slice(0, 10).map((p) => ({ title: truncate(p.title, 100), url: p.url })), worker },
+    });
+    for (let i = 0; i < fresh.length && !goalMet(); i += JUDGE_BATCH) {
+      await ctx.control.checkpoint();
+      const batch = fresh.slice(i, i + JUDGE_BATCH);
+      await ctx.emit('scout', 'judging', `Reading ${batch.length} ${NETWORK_LABEL[network]} posts: who wants to buy?`, { data: { worker } });
+      let buyers: JudgedPost[];
+      try {
+        buyers = await judgePosts(batch, ctx.brand);
+      } catch (error) {
+        if (isFatalError(error)) throw error;
+        ctx.stats.errors += 1;
+        await ctx.emit('scout', 'agent_error', `Could not read ${NETWORK_LABEL[network]} posts: ${errorMessage(error)}`, { level: 'warn', data: { worker } });
+        continue;
+      }
+      processed += batch.length;
+      updateAgent('scout', { processed });
+      if (batch.length > buyers.length) {
+        await ctx.emit('scout', 'posts_dropped', `${batch.length - buyers.length} of ${batch.length} posts were sellers, job seekers or not about ${ctx.brand.name}'s services`, { data: { worker } });
+      }
+      for (const post of buyers) {
+        if (goalMet()) break;
+        const name = postLeadName(post);
+        // The brand only wants leads from its countries: a post that does not show where it is from is left out.
+        if (onlyCountries.length && !post.country) {
+          unplaced += 1;
+          await ctx.emit('scout', 'country_unknown', `Left out ${name} (wants ${post.need}): the post does not show it is in ${onlyCountries.map((c) => anyCountryName(c) ?? c).join(', ')} · ${post.url}`, {
+            data: { url: post.url, network: post.network, need: post.need, worker },
           });
-          for (let i = 0; i < fresh_.length && !target.reached; i += JUDGE_BATCH) {
-            const batch = fresh_.slice(i, i + JUDGE_BATCH);
-            updateAgent('scout', { status: 'running', currentTask: `Reading ${batch.length} ${NETWORK_LABEL[network]} posts: who wants to buy?` });
-            let buyers: JudgedPost[];
-            try {
-              buyers = await judgePosts(batch, ctx.brand);
-            } catch (error) {
-              if (isFatalError(error)) throw error;
-              ctx.stats.errors += 1;
-              await ctx.emit('scout', 'agent_error', `Could not read ${NETWORK_LABEL[network]} posts: ${errorMessage(error)}`, { level: 'warn' });
-              continue;
-            }
-            processed += batch.length;
-            updateAgent('scout', { processed, queued: [] });
-            if (batch.length > buyers.length) {
-              await ctx.emit('scout', 'posts_dropped', `${batch.length - buyers.length} of ${batch.length} posts were sellers, job seekers or not about ${ctx.brand.name}'s services`);
-            }
-            for (const post of buyers) {
-              if (target.reached || target.accepted + answerByHand >= target.goal) break;
-              const name = postLeadName(post);
-              // The brand only wants leads from its countries: a post that does not show where it is from is left out.
-              if (onlyCountries.length && !post.country) {
-                unplaced += 1;
-                await ctx.emit('scout', 'country_unknown', `Left out ${name} (wants ${post.need}): the post does not show it is in ${onlyCountries.map((c) => anyCountryName(c) ?? c).join(', ')} · ${post.url}`, {
-                  data: { url: post.url, network: post.network, need: post.need },
-                });
-                continue;
-              }
-              // Every buyer becomes a lead: with no email or phone in the post, it is kept under Needs contact to answer on the post.
-              const contactless = !reachablePost(post);
-              if (contactless) answerByHand += 1;
-              judged.set(post.url, post);
-              const who = post.business || post.poster || (post.handle ? `@${post.handle}` : 'Someone');
-              await ctx.emit('scout', 'leads_spotted', `${who} asked on ${NETWORK_LABEL[post.network]} for ${post.need} · fit ${post.fit}${contactless ? ' · no contact in the post: reply on it' : ''}`, {
-                level: 'success',
-                data: { company: name, url: post.url, network: post.network, fit: post.fit, need: post.need, reason: post.reason, emails: post.emails, phones: post.phones },
-              });
-              const candidate = candidateFromPost(post);
-              candidate.query = `Asked for “${plan.topic}” (${NETWORK_LABEL[network]} posts)`;
-              await pursue(candidate);
-            }
-          }
+          continue;
         }
+        // Every buyer becomes a lead: with no email or phone in the post, it is kept under Needs contact to answer on the post.
+        const contactless = !reachablePost(post);
+        if (contactless) answerByHand += 1;
+        judged.set(post.url, post);
+        const who = post.business || post.poster || (post.handle ? `@${post.handle}` : 'Someone');
+        await ctx.emit('scout', 'leads_spotted', `${who} asked on ${NETWORK_LABEL[post.network]} for ${post.need} · fit ${post.fit}${contactless ? ' · no contact in the post: reply on it' : ''}`, {
+          level: 'success',
+          data: { company: name, url: post.url, network: post.network, fit: post.fit, need: post.need, reason: post.reason, emails: post.emails, phones: post.phones, worker },
+        });
+        const candidate = candidateFromPost(post);
+        candidate.query = `Asked for “${plan.topic}” (${NETWORK_LABEL[network]} posts)`;
+        await pursue(candidate);
       }
     }
+    return unseen.length;
+  };
+
+  const searches = plans.flatMap((plan) => networks.flatMap((network) => countries.map((country) => ({ plan, network, country }))));
+  for (let round = 1; round <= POST_ROUNDS && !goalMet(); round++) {
+    let fresh = 0;
+    updateAgent('scout', {
+      status: 'running',
+      currentTask: `Buyer posts, round ${round}: ${searches.length} searches, ${scouts.size} scouts at a time · ${target.accepted}/${target.goal} leads`,
+      active: null,
+      queued: searches.slice(0, 12).map((s, i) => ({ id: `posts-${round}-${i}`, label: truncate(`${s.plan.topic} · ${NETWORK_LABEL[s.network]}${s.country ? ` · ${s.country}` : ''}`, 80) })),
+    });
+    for (const s of searches) {
+      if (goalMet() || !(await target.waitForRoom(ctx.control))) break;
+      await ctx.control.checkpoint();
+      await scouts.run(`${s.plan.topic} · ${NETWORK_LABEL[s.network]}`, `Searching ${NETWORK_LABEL[s.network]} for “${truncate(s.plan.topic, 50)}”`, async (worker) => {
+        if (goalMet()) return;
+        fresh += await runSearch(s.plan, s.network, s.country, round, worker);
+      });
+    }
+    await scouts.drain();
+    updateAgent('scout', { queued: [] });
     if (fresh === 0) break;
+  }
+  if (!target.reached && target.accepted + answerByHand >= target.goal) {
+    await ctx.emit('scout', 'target_reached', `${target.accepted + answerByHand} buyer leads found (${answerByHand} to answer on their post): the target of ${target.goal} is reached`, { level: 'success' });
   }
   if (unplaced) {
     await ctx.emit('scout', 'posts_unplaced', `${unplaced} buyer post(s) left out because they do not say they are in ${ctx.brand.name}'s countries`);
@@ -271,6 +294,7 @@ async function huntPosts(
 /** Public pages of businesses that are likely customers. */
 async function huntPages(
   ctx: RunContext,
+  scouts: WorkerPool,
   target: LeadTarget,
   networks: SocialNetwork[],
   countries: (string | undefined)[],
@@ -300,69 +324,81 @@ async function huntPages(
 
   const seen = new Set<string>();
   let processed = 0;
-  for (let round = 1; round <= MAX_ROUNDS && !target.reached; round++) {
-    let fresh = 0;
-    for (const plan of plans) {
-      for (const network of networks) {
-        for (const country of countries) {
-          if (!(await target.waitForRoom(ctx.control))) return;
-          await ctx.control.checkpoint();
-          const where = country ? ` in ${anyCountryName(country) ?? country}` : '';
-          updateAgent('scout', { status: 'running', currentTask: `Pages, round ${round}: ${plan.niche}${where} on ${NETWORK_LABEL[network]} · ${target.accepted}/${target.goal} leads`, active: null });
-          let found: { query: string; accounts: SocialAccount[] };
-          try {
-            found = await searchAccounts(plan, network, country, round);
-          } catch (error) {
-            if (isFatalError(error)) throw error;
-            ctx.stats.errors += 1;
-            await ctx.emit('scout', 'search_failed', `${NETWORK_LABEL[network]} search failed: ${errorMessage(error)}`, { level: 'warn', data: { niche: plan.niche, country } });
-            continue;
-          }
-          const fresh_ = found.accounts.filter((a) => !seen.has(a.url));
-          fresh_.forEach((a) => seen.add(a.url));
-          fresh += fresh_.length;
-          await ctx.emit('scout', 'search_results', `${found.query}: ${fresh_.length} new page(s)`, {
-            data: { source: network, query: found.query, round, results: fresh_.slice(0, 10).map((a) => ({ title: a.name, url: a.url })) },
-          });
-          if (!fresh_.length) continue;
-          updateAgent('scout', { queued: fresh_.slice(0, 12).map((a) => ({ id: a.url, label: truncate(`${a.name} · ${NETWORK_LABEL[a.network]}`, 80) })) });
 
-          for (let i = 0; i < fresh_.length && !target.reached; i += JUDGE_BATCH) {
-            const batch = fresh_.slice(i, i + JUDGE_BATCH);
-            updateAgent('scout', { status: 'running', currentTask: `Rating ${batch.length} ${NETWORK_LABEL[network]} pages against ${ctx.brand.name}` });
-            let good: JudgedAccount[];
-            try {
-              good = await judgeAccounts(batch, ctx.brand);
-            } catch (error) {
-              if (isFatalError(error)) throw error;
-              ctx.stats.errors += 1;
-              await ctx.emit('scout', 'agent_error', `Could not rate ${NETWORK_LABEL[network]} pages: ${errorMessage(error)}`, { level: 'warn' });
-              continue;
-            }
-            processed += batch.length;
-            updateAgent('scout', { processed, queued: [] });
-            const kept = new Set(good.map((g) => g.url));
-            const dropped = batch.filter((b) => !kept.has(b.url));
-            if (dropped.length) {
-              await ctx.emit('scout', 'pages_dropped', `Not a fit for ${ctx.brand.name}: ${dropped.slice(0, 5).map((d) => d.name).join(', ')}${dropped.length > 5 ? ` and ${dropped.length - 5} more` : ''}`, {
-                data: { pages: dropped.map((d) => ({ name: d.name, url: d.url })) },
-              });
-            }
-            for (const account of good) {
-              if (target.reached) break;
-              judged.set(account.url, account);
-              await ctx.emit('scout', 'leads_spotted', `${account.business} on ${NETWORK_LABEL[account.network]} · fit ${account.fit}: ${truncate(account.reason, 110)}`, {
-                level: 'success',
-                data: { company: account.business, url: account.url, network: account.network, fit: account.fit, reason: account.reason },
-              });
-              const candidate = candidateFromAccount(account);
-              candidate.query = `${plan.niche} (${NETWORK_LABEL[network]})`;
-              await pursue(candidate);
-            }
-          }
-        }
+  /** One search on one network, run by one scout sub-agent: search, rate the pages, hand good ones on. */
+  const runSearch = async (plan: SocialPlan, network: SocialNetwork, country: string | undefined, round: number, worker: string): Promise<number> => {
+    const where = country ? ` in ${anyCountryName(country) ?? country}` : '';
+    await ctx.emit('scout', 'search_started', `Searching ${NETWORK_LABEL[network]} for ${plan.niche} pages${where}`, { data: { niche: plan.niche, network, country, round, worker } });
+    let found: { query: string; accounts: SocialAccount[] };
+    try {
+      found = await searchAccounts(plan, network, country, round);
+    } catch (error) {
+      if (isFatalError(error)) throw error;
+      ctx.stats.errors += 1;
+      await ctx.emit('scout', 'search_failed', `${NETWORK_LABEL[network]} search failed: ${errorMessage(error)}`, { level: 'warn', data: { niche: plan.niche, country, worker } });
+      return 0;
+    }
+    const fresh = found.accounts.filter((a) => !seen.has(a.url));
+    fresh.forEach((a) => seen.add(a.url));
+    await ctx.emit('scout', 'search_results', `${found.query}: ${fresh.length} new page(s)`, {
+      data: { source: network, query: found.query, round, results: fresh.slice(0, 10).map((a) => ({ title: a.name, url: a.url })), worker },
+    });
+    for (let i = 0; i < fresh.length && !target.reached; i += JUDGE_BATCH) {
+      await ctx.control.checkpoint();
+      const batch = fresh.slice(i, i + JUDGE_BATCH);
+      await ctx.emit('scout', 'judging', `Rating ${batch.length} ${NETWORK_LABEL[network]} pages against ${ctx.brand.name}`, { data: { worker } });
+      let good: JudgedAccount[];
+      try {
+        good = await judgeAccounts(batch, ctx.brand);
+      } catch (error) {
+        if (isFatalError(error)) throw error;
+        ctx.stats.errors += 1;
+        await ctx.emit('scout', 'agent_error', `Could not rate ${NETWORK_LABEL[network]} pages: ${errorMessage(error)}`, { level: 'warn', data: { worker } });
+        continue;
+      }
+      processed += batch.length;
+      updateAgent('scout', { processed });
+      const kept = new Set(good.map((g) => g.url));
+      const dropped = batch.filter((b) => !kept.has(b.url));
+      if (dropped.length) {
+        await ctx.emit('scout', 'pages_dropped', `Not a fit for ${ctx.brand.name}: ${dropped.slice(0, 5).map((d) => d.name).join(', ')}${dropped.length > 5 ? ` and ${dropped.length - 5} more` : ''}`, {
+          data: { pages: dropped.map((d) => ({ name: d.name, url: d.url })), worker },
+        });
+      }
+      for (const account of good) {
+        if (target.reached) break;
+        judged.set(account.url, account);
+        await ctx.emit('scout', 'leads_spotted', `${account.business} on ${NETWORK_LABEL[account.network]} · fit ${account.fit}: ${truncate(account.reason, 110)}`, {
+          level: 'success',
+          data: { company: account.business, url: account.url, network: account.network, fit: account.fit, reason: account.reason, worker },
+        });
+        const candidate = candidateFromAccount(account);
+        candidate.query = `${plan.niche} (${NETWORK_LABEL[network]})`;
+        await pursue(candidate);
       }
     }
+    return fresh.length;
+  };
+
+  const searches = plans.flatMap((plan) => networks.flatMap((network) => countries.map((country) => ({ plan, network, country }))));
+  for (let round = 1; round <= MAX_ROUNDS && !target.reached; round++) {
+    let fresh = 0;
+    updateAgent('scout', {
+      status: 'running',
+      currentTask: `Business pages, round ${round}: ${searches.length} searches, ${scouts.size} scouts at a time · ${target.accepted}/${target.goal} leads`,
+      active: null,
+      queued: searches.slice(0, 12).map((s, i) => ({ id: `pages-${round}-${i}`, label: truncate(`${s.plan.niche} · ${NETWORK_LABEL[s.network]}${s.country ? ` · ${s.country}` : ''}`, 80) })),
+    });
+    for (const s of searches) {
+      if (!(await target.waitForRoom(ctx.control))) break;
+      await ctx.control.checkpoint();
+      await scouts.run(`${s.plan.niche} · ${NETWORK_LABEL[s.network]}`, `Searching ${NETWORK_LABEL[s.network]} for ${truncate(s.plan.niche, 50)} pages`, async (worker) => {
+        if (target.reached) return;
+        fresh += await runSearch(s.plan, s.network, s.country, round, worker);
+      });
+    }
+    await scouts.drain();
+    updateAgent('scout', { queued: [] });
     if (fresh === 0) break; // the index has nothing new for these business types
   }
 }
