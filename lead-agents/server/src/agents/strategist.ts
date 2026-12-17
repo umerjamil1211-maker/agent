@@ -355,9 +355,10 @@ export async function planFromSite(
   pages: SitePage[],
   onStep: (message: string) => Promise<void> = async () => undefined,
   forceEngine?: 'papers' | 'web',
-  brand?: InstructionSource,
+  brand?: InstructionSource & { countries?: string[] },
 ): Promise<StrategyPlan> {
   const extra = brand ? instructionsBlock(brand, 'strategist') : '';
+  const only = brand?.countries ?? [];
   const today = new Date().toISOString().slice(0, 10);
   const site = `Today is ${today}: searches must find current news, so use this year, never an earlier one.\nClient website: ${website}\n\n${siteText(pages)}`;
   const profile = await ask(ProfileSchema, 'client_profile', PROFILE_PROMPT + extra, site);
@@ -369,7 +370,7 @@ export async function planFromSite(
     { summary: profile.summary, offerings: profile.offerings, idealCustomers: profile.idealCustomers, buyingSignals: profile.buyingSignals, markets: profile.countries },
     null,
     2,
-  )}`;
+  )}${onlyCountriesNote(only)}`;
   const ownHost = (() => {
     try {
       return new URL(website).hostname;
@@ -379,10 +380,17 @@ export async function planFromSite(
   })();
   if (engine === 'papers') {
     const papers = await ask(PapersPlanSchema, 'papers_plan', PAPERS_PROMPT + extra, brief);
-    return cleanPlan({ ...profile, engine, ...papers, queries: [] }, ownHost);
+    return cleanPlan({ ...profile, engine, ...papers, queries: [], countries: only.length ? only : profile.countries }, ownHost);
   }
   const web = await ask(WebPlanSchema, 'web_plan', WEB_PROMPT + extra, brief);
-  return cleanPlan({ ...profile, engine, topics: [], sources: [], ideas: web.ideas, queries: web.queries }, ownHost);
+  return cleanPlan({ ...profile, engine, topics: [], sources: [], ideas: web.ideas, queries: web.queries, countries: only.length ? only : profile.countries }, ownHost);
+}
+
+/** Tells the planner the team wants leads from these countries only. */
+export function onlyCountriesNote(only: readonly string[]): string {
+  if (!only.length) return '';
+  const names = only.map((c) => anyCountryName(c) ?? c).join(', ');
+  return `\n\nThe team wants customers ONLY in these countries: ${names}. Every search must look for customers in one of them (name the country or one of its cities); write no search for any other place, even if the website names other markets.`;
 }
 
 /**

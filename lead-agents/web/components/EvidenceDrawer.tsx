@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { MessageCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, post } from '@/lib/api';
-import { clockTime, DISCOVERY_LABEL, hostPath, MISSING_LABEL, relative, serviceLabel, shortDate, SOURCE_LABEL } from '@/lib/format';
+import { clockTime, DISCOVERY_LABEL, hostPath, MISSING_LABEL, postToAnswer, relative, serviceLabel, shortDate, SOURCE_LABEL } from '@/lib/format';
 import type { ContactEntry, Lead, LeadDetail } from '@/lib/types';
 import { IconCheck, IconExternal, IconLinkedIn, IconMail, IconPhone, IconRefresh, IconShield, IconX } from './icons';
 import { Button, cx, FitScore, Flag, LeadStatusBadge } from './shared';
@@ -258,6 +258,21 @@ export function EvidenceDrawer({ leadId, live, services, runActive, whatsappRead
 
         {lead && (
           <div className="flex-1 overflow-y-auto">
+            {lead.status === 'NEEDS_CONTACT' && postToAnswer(lead) && (
+              <div className="mx-6 mb-3 flex items-center justify-between gap-3 rounded-lg bg-brand-50 px-4 py-3 ring-1 ring-inset ring-brand-200 dark:bg-brand-500/10 dark:ring-brand-500/30">
+                <div className="text-[13px] text-ink-soft">
+                  Asked in a public {postToAnswer(lead)!.network} post with no email or phone. Answer them on the post.
+                </div>
+                <a
+                  href={postToAnswer(lead)!.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-brand-600 px-3 text-[13px] font-medium text-white hover:bg-brand-700"
+                >
+                  Reply on the post <IconExternal size={12} />
+                </a>
+              </div>
+            )}
             {lead.status === 'NEEDS_CONTACT' && (
               <div className="mx-6 mb-5 flex items-center justify-between gap-3 rounded-lg bg-amber-50 px-4 py-3 ring-1 ring-inset ring-amber-200">
                 <div className="text-[13px] text-amber-900">
@@ -397,7 +412,7 @@ export function EvidenceDrawer({ leadId, live, services, runActive, whatsappRead
               <ul className="space-y-1.5 text-[12.5px]">
                 {(lead.sources ?? []).map((s) => (
                   <li key={s.url} className="flex items-start gap-2">
-                    <span className="mt-px w-[92px] shrink-0 text-ink-muted">{s.type === 'LINKEDIN' ? 'LinkedIn' : SOURCE_LABEL[s.type as keyof typeof SOURCE_LABEL] ?? s.type}</span>
+                    <span className="mt-px w-[92px] shrink-0 text-ink-muted">{s.type === 'LINKEDIN' ? 'LinkedIn' : s.type === 'INSTAGRAM' ? 'Instagram' : s.type === 'FACEBOOK' ? 'Facebook' : s.type === 'X' ? 'X (Twitter)' : s.type === 'TIKTOK' ? 'TikTok' : s.type === 'REDDIT' ? 'Reddit' : SOURCE_LABEL[s.type as keyof typeof SOURCE_LABEL] ?? s.type}</span>
                     <Ext href={s.url}>{hostPath(s.url)}</Ext>
                   </li>
                 ))}

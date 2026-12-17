@@ -54,6 +54,8 @@ export interface Prospect {
   jobTitle?: string;
   /** Web leads: the planned search that found them, so each search can be scored. */
   sourceQuery?: string;
+  /** A public post where this person asked for the brand's service (social buyer posts). */
+  post?: { url: string; network: string; poster?: string; business?: string };
   author: {
     name: string;
     orcid?: string;
@@ -94,7 +96,7 @@ export interface Prospect {
   linkedin?: LinkedInMatch;
   linkedinChecked?: boolean;
   /** Set when the LinkedIn agent found this author (the paper still comes from OpenAlex). */
-  discoveredVia?: 'linkedin';
+  discoveredVia?: 'linkedin' | 'instagram' | 'facebook' | 'x' | 'tiktok' | 'reddit';
 }
 
 export interface RunStats {
@@ -159,6 +161,8 @@ export interface RunContext {
 export function isFatalError(error: unknown): boolean {
   const e = error as { status?: unknown; code?: unknown; message?: unknown } | null;
   if (e?.status === 401 || e?.status === 403) return true;
+  // Search account out of credits (or its key refused): no further search can work.
+  if ((error as { name?: unknown } | null)?.name === 'SearchCreditsError') return true;
   // 429 is usually a rate limit (retryable), but "insufficient_quota" / no credits will not fix itself.
   return isQuotaError(error);
 }

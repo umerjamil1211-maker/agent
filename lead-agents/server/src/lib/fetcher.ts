@@ -199,7 +199,7 @@ class PoliteFetcher {
 
   private async store(kind: FetchKind, page: FetchedPage): Promise<void> {
     const key = `${kind}:${page.url}`;
-    const data = { url: page.url, finalUrl: page.finalUrl, status: page.status, contentType: page.contentType, body: page.body, fetchedAt: new Date() };
+    const data = { url: page.url, finalUrl: page.finalUrl, status: page.status, contentType: page.contentType, body: page.body.replaceAll('\u0000', ''), fetchedAt: new Date() };
     await prisma.pageCache.upsert({ where: { key }, create: { key, ...data }, update: data }).catch((error) => {
       logger.warn({ err: errorMessage(error), url: page.url }, 'page cache write failed');
     });

@@ -25,6 +25,7 @@ export async function findDuplicate(p: Prospect, excludeId?: string, brandId: st
   if (p.email) checks.push({ where: { email: p.email.value.toLowerCase() }, reason: `same email ${p.email.value}` });
   if (p.phone) checks.push({ where: { phone: p.phone.value }, reason: `same phone ${p.phone.value}` });
   if (p.linkedin?.url) checks.push({ where: { linkedinUrl: p.linkedin.url }, reason: 'same LinkedIn profile' });
+  if (p.post?.url) checks.push({ where: { sources: { array_contains: [{ url: p.post.url }] } }, reason: 'same post' });
   if (p.author.orcid) checks.push({ where: { orcid: p.author.orcid }, reason: `same ORCID ${p.author.orcid}` });
   if (p.author.openalexId) checks.push({ where: { openalexId: p.author.openalexId }, reason: `same OpenAlex author ${p.author.openalexId}` });
   const doi = normalizeDoi(p.paper.doi);
@@ -186,6 +187,9 @@ export async function qualifyProspect(p: Prospect, ctx: RunContext): Promise<Lea
     recontactDays: config.RECONTACT_DAYS,
   });
 
+  if (decision.status === 'NEEDS_CONTACT' && p.post) {
+    decision.reason = `Asked in a public ${postNetworkLabel(p.post.network)} post that prints no email or phone: reply on the post`;
+  }
   const data = leadData(p, decision, ctx);
   const lead = p.existingLeadId
     ? await prisma.lead.update({ where: { id: p.existingLeadId }, data: { ...data, enrichAttempts: { increment: 1 } } })
@@ -204,4 +208,8 @@ export async function qualifyProspect(p: Prospect, ctx: RunContext): Promise<Lea
     data: { status: decision.status, missingFields: decision.missingFields, fitScore: lead.fitScore, reason: decision.reason },
   });
   return lead;
+}
+
+function postNetworkLabel(network: string): string {
+  return ({ instagram: 'Instagram', facebook: 'Facebook', x: 'X', tiktok: 'TikTok', linkedin: 'LinkedIn', reddit: 'Reddit' } as Record<string, string>)[network] ?? network;
 }

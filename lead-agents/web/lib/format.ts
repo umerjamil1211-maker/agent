@@ -44,7 +44,7 @@ export const AGENT_TONE: Record<EventAgent, { dot: string; chip: string; text: s
 
 export const AGENT_ORDER: AgentKey[] = ['linkedin', 'scout', 'researcher', 'phone', 'analyst', 'qualifier', 'outreach'];
 
-export const DISCOVERY_LABEL: Record<string, string> = { openalex: 'OpenAlex', crossref: 'Crossref', pubmed: 'PubMed', linkedin: 'LinkedIn agent' };
+export const DISCOVERY_LABEL: Record<string, string> = { openalex: 'OpenAlex', crossref: 'Crossref', pubmed: 'PubMed', linkedin: 'LinkedIn agent', instagram: 'Instagram', facebook: 'Facebook', x: 'X (Twitter)', tiktok: 'TikTok', reddit: 'Reddit', web: 'Web search' };
 
 export function serviceLabel(key: string, services?: Record<string, string>): string {
   return services?.[key] ?? key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
@@ -86,3 +86,33 @@ export const MISSING_LABEL: Record<string, string> = {
   verified_email: 'MX-valid email',
   personal_phone: 'Personal phone',
 };
+
+const POST_NETWORKS: Record<string, string> = { instagram: 'Instagram', facebook: 'Facebook', x: 'X', tiktok: 'TikTok', linkedin: 'LinkedIn', reddit: 'Reddit' };
+
+/**
+ * The social network a lead was found on (Instagram, Facebook, X, TikTok, Reddit, or a LinkedIn post),
+ * or null. LinkedIn agent leads are not social leads: only a LinkedIn post that asked for the service is.
+ */
+export function socialNetworkOf(lead: { discoverySource: string; paperTitle: string }): string | null {
+  const network = POST_NETWORKS[lead.discoverySource];
+  if (!network) return null;
+  if (lead.discoverySource === 'linkedin' && !/^Asked on LinkedIn/.test(lead.paperTitle)) return null;
+  return network;
+}
+
+/**
+ * A social lead named after its post ("Reddit post in r/dubai: a CRM for a dental clinic"): the
+ * need as the title and "Reddit post · r/dubai" as the line under it. Other names stay as they are.
+ */
+export function socialPostName(name: string): { title: string; where: string } | null {
+  const m = /^(Instagram|Facebook|X \(Twitter\)|X|TikTok|LinkedIn|Reddit) post(?: in ([^:]+))?:\s*(.+)$/.exec(name);
+  return m ? { title: m[3]!, where: `${m[1]} post${m[2] ? ` · ${m[2]}` : ''}` } : null;
+}
+
+/** A buyer who asked in a public social post and printed no contact: the post to answer on. */
+export function postToAnswer(lead: { status: string; discoverySource: string; sources: { url: string }[] }): { url: string; network: string } | null {
+  const network = POST_NETWORKS[lead.discoverySource];
+  const url = lead.sources[0]?.url;
+  if (lead.status !== 'NEEDS_CONTACT' || !network || !url) return null;
+  return { url, network };
+}

@@ -12,10 +12,12 @@ import { DEFAULT_TOPICS } from '../lib/services.js';
 import { pickSources } from '../agents/researcher/discovery.js';
 import { appliedStrategy } from '../agents/strategist.js';
 import { errorMessage } from '../lib/util.js';
-import { normalizeCountryCodes, normalizeTargetCountries } from '../lib/regions.js';
+import { normalizeTargetCountries, runCountries } from '../lib/regions.js';
 import { currentBrandId, withBrand } from '../lib/brand-context.js';
 import { getBrand, resolveBrandId, type BrandInfo } from '../lib/brands.js';
 import { searchConfigured } from '../lib/search.js';
+import { socialHandlers, type SocialFind } from './social.js';
+import { DEFAULT_NETWORKS, NETWORK_LABEL, normalizeNetworks, type SocialNetwork } from '../lib/socials.js';
 import { webHandlers } from './web.js';
 import { RunControl, StopSignal } from './control.js';
 import { LeadTarget } from './target.js';
@@ -37,7 +39,11 @@ export interface StartParams {
    * papers = OpenAlex / Crossref / PubMed (default for a papers brand); linkedin = the LinkedIn agent
    * finds the authors; web = web searches find businesses and people (always, for a web brand).
    */
-  source?: 'papers' | 'linkedin' | 'web';
+  source?: 'papers' | 'linkedin' | 'web' | 'social';
+  /** Social runs: which networks the Lead scout searches (default: the brand's, else Instagram + Facebook). */
+  networks?: SocialNetwork[];
+  /** Social runs: buyer posts, business pages, or both (default). */
+  find?: SocialFind;
   /** Web brands: the searches to run (default: the applied plan's). */
   queries?: string[];
   /** Sub-agents for this run: parallel researchers and phone hunters. */
@@ -217,12 +223,31 @@ class RunManager {
       if (!linkedinEnabled()) throw new RunConfigError('The LinkedIn agent needs web search (SEARCH_PROVIDER with SEARCH_API_KEY, SEARXNG_URL or OPENAI_API_KEY) and LINKEDIN_LOOKUP not false');
       const normalized = {
         niches: [...new Set((params.topics ?? []).map((t) => t.trim()).filter((t) => t.length >= 2))].slice(0, 10),
-        countries: normalizeCountryCodes(params.countries?.length ? params.countries : strategy?.countries),
+        countries: runCountries(params.countries, brand.countries, strategy?.countries),
+        onlyCountries: brand.countries,
         maxLeads,
         researchers,
       };
       const runParams = { kind: 'discovery', source: 'linkedin', ...normalized, ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
       return this.launch(brand, mode, runParams, linkedinWebHandlers(normalized), maxLeads, options);
+    }
+
+    // A service brand's social run: businesses found through their public Instagram / Facebook pages.
+    if (brand.engine === 'web' && params.source === 'social') {
+      if (mode !== 'LIVE') throw new RunConfigError('The social media search needs live mode: it searches real pages');
+      if (!searchConfigured()) throw new RunConfigError('Social media leads need web search: set SEARCH_PROVIDER and SEARCH_API_KEY (or SEARXNG_URL) in server/.env');
+      const networks = normalizeNetworks(params.networks);
+      const normalized = {
+        niches: [...new Set((params.topics ?? []).map((t) => t.trim()).filter((t) => t.length >= 2))].slice(0, 10),
+        networks: networks.length ? networks : brand.socials.length ? brand.socials : DEFAULT_NETWORKS,
+        find: params.find ?? 'both',
+        countries: runCountries(params.countries, brand.countries, strategy?.countries),
+        onlyCountries: brand.countries,
+        maxLeads,
+        researchers,
+      };
+      const runParams = { kind: 'discovery', source: 'social', ...normalized, ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
+      return this.launch(brand, mode, runParams, socialHandlers(normalized), maxLeads, options);
     }
 
     if (brand.engine === 'web' || params.source === 'web') {
@@ -234,7 +259,8 @@ class RunManager {
       }
       const normalized = {
         queries,
-        countries: normalizeCountryCodes(params.countries?.length ? params.countries : strategy?.countries),
+        countries: runCountries(params.countries, brand.countries, strategy?.countries),
+        onlyCountries: brand.countries,
         maxLeads,
         researchers,
       };
@@ -245,7 +271,7 @@ class RunManager {
     const sources = pickSources(params.sources?.length ? params.sources : strategy?.sources).map((s) => s.key);
     const normalized = {
       topics: (params.topics?.length ? params.topics : strategy?.topics.length ? strategy.topics : DEFAULT_TOPICS).map((t) => t.trim()).filter(Boolean).slice(0, 10),
-      countries: normalizeTargetCountries(params.countries),
+      countries: normalizeTargetCountries(params.countries?.length ? params.countries : brand.countries),
       maxLeads,
       sinceDays: Math.max(7, Math.min(365, params.sinceDays ?? 60)),
       researchers,
@@ -350,7 +376,9 @@ class RunManager {
         ? `${brand.name}: run continued after a server restart · target ${String(params.maxLeads)} more qualified leads · leads already found are skipped`
         : params.kind === 'reenrich'
         ? `${brand.name}: re-enrich run started for ${String(params.name)} (${mode === 'DEMO' ? 'demo' : 'live'})`
-        : params.source === 'web'
+        : params.source === 'social'
+          ? `${brand.name}: social media lead hunt started on ${normalizeNetworks(params.networks as string[]).map((n) => NETWORK_LABEL[n]).join(', ')} · ${params.find === 'pages' ? 'business pages' : params.find === 'posts' ? 'posts asking for the service' : 'posts asking for the service, then business pages'}${(params.niches as string[]).length ? ` · your “${(params.niches as string[]).join('”, “')}” first` : ''} · target ${String(params.maxLeads)} leads with an email or phone`
+          : params.source === 'web'
           ? `${brand.name}: web lead hunt started · ${queries.length} AI-planned searches · target ${String(params.maxLeads)} leads with an email or phone`
           : params.source === 'linkedin' && Array.isArray(params.niches)
           ? `${brand.name}: LinkedIn run started · the LinkedIn agent plans buyer searches from the website${(params.niches as string[]).length ? ` and your niches “${(params.niches as string[]).join('”, “')}”` : ''} · target ${String(params.maxLeads)} leads with an email or phone`
@@ -551,7 +579,9 @@ class RunManager {
           countries: params.countries as string[] | undefined,
           maxLeads: remaining,
           sinceDays: params.sinceDays as number | undefined,
-          source: params.source === 'linkedin' ? 'linkedin' : params.source === 'web' ? 'web' : 'papers',
+          source: params.source === 'linkedin' ? 'linkedin' : params.source === 'web' ? 'web' : params.source === 'social' ? 'social' : 'papers',
+          networks: Array.isArray(params.networks) ? normalizeNetworks(params.networks as string[]) : undefined,
+          find: params.find === 'posts' || params.find === 'pages' ? params.find : undefined,
           researchers: typeof params.researchers === 'number' ? params.researchers : undefined,
           phoneHunters: typeof params.phoneHunters === 'number' ? params.phoneHunters : undefined,
           sources: Array.isArray(params.sources) ? (params.sources as string[]) : undefined,

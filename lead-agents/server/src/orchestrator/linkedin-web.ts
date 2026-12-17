@@ -31,6 +31,8 @@ export interface LinkedInWebParams {
   niches: string[];
   /** Market countries (ISO2); empty = worldwide. */
   countries: string[];
+  /** The only countries the team takes leads from (ISO2); empty = no limit. */
+  onlyCountries?: string[];
   maxLeads: number;
   researchers?: number;
 }
@@ -51,7 +53,7 @@ export function linkedinWebHandlers(params: LinkedInWebParams): PipelineHandlers
       const pursuer = businessPursuer(ctx, researchers, target, handOff, (p, c) => {
         const profile = judged.get(c.sourceUrl);
         if (profile) attachProfile(p, profile);
-      });
+      }, params.onlyCountries);
       const seenProfiles = new Set<string>();
       const countries: (string | undefined)[] = params.countries.length ? params.countries : [undefined];
       updateAgent('phone', { status: 'idle', currentTask: 'Off for LinkedIn leads: researchers read each company’s contact page' });

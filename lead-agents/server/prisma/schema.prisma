@@ -90,6 +90,10 @@ model Brand {
   address     String?
   /// Logo at the top of the brand's outreach emails (the MacWill brand falls back to EMAIL_LOGO_URL)
   logoUrl     String?
+  /// Countries (ISO2) the brand wants leads from, set by the team; empty = wherever the AI finds its market
+  countries   String[] @default([])
+  /// Social networks the brand's social media runs search (instagram, facebook, x, tiktok, linkedin, reddit); empty = Instagram + Facebook
+  socials     String[] @default([])
   /// Instructions for this brand's agents, after its category's: {all, strategist, finder, analyst, writer}
   instructions Json    @default("{}")
   /// Autopilot: start a lead hunt by itself on these weekdays (0 = Sunday) at this hour (server time)

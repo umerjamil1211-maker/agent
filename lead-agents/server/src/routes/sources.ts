@@ -35,7 +35,9 @@ async function view(id: string) {
       engine: s.engine ?? brand.engine,
       profile: s.profile,
       topics: s.topics,
-      countries: s.countries.map((code) => ({ code, name: anyCountryName(code) ?? code })),
+      // The team's own country list wins over the markets the AI read off the website.
+      countries: (brand.countries.length ? brand.countries : s.countries).map((code) => ({ code, name: anyCountryName(code) ?? code })),
+      countriesLocked: brand.countries.length > 0,
       sources: s.sources,
       queries: (s.queries as { query: string }[] | null)?.map((q) => ({ ...q, query: freshYears(q.query) })) ?? [],
       ideas: s.ideas,

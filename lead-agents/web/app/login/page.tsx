@@ -5,7 +5,7 @@ import { ThemeToggle } from '@/components/ThemeToggle';
 
 export const metadata: Metadata = { title: 'Sign in · Research Work' };
 
-export default function LoginPage() {
+export default function LoginPage() { 
   return (
     <div className="relative flex min-h-svh flex-col items-center justify-center overflow-hidden bg-background p-6 md:p-10">
       {/* soft green light from above, as on the qoder.com hero */}

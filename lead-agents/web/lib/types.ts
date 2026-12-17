@@ -222,7 +222,7 @@ export interface LinkedInJob {
 export type BrandEngine = 'papers' | 'web';
 
 export interface ServerState {
-  brand: { id: string; name: string; websiteUrl: string; engine: BrandEngine; categoryId: string; categoryName: string };
+  brand: { id: string; name: string; websiteUrl: string; engine: BrandEngine; categoryId: string; categoryName: string; socials?: SocialNetwork[] };
   agents: AgentState[];
   run: RunInfo | null;
   activeRuns?: RunInfo[];
@@ -230,10 +230,10 @@ export interface ServerState {
   live: { ready: boolean; missing: string[]; warnings: string[] };
   mailer: boolean;
   whatsapp?: { enabled: boolean; ready: boolean };
-  linkedin?: { enabled: boolean; job: LinkedInJob };
+  linkedin?: { enabled: boolean; job: LinkedInJob; /** Web search for LinkedIn profiles is set up (service brands use it for decision makers). */ search?: boolean };
   llm?: LlmLoad;
   defaultMode: 'live' | 'demo';
-  defaults: { topics: string[]; queries?: string[]; selectedCountries?: string[]; sources?: string[]; strategyApplied?: boolean; countries?: { code: string; name: string }[]; maxLeads: number; sinceDays: number; fitThreshold: number; team?: { scouts?: number; researchers: number; phoneHunters: number; analysts: number; writers: number } };
+  defaults: { topics: string[]; queries?: string[]; selectedCountries?: string[]; sources?: string[]; strategyApplied?: boolean; countries?: { code: string; name: string }[]; countriesLocked?: boolean; maxLeads: number; sinceDays: number; fitThreshold: number; team?: { scouts?: number; researchers: number; phoneHunters: number; analysts: number; writers: number } };
   services: Record<string, string>;
   sourceCatalog?: SourceCatalogEntry[];
 }
@@ -376,6 +376,10 @@ export interface BrandSummary {
   senderName: string | null;
   address: string | null;
   logoUrl: string | null;
+  /** The only countries its agents take leads from; empty = no limit. */
+  countries: { code: string; name: string }[];
+  /** Social networks its social media runs search; empty = Instagram + Facebook. */
+  socials?: SocialNetwork[];
   /** Where its approved drafts can go out: its own mailboxes (or the .env one for MacWill), its WhatsApp number. */
   channels: { mailboxes: number; envMailbox: boolean; whatsapp: boolean };
   instructions: Instructions;
@@ -429,3 +433,5 @@ export interface AgentPrompts {
   brand: { id: string; name: string; engine: BrandEngine };
   agents: { key: Exclude<InstructionKey, 'all'>; label: string; prompt: string }[];
 }
+
+export type SocialNetwork = 'instagram' | 'facebook' | 'x' | 'tiktok' | 'linkedin' | 'reddit';

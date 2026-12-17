@@ -1,8 +1,10 @@
+import { normalizeNetworks, type SocialNetwork } from './socials.js';
 import type { Brand, Category } from '@prisma/client';
 import { prisma } from './db.js';
 import { config } from '../config.js';
 import { DEFAULT_BRAND_ID } from './brand-context.js';
 import { parseInstructions, type Instructions } from './instructions.js';
+import { normalizeCountryCodes } from './regions.js';
 
 export interface BrandService {
   key: string;
@@ -24,6 +26,10 @@ export interface BrandInfo {
   address: string | null;
   /** Logo on top of the brand's emails, or null for none. */
   logoUrl: string | null;
+  /** Countries (ISO2) the team limited the brand's leads to; empty = no limit (the AI's markets apply). */
+  countries: string[];
+  /** Social networks the team picked for social media runs; empty = Instagram + Facebook. */
+  socials: SocialNetwork[];
   /** What the team wrote for the agents' system prompts, the category's and the brand's own. */
   instructions: { category: Instructions; brand: Instructions };
   /** From the Source strategist's reading of the website, when it ran. */
@@ -92,6 +98,8 @@ function toInfo(brand: Brand & { category: Category }, profile: Record<string, u
     senderName: brand.senderName?.trim() || `The ${brand.name} team`,
     address: brand.address?.trim() || null,
     logoUrl: brand.logoUrl?.trim() || (brand.id === DEFAULT_BRAND_ID ? config.EMAIL_LOGO_URL || null : null),
+    countries: normalizeCountryCodes(brand.countries),
+    socials: normalizeNetworks(brand.socials),
     instructions: { category: parseInstructions(brand.category.instructions), brand: parseInstructions(brand.instructions) },
     summary: typeof profile?.summary === 'string' ? profile.summary : brand.description,
     idealCustomers: list(profile?.idealCustomers),

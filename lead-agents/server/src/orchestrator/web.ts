@@ -15,6 +15,7 @@ import {
 import { config } from '../config.js';
 import { updateAgent } from '../events/agents.js';
 import { normalizePhone, verifyMx } from '../lib/contact.js';
+import { anyCountryName } from '../lib/regions.js';
 import { searchWeb } from '../lib/search.js';
 import { errorMessage, normalizeName, truncate } from '../lib/util.js';
 import { StopSignal } from './control.js';
@@ -32,6 +33,8 @@ export interface WebParams {
   queries: string[];
   /** Market countries (ISO2); empty = run each search as written. */
   countries: string[];
+  /** The only countries the team takes leads from (ISO2); empty = no limit. */
+  onlyCountries?: string[];
   maxLeads: number;
   researchers?: number;
 }
@@ -71,7 +74,9 @@ export async function researchBusiness(p: Prospect, ctx: RunContext, worker: str
   }
 
   let website = p.website;
-  if (!website) {
+  if (!website && candidate?.noSiteSearch) {
+    await ctx.emit('researcher', 'post_contacts', `${company}: a person's post, so only the email / phone printed in it is used`, { data: { company, ...w } });
+  } else if (!website) {
     await ctx.emit('researcher', 'site_search', `Looking for the website of ${company}`, { data: { company, ...w } });
     const found = await findCompanySite({ company, country: p.author.country, signal: '', sourceUrl: '', sourceTitle: '' });
     if (found) {
@@ -81,7 +86,9 @@ export async function researchBusiness(p: Prospect, ctx: RunContext, worker: str
       if (found.query) p.sources.push({ url: website, type: 'SEARCH', title: `Search: ${found.query}` });
     }
   }
-  if (!website) {
+  if (!website && candidate?.noSiteSearch) {
+    // Nothing to read: the post's own contacts are all there is.
+  } else if (!website) {
     await ctx.emit('researcher', 'site_not_found', `${company}: no website of its own found`, { level: 'warn', data: { company, ...w } });
   } else {
     await ctx.emit('researcher', 'site_found', `${company}: reading ${hostname(website)}`, { data: { company, website, ...w } });
@@ -110,6 +117,26 @@ export async function researchBusiness(p: Prospect, ctx: RunContext, worker: str
   if (p.phone) ctx.stats.withPhone += 1;
 }
 
+/** The country's name when a lead is known to be outside the allowed countries; undefined when it may be kept. */
+export function outsideCountries(country: string | undefined | null, only: readonly string[]): string | undefined {
+  if (!only.length || !country) return undefined;
+  const code = country.trim().toUpperCase();
+  return only.includes(code) ? undefined : (anyCountryName(code) ?? code);
+}
+
+/**
+ * The country of the lead's phones when every number found is outside the allowed countries (and
+ * there is at least one); fills in the lead's country from its phone when it had none.
+ */
+export function phonesOutside(p: Prospect, only: readonly string[]): string | undefined {
+  const numbers = [...(p.phones ?? []), ...(p.phone ? [p.phone] : [])];
+  const countries = [...new Set(numbers.map((ph) => normalizePhone(ph.value)?.country).filter((c): c is NonNullable<typeof c> => Boolean(c)))];
+  if (!p.author.country && countries.length === 1) p.author.country = countries[0];
+  if (!only.length || !countries.length) return undefined;
+  if (countries.some((c) => only.includes(c))) return undefined;
+  return outsideCountries(countries[0], only);
+}
+
 /**
  * Hands each spotted business to a researcher: dedupes it (within the run and against the CRM), finds
  * its website and published contacts, and passes it on only when it has an email or phone.
@@ -121,15 +148,25 @@ export function businessPursuer(
   target: LeadTarget,
   handOff: (p: Prospect) => void,
   prepare?: (p: Prospect, candidate: WebCandidate) => void,
+  onlyCountries: readonly string[] = [],
 ) {
   const seen = new Set<string>();
   let handed = 0;
-  const leadKey = (c: WebCandidate) => (c.website ? hostname(c.website) : normalizeName(c.company));
+  const leadKey = (c: WebCandidate) => (c.website ? hostname(c.website) : c.noSiteSearch ? c.sourceUrl : normalizeName(c.company));
 
   const pursue = async (candidate: WebCandidate) => {
     const key = leadKey(candidate);
     if (seen.has(key)) return;
     seen.add(key);
+    const elsewhere = outsideCountries(candidate.country, onlyCountries);
+    if (elsewhere) {
+      ctx.stats.discovered += 1;
+      await ctx.emit('qualifier', 'country_skipped', `Skipped ${candidate.company}: it is in ${elsewhere}, outside ${ctx.brand.name}'s countries`, {
+        level: 'warn',
+        data: { company: candidate.company, country: candidate.country, stage: 'spotted' },
+      });
+      return;
+    }
     if (!(await target.waitForRoom(ctx.control))) return;
     const p = prospectFromCandidate(candidate);
     prepare?.(p, candidate);
@@ -155,7 +192,18 @@ export function businessPursuer(
         await ctx.emit('researcher', 'agent_error', `${candidate.company}: ${errorMessage(error)}`, { level: 'error', data: { worker } });
         return;
       }
-      if (!p.email && !p.phone) {
+      // The phone numbers tell where the business really is: one that only has numbers abroad is skipped.
+      const phoneElsewhere = phonesOutside(p, onlyCountries);
+      if (phoneElsewhere) {
+        await ctx.emit('qualifier', 'country_skipped', `Skipped ${candidate.company}: its phone is in ${phoneElsewhere}, outside ${ctx.brand.name}'s countries`, {
+          level: 'warn',
+          data: { company: candidate.company, phone: p.phone?.value, stage: 'researched', worker },
+        });
+        return;
+      }
+      if (!p.email && !p.phone && candidate.keepWithoutContact) {
+        await ctx.emit('researcher', 'post_lead_kept', `${candidate.company}: no email or phone, kept as a lead to answer on the post`, { data: { company: candidate.company, url: candidate.sourceUrl, worker } });
+      } else if (!p.email && !p.phone) {
         ctx.stats.noContact += 1;
         await ctx.emit('researcher', 'no_contact_skipped', `Skipped ${candidate.company}: no published email or phone`, { level: 'warn', data: { worker } });
         return;
@@ -194,7 +242,17 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
       const scouts = new WorkerPool('scout', Math.max(1, config.SCOUT_CONCURRENCY));
       const ownHost = hostname(ctx.brand.websiteUrl);
       const seenPages = new Set<string>();
-      const searches = params.queries.flatMap((q) => localizedQueries(q, params.countries));
+      const strict = Boolean(params.onlyCountries?.length);
+      const searches = params.queries.flatMap((q) => localizedQueries(q, params.countries, strict));
+      if (!searches.length) {
+        await ctx.emit(
+          'scout',
+          'no_results',
+          `Every planned search names a place outside ${ctx.brand.name}'s countries (${params.countries.map((c) => anyCountryName(c) ?? c).join(', ')}): press “Analyse again” on Lead sources so the AI writes searches for these countries`,
+          { level: 'error' },
+        );
+        return;
+      }
       let quiet = true;
 
       await ctx.emit(
@@ -205,7 +263,7 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
       );
       updateAgent('phone', { status: 'idle', currentTask: 'Off for web leads: researchers read each business’s contact page' });
 
-      const pursuer = businessPursuer(ctx, researchers, target, handOff);
+      const pursuer = businessPursuer(ctx, researchers, target, handOff, undefined, params.onlyCountries);
       const pursue = pursuer.pursue;
 
       /** One search: read every result page and hand each business spotted on it to the researchers. */

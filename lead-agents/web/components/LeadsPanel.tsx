@@ -1,17 +1,31 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { MISSING_LABEL, serviceLabel, shortDate } from '@/lib/format';
+import { MISSING_LABEL, postToAnswer, serviceLabel, shortDate, socialNetworkOf, socialPostName } from '@/lib/format';
 import type { Lead, LeadStatus, LinkedInJob, Stats } from '@/lib/types';
 import { IconCheck, IconLinkedIn, IconRefresh, IconSearch } from './icons';
 import { Button, Card, cx, FitScore, Flag, LeadStatusBadge, SectionTitle, SourceBadge } from './shared';
 
-const TABS: { status: LeadStatus; label: string; empty: string }[] = [
-  { status: 'QUALIFIED', label: 'Qualified', empty: 'No qualified leads yet. A lead qualifies with a personal, MX-valid email and a phone, both with sources, and a fit score of 60 or more.' },
+/** Lead tabs: one per status, and Social media, which gathers every lead found on social media whatever its status. */
+type TabKey = LeadStatus | 'SOCIAL';
+
+const TABS: { status: TabKey; label: string; empty: string }[] = [
+  {
+    status: 'QUALIFIED',
+    label: 'Qualified',
+    empty: 'No qualified leads yet. A lead qualifies with a personal, MX-valid email and a phone, both with sources, and a fit score of 60 or more.',
+  },
   { status: 'NEEDS_CONTACT', label: 'Needs contact', empty: 'Leads missing a published email or phone land here, never dropped. Re-enrich them to search again.' },
   { status: 'REJECTED', label: 'Rejected', empty: 'Low-fit, suppressed and recently contacted authors appear here with the reason.' },
   { status: 'CONTACTED', label: 'Contacted', empty: 'Leads move here after a reviewer approves and sends their email.' },
+  {
+    status: 'SOCIAL',
+    label: 'Social media',
+    empty: 'Leads found on Instagram, Facebook, X, TikTok, Reddit and LinkedIn posts appear here, whatever their status. Start a run with “Social media” in Run settings.',
+  },
 ];
+
+const inTab = (lead: Lead, tab: TabKey) => (tab === 'SOCIAL' ? lead.status !== 'REJECTED' && socialNetworkOf(lead) !== null : lead.status === tab);
 
 function Meter({ label, value, count, total }: { label: string; value: number; count: number; total: number }) {
   return (
@@ -122,7 +136,10 @@ function LinkedInBackfill({ job, enabled, onStart }: { job: LinkedInJob | null; 
   if (job?.running) {
     const pct = job.total ? Math.round((job.done / job.total) * 100) : 0;
     return (
-      <div className="flex h-8 items-center gap-2 rounded-lg px-2.5 text-[12px] text-ink-soft ring-1 ring-inset ring-line" title="Looking up public LinkedIn profiles through search results">
+      <div
+        className="flex h-8 items-center gap-2 rounded-lg px-2.5 text-[12px] text-ink-soft ring-1 ring-inset ring-line"
+        title="Looking up public LinkedIn profiles through search results"
+      >
         <IconLinkedIn size={13} className="text-[#0a66c2]" />
         <span className="tabular-nums">
           {job.done}/{job.total} checked · {job.found} found
@@ -162,20 +179,23 @@ interface Props {
 }
 
 export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled, linkedinJob, onOpen, onReenrich, onLinkedInBackfill }: Props) {
-  const [tab, setTab] = useState<LeadStatus>('QUALIFIED');
+  const [tab, setTab] = useState<TabKey>('QUALIFIED');
   const [query, setQuery] = useState('');
   const [pending, setPending] = useState<string | null>(null);
 
   const counts = useMemo(() => {
-    const c: Partial<Record<LeadStatus, number>> = {};
-    for (const l of leads) c[l.status] = (c[l.status] ?? 0) + 1;
+    const c: Partial<Record<TabKey, number>> = {};
+    for (const l of leads) {
+      c[l.status] = (c[l.status] ?? 0) + 1;
+      if (inTab(l, 'SOCIAL')) c.SOCIAL = (c.SOCIAL ?? 0) + 1;
+    }
     return c;
   }, [leads]);
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
     return leads
-      .filter((l) => l.status === tab)
+      .filter((l) => inTab(l, tab))
       .filter((l) => !q || [l.name, l.institution, l.email, l.paperTitle, l.country, l.linkedinHeadline, l.website].some((v) => v?.toLowerCase().includes(q)))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }, [leads, tab, query]);
@@ -256,26 +276,34 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
           </thead>
           <tbody>
             {rows.map((lead) => (
-              <tr
-                key={lead.id}
-                onClick={() => onOpen(lead.id)}
-                className="cursor-pointer border-b border-line/70 align-top transition-colors last:border-0 hover:bg-canvas/60"
-              >
+              <tr key={lead.id} onClick={() => onOpen(lead.id)} className="cursor-pointer border-b border-line/70 align-top transition-colors last:border-0 hover:bg-canvas/60">
                 <td className="py-3 pl-5 pr-3">
                   <div className="flex items-center gap-1.5">
-                    <span className="truncate text-[13.5px] font-medium text-ink">{lead.name}</span>
+                    <span className={cx('text-[13.5px] font-medium text-ink', socialPostName(lead.name) ? 'line-clamp-2' : 'truncate')} title={lead.name}>
+                      {socialPostName(lead.name)?.title ?? lead.name}
+                    </span>
                     <LinkedInLink lead={lead} />
-                    {lead.discoverySource === 'linkedin' && (
-                      <Flag tone="slate" title="Found by the LinkedIn agent">
-                        via LinkedIn
+                    {socialPostName(lead.name) ? null : socialNetworkOf(lead) ? (
+                      <Flag tone="slate" title={`Asked for the service in a public ${socialNetworkOf(lead)} post or page`}>
+                        via {socialNetworkOf(lead)}
                       </Flag>
+                    ) : (
+                      lead.discoverySource === 'linkedin' && (
+                        <Flag tone="slate" title="Found by the LinkedIn agent">
+                          via LinkedIn
+                        </Flag>
+                      )
                     )}
                     {lead.isDemo && <Flag tone="slate">demo</Flag>}
                   </div>
                   <div className="mt-0.5 truncate text-xs text-ink-muted" title={lead.institution ?? undefined}>
-                    {lead.leadType === 'business'
-                      ? [lead.jobTitle, lead.name !== lead.institution ? lead.institution : null, lead.website?.replace(/^https?:\/\/(www\.)?/, '')].filter(Boolean).join(' · ') || 'Business'
-                      : (lead.institution ?? 'Institution unknown')}
+                    {socialPostName(lead.name)
+                      ? socialPostName(lead.name)!.where
+                      : lead.leadType === 'business'
+                        ? [lead.jobTitle, lead.name !== lead.institution ? lead.institution : null, lead.website?.replace(/^https?:\/\/(www\.)?/, '')]
+                            .filter(Boolean)
+                            .join(' · ') || 'Business'
+                        : (lead.institution ?? 'Institution unknown')}
                     {lead.country ? ` · ${lead.country}` : ''}
                   </div>
                 </td>
@@ -290,7 +318,11 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
                     {lead.paperTitle}
                   </div>
                   <div className="mt-0.5 truncate text-xs text-ink-muted">
-                    {lead.leadType === 'business' ? `Found ${shortDate(lead.createdAt)} by web search` : `${lead.journal ?? 'Journal unknown'} · ${shortDate(lead.publishedAt)}`}
+                    {socialNetworkOf(lead)
+                      ? `Found ${shortDate(lead.createdAt)} on ${socialNetworkOf(lead)}`
+                      : lead.leadType === 'business'
+                        ? `Found ${shortDate(lead.createdAt)} by web search`
+                        : `${lead.journal ?? 'Journal unknown'} · ${shortDate(lead.publishedAt)}`}
                   </div>
                 </td>
                 <td className="px-3 py-3">
@@ -323,6 +355,18 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
                           </Flag>
                         ))}
                       </div>
+                      {postToAnswer(lead) && (
+                        <a
+                          href={postToAnswer(lead)!.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="mr-1.5 inline-flex h-8 items-center whitespace-nowrap rounded-md bg-brand-600 px-3 text-[13px] font-medium text-white hover:bg-brand-700"
+                          title={`Asked in a public ${postToAnswer(lead)!.network} post: answer them there`}
+                        >
+                          Reply on {postToAnswer(lead)!.network}
+                        </a>
+                      )}
                       <Button
                         size="sm"
                         className="whitespace-nowrap"

@@ -4,8 +4,9 @@ import { useEffect, useRef, useState } from 'react';
 import { Compass, Minus, Plus, Search } from 'lucide-react';
 import { post } from '@/lib/api';
 import type { Connection } from '@/lib/useLive';
-import type { RunInfo, ServerState } from '@/lib/types';
-import { IconChevronDown, IconLinkedIn, IconPause, IconPlay, IconStop } from './icons';
+import type { RunInfo, ServerState, SocialNetwork } from '@/lib/types';
+import { IconChevronDown, IconInstagram, IconLinkedIn, IconPause, IconPlay, IconStop } from './icons';
+import { DEFAULT_NETWORKS, SocialNetworkPicker, networkList } from './SocialNetworkPicker';
 import { Button, cx } from './shared';
 
 interface Props {
@@ -42,7 +43,10 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
   const [phoneHunters, setPhoneHunters] = useState(3);
   const [source, setSource] = useState<'papers' | 'linkedin'>('papers');
   // A web brand finds customers with web searches, or decision makers on LinkedIn.
-  const [webSource, setWebSource] = useState<'web' | 'linkedin'>('web');
+  const [webSource, setWebSource] = useState<'web' | 'linkedin' | 'social'>('web');
+  const [networks, setNetworks] = useState<SocialNetwork[]>(DEFAULT_NETWORKS);
+  // Posts asking for the brand's service, business pages, or both.
+  const [find, setFind] = useState<'both' | 'posts' | 'pages'>('both');
   const [niches, setNiches] = useState('');
   const [sources, setSources] = useState<string[]>([]);
   const catalog = server?.sourceCatalog ?? [];
@@ -50,13 +54,16 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
   // A web brand finds businesses with the searches its Source strategist planned.
   const web = server?.brand?.engine === 'web';
   const queries = server?.defaults.queries ?? [];
-  const marketCountries = web ? (server?.defaults.countries ?? []) : GULF_COUNTRIES;
+  // The brand's own countries when the team set them (a papers brand: the Gulf ones among them).
+  const locked = Boolean(server?.defaults.countriesLocked);
+  const marketCountries = web || locked ? (server?.defaults.countries ?? []) : GULF_COUNTRIES;
   const panel = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!server) return;
     setMode(server.live.ready || server.brand?.engine === 'web' ? 'live' : 'demo');
     if (server.brand?.engine === 'web') setCountries(server.defaults.selectedCountries ?? []);
+    else if (server.defaults.countriesLocked) setCountries((server.defaults.countries ?? []).map((c) => c.code));
     setTopics((t) => t || server.defaults.topics.join(', '));
     setSources((list) => (list.length ? list : (server.defaults.sources ?? [])));
     setMaxLeads(server.defaults.maxLeads);
@@ -66,6 +73,12 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
       setPhoneHunters(server.defaults.team.phoneHunters);
     }
   }, [server]);
+
+  // The networks the brand picked (Add / Edit brand), each time another brand is opened.
+  const brandSocials = (server?.brand?.socials ?? []).join(',');
+  useEffect(() => {
+    setNetworks(brandSocials ? (brandSocials.split(',') as SocialNetwork[]) : DEFAULT_NETWORKS);
+  }, [server?.brand?.id, brandSocials]);
 
   // A plan applied on the Lead sources page replaces the run's topics and sources.
   const defaultTopics = server?.defaults.topics.join(', ') ?? '';
@@ -104,6 +117,18 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
   };
 
   const start = () => {
+    if (web && webSource === 'social') {
+      return act('/api/runs/start', {
+        mode: 'live',
+        source: 'social',
+        networks,
+        find,
+        topics: niches.split(',').map((t) => t.trim()).filter((t) => t.length >= 2).slice(0, 10),
+        countries,
+        maxLeads,
+        researchers,
+      });
+    }
     if (web && webSource === 'linkedin') {
       return act('/api/runs/start', {
         mode: 'live',
@@ -149,7 +174,7 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
       <div className="flex items-center gap-2">
         <div className="hidden text-right text-xs leading-tight text-ink-muted sm:block">
           <div className="font-medium text-ink">
-            {paused ? 'Paused' : 'Running'} · {run.mode === 'DEMO' ? 'demo' : run.params?.source === 'linkedin' ? 'LinkedIn' : run.params?.source === 'web' ? 'web search' : 'live'}
+            {paused ? 'Paused' : 'Running'} · {run.mode === 'DEMO' ? 'demo' : run.params?.source === 'linkedin' ? 'LinkedIn' : run.params?.source === 'social' ? 'social media' : run.params?.source === 'web' ? 'web search' : 'live'}
           </div>
           <div className="tabular-nums">
             {run.stats?.target ? (
@@ -209,9 +234,9 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
               <span className="mt-3 block text-xs font-medium text-ink-soft" id="web-source-label">
                 Find customers on
               </span>
-              <div className="mt-1 grid grid-cols-2 gap-1 rounded-lg bg-canvas p-1 ring-1 ring-inset ring-line" role="group" aria-labelledby="web-source-label">
-                {(['web', 'linkedin'] as const).map((s) => {
-                  const disabled = s === 'linkedin' && !linkedinReady;
+              <div className="mt-1 grid grid-cols-3 gap-1 rounded-lg bg-canvas p-1 ring-1 ring-inset ring-line" role="group" aria-labelledby="web-source-label">
+                {(['web', 'linkedin', 'social'] as const).map((s) => {
+                  const disabled = s === 'linkedin' && !(server?.linkedin?.search ?? linkedinReady);
                   return (
                     <button
                       key={s}
@@ -226,8 +251,8 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
                         disabled && 'cursor-not-allowed opacity-50 hover:text-ink-muted',
                       )}
                     >
-                      {s === 'linkedin' ? <IconLinkedIn size={13} className="text-[#0a66c2]" /> : <Search className="h-3 w-3" />}
-                      {s === 'web' ? 'Web search' : 'LinkedIn'}
+                      {s === 'linkedin' ? <IconLinkedIn size={13} className="text-[#0a66c2]" /> : s === 'social' ? <IconInstagram size={13} className="text-[#d62976]" /> : <Search className="h-3 w-3" />}
+                      {s === 'web' ? 'Web search' : s === 'linkedin' ? 'LinkedIn' : 'Social media'}
                     </button>
                   );
                 })}
@@ -250,6 +275,67 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
               />
               <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
                 The LinkedIn agent reads what {server.brand?.name ?? 'the brand'} sells from its website analysis, searches public LinkedIn profiles of the people who buy it (founders, owners, heads of the right team), rates each one for fit and drops competitors and job seekers. Researchers then read each company&apos;s own site for its email and phone. Leave niches empty to let the AI choose them.
+              </p>
+            </div>
+          )}
+
+          {web && webSource === 'social' && (
+            <div className="mt-3">
+              <span className="block text-xs font-medium text-ink-soft" id="find-label">
+                Look for
+              </span>
+              <div className="mt-1 grid grid-cols-3 gap-1 rounded-lg bg-canvas p-1 ring-1 ring-inset ring-line" role="group" aria-labelledby="find-label">
+                {(
+                  [
+                    ['both', 'Both'],
+                    ['posts', 'Buyer posts'],
+                    ['pages', 'Business pages'],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    aria-pressed={find === k}
+                    onClick={() => setFind(k)}
+                    className={cx(
+                      'h-7 rounded-md text-[13px] font-medium transition-colors',
+                      find === k ? 'bg-card text-ink shadow-card ring-1 ring-line' : 'text-ink-muted hover:text-ink',
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <span className="mt-3 block text-xs font-medium text-ink-soft" id="networks-label">
+                Networks
+              </span>
+              <div className="mt-1">
+                <SocialNetworkPicker labelledBy="networks-label" value={networks} onChange={setNetworks} required />
+              </div>
+              {find === 'pages' && networks.every((n) => n === 'linkedin' || n === 'reddit') && (
+                <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-400">LinkedIn and Reddit have no business pages to search: add Instagram, Facebook, X or TikTok.</p>
+              )}
+              <label className="mt-3 block text-xs font-medium text-ink-soft" htmlFor="social-niches">
+                {find === 'pages' ? 'Business types' : find === 'posts' ? 'What buyers ask for' : 'What buyers ask for, or business types'}{' '}
+                <span className="font-normal text-ink-muted">(optional, comma separated)</span>
+              </label>
+              <textarea
+                id="social-niches"
+                rows={2}
+                value={niches}
+                onChange={(e) => setNiches(e.target.value)}
+                placeholder={find === 'pages' ? 'e.g. dental clinics, bakeries, boutique hotels' : find === 'posts' ? 'e.g. website, logo designer, ERP' : 'e.g. website, logo designer, dental clinics'}
+                className="mt-1 w-full resize-none rounded-lg border-0 bg-card px-3 py-2 text-[13px] text-ink ring-1 ring-inset ring-line placeholder:text-ink-muted focus:ring-2 focus:ring-brand-400"
+              />
+              <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+                {find !== 'pages' && (
+                  <>
+                    The Lead scout finds public posts on {networkList(networks)} where someone asks for what {server?.brand?.name ?? 'the brand'} sells (“need a website”, “looking for a logo designer”), drops sellers and job seekers, and
+                    keeps the email or phone the post prints.{' '}
+                  </>
+                )}
+                {find !== 'posts' && <>It also finds public business pages that could buy, and researchers read each business&apos;s own website for its email and phone. </>}
+                Everything is read through Google: it never logs in to the networks. Leave the box empty to let the AI choose.
               </p>
             </div>
           )}
@@ -405,7 +491,7 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
 
           <div className="mt-3 flex items-baseline justify-between">
             <span className="block text-xs font-medium text-ink-soft" id="countries-label">
-              Countries <span className="font-normal text-ink-muted">{web ? '(the brand’s markets)' : '(Gulf only)'}</span>
+              Countries <span className="font-normal text-ink-muted">{locked ? '(set for this brand)' : web ? '(the brand’s markets)' : '(Gulf only)'}</span>
             </span>
             <button
               type="button"
@@ -509,7 +595,7 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
 
           <Button variant="primary" className="mt-4 w-full" disabled={busy} onClick={start}>
             {web && webSource === 'web' && !queries.length ? <Compass className="h-3.5 w-3.5" /> : <IconPlay size={13} />}
-            {web && webSource === 'linkedin' ? 'Start LinkedIn lead hunt' : web ? (queries.length ? 'Start web lead hunt' : 'Plan lead sources first') : `Start ${mode === 'demo' ? 'demo' : source === 'linkedin' ? 'LinkedIn' : 'live'} run`}
+            {web && webSource === 'social' ? 'Start social media lead hunt' : web && webSource === 'linkedin' ? 'Start LinkedIn lead hunt' : web ? (queries.length ? 'Start web lead hunt' : 'Plan lead sources first') : `Start ${mode === 'demo' ? 'demo' : source === 'linkedin' ? 'LinkedIn' : 'live'} run`}
           </Button>
         </div>
       )}

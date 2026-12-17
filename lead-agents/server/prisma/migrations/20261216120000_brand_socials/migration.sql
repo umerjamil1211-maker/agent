@@ -1,0 +1,1 @@
+ALTER TABLE "brands" ADD COLUMN "socials" TEXT[] DEFAULT ARRAY[]::TEXT[];

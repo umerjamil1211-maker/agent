@@ -48,3 +48,17 @@ export function anyCountryName(code: string): string | undefined {
 export function normalizeCountryCodes(input: readonly string[] | null | undefined): string[] {
   return [...new Set((input ?? []).map((c) => c.trim().toUpperCase()))].filter((c) => anyCountryName(c)).slice(0, 12);
 }
+
+/**
+ * The countries a web or LinkedIn run searches. When the team limited the brand to some countries,
+ * a run may pick fewer of them but never others; otherwise the run's pick, else the AI's markets.
+ */
+export function runCountries(picked: readonly string[] | undefined, brandCountries: readonly string[], markets: readonly string[] | undefined): string[] {
+  const allowed = normalizeCountryCodes(brandCountries);
+  const chosen = normalizeCountryCodes(picked);
+  if (allowed.length) {
+    const inside = chosen.filter((c) => allowed.includes(c));
+    return inside.length ? inside : allowed;
+  }
+  return chosen.length ? chosen : normalizeCountryCodes(markets);
+}

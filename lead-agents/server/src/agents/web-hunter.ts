@@ -50,6 +50,10 @@ export interface WebCandidate {
   sourceTitle: string;
   /** The planned web search that surfaced the page, as written in the plan (without the added country). */
   query?: string;
+  /** A person's post, not a business: do not look up a website by this name. */
+  noSiteSearch?: boolean;
+  /** A buyer who asked in a public post: kept as a lead even with no email or phone (reply on the post). */
+  keepWithoutContact?: boolean;
 }
 
 export function hostname(url: string): string {
@@ -358,12 +362,63 @@ const COUNTRY_NAMES = (() => {
   return names;
 })();
 
+const GULF = ['SA', 'AE', 'QA', 'BH', 'OM', 'KW'];
+/** Cities and short names the searches use, and the countries they are in. */
+const PLACE_COUNTRIES: [RegExp, string[]][] = [
+  [/\b(dubai|abu dhabi|sharjah|ajman|uae|emirates)\b/i, ['AE']],
+  [/\b(riyadh|jeddah|dammam|khobar|mecca|makkah|medina|ksa)\b/i, ['SA']],
+  [/\bdoha\b/i, ['QA']],
+  [/\bkuwait\b/i, ['KW']],
+  [/\bmanama\b/i, ['BH']],
+  [/\bmuscat\b/i, ['OM']],
+  [/\b(karachi|lahore|islamabad)\b/i, ['PK']],
+  [/\b(london|manchester|uk|britain)\b/i, ['GB']],
+  [/\b(new york|usa)\b/i, ['US']],
+  [/\btoronto\b/i, ['CA']],
+  [/\b(sydney|melbourne)\b/i, ['AU']],
+  [/\bsingapore\b/i, ['SG']],
+  [/\bcairo\b/i, ['EG']],
+  [/\bistanbul\b/i, ['TR']],
+  [/\b(gcc|gulf)\b/i, GULF],
+];
+
+/** The countries a query names (by country name, city or short name); [] when it names none we know. */
+export function countriesNamed(query: string): string[] {
+  const lower = query.toLowerCase();
+  const out = new Set<string>();
+  for (const [pattern, codes] of PLACE_COUNTRIES) if (pattern.test(query)) codes.forEach((c) => out.add(c));
+  for (const [code, name] of COUNTRY_CODES_BY_NAME) if (lower.includes(name)) out.add(code);
+  return [...out];
+}
+
+const COUNTRY_CODES_BY_NAME = (() => {
+  const list: [string, string][] = [];
+  for (let a = 65; a <= 90; a++) {
+    for (let b = 65; b <= 90; b++) {
+      const code = String.fromCharCode(a, b);
+      const name = anyCountryName(code);
+      if (name && name.length > 4) list.push([code, name.toLowerCase()]);
+    }
+  }
+  return list;
+})();
+
 /**
  * The searches to run for a planned query: as written when it already names a place, else once per
  * market country (or once, worldwide, when the brand has no market countries).
+ * Strict (the team limited the brand to these countries): a query that names only other places is
+ * dropped, and one that names an allowed country runs as written for that country.
  */
-export function localizedQueries(query: string, countries: readonly string[]): { query: string; country?: string; base: string }[] {
-  if (!countries.length || queryNamesPlace(query)) return [{ query, base: query }];
+export function localizedQueries(query: string, countries: readonly string[], strict = false): { query: string; country?: string; base: string }[] {
+  if (strict && countries.length && queryNamesPlace(query)) {
+    const named = countriesNamed(query);
+    const inside = named.filter((c) => countries.includes(c));
+    if (inside.length) return [{ query, ...(inside.length === 1 ? { country: inside[0] } : {}), base: query }];
+    if (named.length) return [];
+    // A place we cannot place (e.g. "Europe"): add each allowed country so the results stay inside.
+  } else if (!countries.length || queryNamesPlace(query)) {
+    return [{ query, base: query }];
+  }
   return countries.map((country) => ({ query: `${query} ${anyCountryName(country) ?? country}`, country, base: query }));
 }
 

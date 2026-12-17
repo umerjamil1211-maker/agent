@@ -38,7 +38,9 @@ const startBody = z.object({
   countries: z.array(z.string().length(2)).max(30).optional(),
   maxLeads: z.number().int().min(1).max(100).optional(),
   sinceDays: z.number().int().min(7).max(365).optional(),
-  source: z.enum(['papers', 'linkedin', 'web']).optional(),
+  source: z.enum(['papers', 'linkedin', 'web', 'social']).optional(),
+  networks: z.array(z.enum(['instagram', 'facebook', 'x', 'tiktok', 'linkedin', 'reddit'])).max(6).optional(),
+  find: z.enum(['posts', 'pages', 'both']).optional(),
   researchers: z.number().int().min(1).max(10).optional(),
   phoneHunters: z.number().int().min(0).max(10).optional(),
   sources: z.array(z.enum(SOURCE_KEYS)).max(SOURCE_KEYS.length).optional(),
@@ -113,9 +115,12 @@ export async function apiRoutes(app: FastifyInstance) {
       const lastRun = await prisma.run.findFirst({ where: { brandId }, orderBy: { startedAt: 'desc' } });
       const strategy = await appliedStrategy(brandId);
       const web = brand.engine === 'web';
-      const marketCountries = (strategy?.countries ?? []).map((code) => ({ code, name: anyCountryName(code) ?? code }));
+      // The team's own country list wins over the markets the AI read off the website.
+      const marketCountries = (brand.countries.length ? brand.countries : (strategy?.countries ?? [])).map((code) => ({ code, name: anyCountryName(code) ?? code }));
+      const gulf = brand.countries.length ? TARGET_COUNTRIES.filter((c) => brand.countries.includes(c.code)) : [];
+      const paperCountries = gulf.length ? gulf : TARGET_COUNTRIES;
       return {
-        brand: { id: brand.id, name: brand.name, websiteUrl: brand.websiteUrl, engine: brand.engine, categoryId: brand.categoryId, categoryName: brand.categoryName },
+        brand: { id: brand.id, name: brand.name, websiteUrl: brand.websiteUrl, engine: brand.engine, categoryId: brand.categoryId, categoryName: brand.categoryName, socials: brand.socials },
         agents: agentStates(brandId),
         run: runManager.current(brandId),
         activeRuns: runManager.all(),
@@ -123,7 +128,7 @@ export async function apiRoutes(app: FastifyInstance) {
         live: readiness,
         mailer: await mailerConfigured(brandId),
         whatsapp: await getWhatsAppSettings(brandId).then((w) => ({ enabled: w.enabled, ready: w.enabled && whatsappConfigured(w) })),
-        linkedin: { enabled: linkedinEnabled() && !web, job: linkedinJobState() },
+        linkedin: { enabled: linkedinEnabled() && !web, job: linkedinJobState(), search: linkedinEnabled() },
         llm: llmLoad(),
         defaultMode: readiness.ready ? 'live' : 'demo',
         defaults: {
@@ -131,7 +136,8 @@ export async function apiRoutes(app: FastifyInstance) {
           queries: strategy?.queries ?? [],
           sources: web ? [] : strategy?.sources.length ? strategy.sources : SOURCE_KEYS,
           strategyApplied: Boolean(strategy),
-          countries: web ? marketCountries : TARGET_COUNTRIES,
+          countries: web ? marketCountries : paperCountries,
+          countriesLocked: brand.countries.length > 0,
           selectedCountries: web ? marketCountries.map((c) => c.code) : undefined,
           maxLeads: 20,
           sinceDays: 60,

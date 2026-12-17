@@ -82,6 +82,31 @@ async function searchOpenAI(query: string, domain: string | undefined, max: numb
  * Web search through Tavily, Serper, SearXNG or OpenAI. `domain` restricts results to that site;
  * `page` (Serper and SearXNG) reads further result pages of the same search.
  */
+/**
+ * The search account has no credits left: every further search fails the same way, so the run
+ * stops at once with a clear message instead of failing search after search.
+ */
+export class SearchCreditsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SearchCreditsError';
+  }
+}
+
+/** The error for a failed Serper call: no credits, a bad key, or another HTTP error with Serper's own words. */
+export async function serperError(response: Response): Promise<Error> {
+  const body = await response.text().catch(() => '');
+  let message = '';
+  try {
+    message = String((JSON.parse(body) as { message?: unknown }).message ?? '');
+  } catch {
+    message = body.slice(0, 200);
+  }
+  if (/not enough credits|no credits|insufficient credits|quota/i.test(message) || response.status === 402) return new SearchCreditsError('Web search credits are used up (Serper says “not enough credits”): top up at serper.dev or put a new SEARCH_API_KEY in server/.env, then start the run again');
+  if (response.status === 401 || response.status === 403) return new SearchCreditsError('Web search key was refused by Serper: put a valid SEARCH_API_KEY in server/.env, then start the run again');
+  return new Error(`Serper search failed: HTTP ${response.status}${message ? ` (${message})` : ''}`);
+}
+
 export async function searchWeb(query: string, options: { domain?: string; max?: number; page?: number; recent?: boolean } = {}): Promise<SearchResult[]> {
   const max = options.max ?? 6;
   const page = Math.max(1, options.page ?? 1);
@@ -118,7 +143,7 @@ export async function searchWeb(query: string, options: { domain?: string; max?:
       body: JSON.stringify({ q: options.domain ? `${query} site:${options.domain}` : query, num: max, ...(page > 1 ? { page } : {}), ...(options.recent ? { tbs: 'qdr:y' } : {}) }),
       signal: AbortSignal.timeout(20_000),
     });
-    if (!response.ok) throw new Error(`Serper search failed: HTTP ${response.status}`);
+    if (!response.ok) throw await serperError(response);
     const data = serperResponse.parse(await response.json());
     results = data.organic.map((r) => ({ title: r.title, url: r.link, snippet: r.snippet.slice(0, 300) }));
   }
@@ -162,7 +187,7 @@ export async function searchLinkedInIndex(query: string, max = 6, page = 1): Pro
       body: JSON.stringify({ q: `${query} site:linkedin.com/in`, num: max, ...(page > 1 ? { page } : {}) }),
       signal: AbortSignal.timeout(20_000),
     });
-    if (!response.ok) throw new Error(`Serper search failed: HTTP ${response.status}`);
+    if (!response.ok) throw await serperError(response);
     const data = serperResponse.parse(await response.json());
     results = data.organic.map((r) => ({ title: r.title, url: r.link, snippet: r.snippet.slice(0, 400) }));
   }

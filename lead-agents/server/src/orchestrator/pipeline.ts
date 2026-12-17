@@ -1,5 +1,6 @@
 import type { Lead } from '@prisma/client';
 import { qualifyProspect } from '../agents/qualifier.js';
+import { outsideAllowedCountries } from '../lib/country-gate.js';
 import { configureWorkers, updateAgent, workerEnd, workerStart, type Assignment } from '../events/agents.js';
 import { config } from '../config.js';
 import type { AgentKey } from '../events/bus.js';
@@ -29,6 +30,8 @@ export interface PipelineHandlers {
   findPhone?(p: Prospect, ctx: RunContext, worker: string): Promise<void>;
   /** How many Phone hunter sub-agents work in parallel (default PHONE_CONCURRENCY). */
   phoneWorkers?: number;
+  /** Send every prospect through `findPhone`, not only those without a phone (social runs: LinkedIn lookup too). */
+  followUpAll?: boolean;
   /** Agent 2 */
   analyze(p: Prospect, ctx: RunContext): Promise<Analysis>;
   /** Agent 4 */
@@ -120,7 +123,7 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
     try {
       await handlers.research(ctx, (p) => {
         // No personal phone yet: the Phone hunter searches for it while the researcher moves on.
-        if (phoneWorkers > 0 && needsPhone(p)) toPhone.push(p);
+        if (phoneWorkers > 0 && (handlers.followUpAll || needsPhone(p))) toPhone.push(p);
         else toAnalyst.push(p);
       });
       updateAgent('researcher', { status: 'waiting', currentTask: 'Done for this run', active: null, queued: [] });
@@ -147,8 +150,9 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
           (p) => ({ ...prospectInfo(p), task: `Hunting the phone of ${p.author.name}` }),
           async (p, worker) => {
             try {
+              const hadPhone = !needsPhone(p);
               await handlers.findPhone!(p, ctx, worker ?? 'phone-1');
-              if (!needsPhone(p)) ctx.stats.withPhone += 1;
+              if (!hadPhone && !needsPhone(p)) ctx.stats.withPhone += 1;
             } catch (error) {
               if (error instanceof StopSignal || isFatalError(error)) throw error;
               // The phone is a bonus: the author goes on with their email whatever happened here.
@@ -200,6 +204,17 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
     1,
     (p) => ({ ...prospectInfo(p), task: `Dedupe and qualify ${p.author.name}` }),
     async (p) => {
+      // The brand only takes leads from its countries: the last check sees the phones, site and
+      // LinkedIn location every agent added, whatever found the lead.
+      const elsewhere = outsideAllowedCountries(p, ctx.brand?.countries ?? []);
+      if (elsewhere) {
+        ctx.target?.settle(p.key, false);
+        await ctx.emit('qualifier', 'country_skipped', `Skipped ${p.author.name}: in ${elsewhere}, outside ${ctx.brand.name}'s countries`, {
+          level: 'warn',
+          data: { author: p.author.name, stage: 'before-save' },
+        });
+        return;
+      }
       let lead: Lead | null = null;
       try {
         lead = await qualifyProspect(p, ctx);

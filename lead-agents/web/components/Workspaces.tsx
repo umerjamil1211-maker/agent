@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { ArrowRight, CalendarClock, ExternalLink, Globe, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, ScrollText, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowRight, CalendarClock, ExternalLink, Globe, Loader2, MapPin, MoreHorizontal, Pencil, Plus, RefreshCw, ScrollText, Sparkles, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
 import { brandColor, CATEGORY_ICONS, categoryIcon, COLOR_KEYS, ENGINE_LABEL } from '@/lib/brands';
@@ -10,6 +10,9 @@ import { cn } from '@/lib/utils';
 import { AgentInstructionsDialog } from './AgentInstructions';
 import { AutopilotDialog, scheduleLabel } from './AutopilotDialog';
 import { BrandMark, LiveDot } from './BrandSwitcher';
+import { CountryPicker } from './CountryPicker';
+import { SocialNetworkPicker, networkList } from './SocialNetworkPicker';
+import type { SocialNetwork } from '@/lib/types';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -33,7 +36,11 @@ function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-const call = <T,>(path: string, method: string, body?: unknown) => api<T>(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+const call = <T,>(path: string, method: string, body?: unknown) =>
+  api<T>(path, {
+    method,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
 
 const PLAN_LABEL: Record<BrandSummary['plan'], { text: string; tone: 'success' | 'warning' | 'muted' | 'danger' | 'info' }> = {
   none: { text: 'Not analysed', tone: 'muted' },
@@ -56,6 +63,11 @@ function host(url: string) {
 
 // ---------------------------------------------------------------- dialogs
 
+/** Escape in an open country list closes the list, not the dialog around it. */
+const keepOpenForList = (event: KeyboardEvent) => {
+  if (event.target instanceof HTMLElement && event.target.getAttribute('role') === 'combobox' && event.target.getAttribute('aria-expanded') === 'true') event.preventDefault();
+};
+
 /** Add a brand: a category, a name and the website. The AI reads the site as soon as it is saved. */
 export function AddBrandDialog({
   open,
@@ -73,17 +85,28 @@ export function AddBrandDialog({
   const [categoryId, setCategoryId] = useState('');
   const [name, setName] = useState('');
   const [website, setWebsite] = useState('');
+  const [countries, setCountries] = useState<string[]>([]);
+  const [socials, setSocials] = useState<SocialNetwork[]>(['instagram', 'facebook']);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    setSocials(['instagram', 'facebook']);
     setCategoryId(defaultCategoryId ?? categories[0]?.id ?? '');
     setName('');
     setWebsite('');
+    setCountries([]);
   }, [open, defaultCategoryId, categories]);
 
   // A name from the address when none is typed: "digitalgravity.ae" -> "Digitalgravity".
   const suggested = (() => {
+    if (
+      !website
+        .trim()
+        .replace(/^https?:\/\//i, '')
+        .includes('.')
+    )
+      return '';
     const h = host(/^https?:\/\//.test(website) ? website : `https://${website}`).split('.')[0] ?? '';
     return h ? h.charAt(0).toUpperCase() + h.slice(1) : '';
   })();
@@ -91,7 +114,13 @@ export function AddBrandDialog({
   const save = async () => {
     setBusy(true);
     try {
-      const brand = await call<{ id: string; name: string }>('/api/brands', 'POST', { categoryId, name: name.trim() || suggested, websiteUrl: website.trim() });
+      const brand = await call<{ id: string; name: string }>('/api/brands', 'POST', {
+        categoryId,
+        name: name.trim() || suggested,
+        websiteUrl: website.trim(),
+        countries,
+        socials,
+      });
       toast.success(`${brand.name} added: the AI is reading its website to plan the lead sources`);
       onOpenChange(false);
       onCreated(brand);
@@ -104,7 +133,7 @@ export function AddBrandDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent onEscapeKeyDown={keepOpenForList}>
         <DialogHeader>
           <DialogTitle>Add a brand</DialogTitle>
           <DialogDescription>
@@ -142,6 +171,21 @@ export function AddBrandDialog({
               </select>
             </div>
           </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="brand-countries">Countries to find leads in</Label>
+            <CountryPicker id="brand-countries" value={countries} onChange={setCountries} />
+          </div>
+          <div className="space-y-1.5">
+            <span className="text-sm font-medium leading-none" id="add-socials">
+              Social media to find leads on
+            </span>
+            <SocialNetworkPicker labelledBy="add-socials" value={socials} onChange={setSocials} />
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {socials.length
+                ? `Social media runs read public posts and pages on ${networkList(socials)} through Google: people asking for what this brand sells (“need a website”) and businesses that could buy it.`
+                : 'None picked: social media runs use Instagram and Facebook.'}
+            </p>
+          </div>
         </form>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
@@ -174,7 +218,12 @@ function CategoryDialog({ open, onOpenChange, category, onSaved }: { open: boole
   const save = async () => {
     setBusy(true);
     try {
-      const body = { name: name.trim(), description: description.trim() || undefined, icon, color };
+      const body = {
+        name: name.trim(),
+        description: description.trim() || undefined,
+        icon,
+        color,
+      };
       if (category) await call(`/api/categories/${category.id}`, 'PATCH', body);
       else await call('/api/categories', 'POST', body);
       toast.success(category ? 'Category saved' : `Category “${body.name}” added`);
@@ -280,15 +329,28 @@ function EditBrandDialog({
   categories: CategorySummary[];
   onSaved: () => void;
 }) {
-  const [form, setForm] = useState({ name: '', websiteUrl: '', categoryId: '', color: 'emerald', engine: 'web' as BrandEngine, senderName: '', address: '', logoUrl: '' });
+  const [form, setForm] = useState({
+    name: '',
+    websiteUrl: '',
+    categoryId: '',
+    color: 'emerald',
+    engine: 'web' as BrandEngine,
+    senderName: '',
+    address: '',
+    logoUrl: '',
+  });
   const [logoBroken, setLogoBroken] = useState(false);
   useEffect(() => setLogoBroken(false), [form.logoUrl]);
   const [services, setServices] = useState<string[]>([]);
   const [newService, setNewService] = useState('');
+  const [countries, setCountries] = useState<string[]>([]);
+  const [socials, setSocials] = useState<SocialNetwork[]>([]);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open || !brand) return;
+    setCountries((brand.countries ?? []).map((c) => c.code));
+    setSocials(brand.socials ?? []);
     setForm({
       name: brand.name,
       websiteUrl: brand.websiteUrl,
@@ -321,6 +383,8 @@ function EditBrandDialog({
         address: form.address.trim() || null,
         logoUrl: form.logoUrl.trim(),
         services,
+        countries,
+        socials,
       });
       toast.success(`${form.name} saved`);
       onOpenChange(false);
@@ -334,7 +398,7 @@ function EditBrandDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xl">
+      <DialogContent className="max-w-xl" onEscapeKeyDown={keepOpenForList}>
         <DialogHeader>
           <DialogTitle>Edit {brand.name}</DialogTitle>
           <DialogDescription>The analyst matches these services to every lead, and the outreach agent signs and addresses emails with them.</DialogDescription>
@@ -375,6 +439,26 @@ function EditBrandDialog({
             </div>
           </div>
 
+          <div className="space-y-1.5">
+            <Label htmlFor="eb-countries">Countries to find leads in</Label>
+            <CountryPicker id="eb-countries" value={countries} onChange={setCountries} />
+          </div>
+          {form.engine === 'web' && (
+            <>
+              <div className="space-y-1.5">
+                <span className="text-sm font-medium leading-none" id="eb-socials">
+                  Social media to find leads on
+                </span>
+                <SocialNetworkPicker labelledBy="eb-socials" value={socials} onChange={setSocials} />
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {socials.length
+                    ? `Social media runs read public posts and pages on ${networkList(socials)} through Google: people asking for what this brand sells (“need a website”) and businesses that could buy it.`
+                    : 'None picked: social media runs use Instagram and Facebook.'}
+                </p>
+              </div>
+            </>
+          )}
+
           <fieldset className="space-y-1.5">
             <legend className="text-sm font-medium">Services</legend>
             <div className="flex flex-wrap gap-1.5">
@@ -382,7 +466,12 @@ function EditBrandDialog({
               {services.map((s) => (
                 <span key={s} className="inline-flex h-7 items-center gap-1 rounded-full bg-secondary pl-3 pr-1 text-xs">
                   {s}
-                  <button type="button" onClick={() => setServices(services.filter((x) => x !== s))} className="grid h-5 w-5 place-items-center rounded-full hover:bg-accent" aria-label={`Remove ${s}`}>
+                  <button
+                    type="button"
+                    onClick={() => setServices(services.filter((x) => x !== s))}
+                    className="grid h-5 w-5 place-items-center rounded-full hover:bg-accent"
+                    aria-label={`Remove ${s}`}
+                  >
                     <X className="h-3 w-3" />
                   </button>
                 </span>
@@ -417,7 +506,14 @@ function EditBrandDialog({
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="eb-address">Postal address in the email footer</Label>
-            <Textarea id="eb-address" rows={2} value={form.address} onChange={(e) => set('address', e.target.value)} placeholder="Required in every outreach email" maxLength={200} />
+            <Textarea
+              id="eb-address"
+              rows={2}
+              value={form.address}
+              onChange={(e) => set('address', e.target.value)}
+              placeholder="Required in every outreach email"
+              maxLength={200}
+            />
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="eb-logo">Logo on top of its emails</Label>
@@ -523,8 +619,24 @@ function BrandRow({
       <div className="hidden w-32 shrink-0 text-xs text-muted-foreground md:block">
         {ENGINE_LABEL[brand.engine]}
         <MailboxState brand={brand} onClick={onMailboxes} />
+        {(brand.countries?.length ?? 0) > 0 && (
+          <button
+            type="button"
+            onClick={onEdit}
+            className="mt-0.5 flex max-w-full items-center gap-1 truncate text-left hover:text-foreground hover:underline hover:underline-offset-4"
+            title={`Leads only from ${brand.countries.map((c) => c.name).join(', ')}`}
+          >
+            <MapPin className="h-3 w-3 shrink-0" />
+            <span className="truncate">{brand.countries.length > 3 ? `${brand.countries.length} countries` : brand.countries.map((c) => c.code).join(' · ')}</span>
+          </button>
+        )}
         {brand.autopilot.on && (
-          <button type="button" onClick={onAutopilot} className="mt-0.5 flex items-center gap-1 text-left text-brand-700 hover:underline hover:underline-offset-4 dark:text-brand-400" title="Autopilot: starts by itself">
+          <button
+            type="button"
+            onClick={onAutopilot}
+            className="mt-0.5 flex items-center gap-1 text-left text-brand-700 hover:underline hover:underline-offset-4 dark:text-brand-400"
+            title="Autopilot: starts by itself"
+          >
             <CalendarClock className="h-3 w-3 shrink-0" />
             {scheduleLabel(brand.autopilot.days, brand.autopilot.hour)}
           </button>
@@ -535,7 +647,11 @@ function BrandRow({
           <span className="inline-flex items-center gap-2 text-xs font-medium text-brand-700">
             <LiveDot paused={run.status === 'PAUSED' || run.paused} />
             {run.status === 'PAUSED' || run.paused ? 'Paused' : 'Running'}
-            {target ? <span className="tabular-nums text-muted-foreground">{Math.min(run.stats.qualified, target)}/{target}</span> : null}
+            {target ? (
+              <span className="tabular-nums text-muted-foreground">
+                {Math.min(run.stats.qualified, target)}/{target}
+              </span>
+            ) : null}
           </span>
         ) : (
           <Badge variant={plan.tone} className="font-normal">
@@ -603,7 +719,10 @@ export function Workspaces({
   setAddBrandOpen: (open: boolean) => void;
 }) {
   const [addIn, setAddIn] = useState<string | undefined>(undefined);
-  const [categoryDialog, setCategoryDialog] = useState<{ open: boolean; category: CategorySummary | null }>({ open: false, category: null });
+  const [categoryDialog, setCategoryDialog] = useState<{
+    open: boolean;
+    category: CategorySummary | null;
+  }>({ open: false, category: null });
   const [editing, setEditing] = useState<BrandSummary | null>(null);
   const [scheduling, setScheduling] = useState<BrandSummary | null>(null);
   const [instructing, setInstructing] = useState<Parameters<typeof AgentInstructionsDialog>[0]['target']>(null);
@@ -650,7 +769,8 @@ export function Workspaces({
           <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
             Each brand has its own agent team, lead sources, leads and review queue, and brands run at the same time.{' '}
             <span className="tabular-nums">
-              {brandCount} brand{brandCount === 1 ? '' : 's'} in {categories.length} categories{runningCount ? ` · ${runningCount} running now` : ''}.
+              {brandCount} brand{brandCount === 1 ? '' : 's'} in {categories.length} categories
+              {runningCount ? ` · ${runningCount} running now` : ''}.
             </span>
           </p>
         </div>
@@ -764,7 +884,12 @@ export function Workspaces({
           onOpenBrand(b.id, 'sources');
         }}
       />
-      <CategoryDialog open={categoryDialog.open} onOpenChange={(open) => setCategoryDialog((d) => ({ ...d, open }))} category={categoryDialog.category} onSaved={() => void onChanged()} />
+      <CategoryDialog
+        open={categoryDialog.open}
+        onOpenChange={(open) => setCategoryDialog((d) => ({ ...d, open }))}
+        category={categoryDialog.category}
+        onSaved={() => void onChanged()}
+      />
       <AutopilotDialog
         open={Boolean(scheduling)}
         onOpenChange={(o) => !o && setScheduling(null)}
@@ -779,9 +904,7 @@ export function Workspaces({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {deleting?.name}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Its {deleting?.leads ?? 0} leads, their drafts, its runs and its activity are deleted with it. This cannot be undone.
-            </AlertDialogDescription>
+            <AlertDialogDescription>Its {deleting?.leads ?? 0} leads, their drafts, its runs and its activity are deleted with it. This cannot be undone.</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Keep it</AlertDialogCancel>
@@ -840,7 +963,11 @@ function WeekStrip({ week, brands }: { week: NonNullable<WorkspacesData['week']>
     { label: 'Leads found', value: week.leads },
     { label: 'Qualified', value: week.qualified },
     { label: 'Emails sent', value: week.sent },
-    { label: 'Waiting for review', value: week.pendingReview, warn: week.pendingReview > 0 },
+    {
+      label: 'Waiting for review',
+      value: week.pendingReview,
+      warn: week.pendingReview > 0,
+    },
   ];
   return (
     <section aria-label="The last 7 days across all brands" className="rounded-xl ring-1 ring-inset ring-border">
