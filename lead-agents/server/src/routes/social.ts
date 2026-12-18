@@ -11,7 +11,7 @@ import { logger } from '../lib/logger.js';
 import { MetaError } from '../lib/meta.js';
 import { withinMessageWindow } from '../lib/meta-inbox.js';
 import { errorMessage } from '../lib/util.js';
-import { sendReply, syncInbox } from '../orchestrator/social-inbox.js';
+import { moderateComment, sendReply, syncInbox } from '../orchestrator/social-inbox.js';
 
 /**
  * Social accounts of one brand: the LinkedIn connection (OAuth) and the social inbox, where the
@@ -37,7 +37,7 @@ function fail(reply: FastifyReply, error: unknown) {
   return reply.code(500).send({ error: errorMessage(error) });
 }
 
-function dashboardUrl(): string {
+export function dashboardUrl(): string {
   return (config.DASHBOARD_URL ?? config.CORS_ORIGIN.split(',')[0] ?? 'http://localhost:3000').trim().replace(/\/$/, '');
 }
 
@@ -75,6 +75,9 @@ export function serializeInteraction(i: SocialInteraction) {
     status: i.status,
     error: i.error,
     sentAt: i.sentAt?.toISOString() ?? null,
+    likedAt: i.likedAt?.toISOString() ?? null,
+    hiddenAt: i.hiddenAt?.toISOString() ?? null,
+    removedAt: i.removedAt?.toISOString() ?? null,
     // Meta refuses message replies after 24 hours: the dashboard says so instead of offering Send.
     canReply: i.kind !== 'message' || withinMessageWindow(i.receivedAt),
   };
@@ -83,6 +86,7 @@ export function serializeInteraction(i: SocialInteraction) {
 const inboxQuery = z.object({ status: z.enum(['open', 'SENT', 'IGNORED', 'all']).default('open') });
 const pagePick = z.object({ organizationUrn: z.string().trim().min(5).max(200) });
 const itemPatch = z.object({ replyText: z.string().max(2000).optional(), status: z.enum(['IGNORED', 'DRAFTED']).optional() });
+const actionBody = z.object({ action: z.enum(['like', 'hide', 'unhide', 'delete']) });
 const sendBody = z.object({ replyText: z.string().trim().min(1, 'Write a reply first').max(2000) });
 
 async function loadItem(id: string, brandId: string) {
@@ -214,6 +218,17 @@ export async function socialRoutes(app: FastifyInstance) {
         data: { intent: draft.intent, isLead: draft.isLead, summary: draft.summary, replyText: draft.reply || item.replyText, status: 'DRAFTED', error: null },
       });
       return serializeInteraction(saved);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  /** The operator's action on a comment: like, hide, show again or delete, as the brand. */
+  app.post<{ Params: { id: string } }>('/api/social/inbox/:id/action', async (request, reply) => {
+    try {
+      const { action } = actionBody.parse(request.body ?? {});
+      const item = await loadItem(request.params.id, await brandOf(request));
+      return serializeInteraction(await moderateComment(item, action));
     } catch (error) {
       return fail(reply, error);
     }

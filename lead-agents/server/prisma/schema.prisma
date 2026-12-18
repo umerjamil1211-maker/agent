@@ -475,6 +475,17 @@ model MetaAdsSettings {
   currency          String?
   pageName          String?
   instagramUsername String?
+  /// "oauth" = Continue with Facebook, "manual" = a pasted token
+  connectedVia      String?
+  /// The Facebook user who signed in
+  connectedName     String?
+  connectedAt       DateTime?
+  /// When the signed-in user's token runs out (about 60 days); null = never (System User token)
+  tokenExpiresAt    DateTime?
+  /// Pages the signed-in user manages: [{id, name, instagramUserId, instagramUsername}]
+  pages             Json      @default("[]")
+  /// Ad accounts the signed-in user can use: [{id, name, currency, active}]
+  adAccounts        Json      @default("[]")
   lastTestedAt      DateTime?
   lastError         String?
   updatedAt         DateTime  @updatedAt
@@ -629,6 +640,12 @@ model SocialInteraction {
   replyExternalId String?
   error           String?
   sentAt          DateTime?
+  /// The operator liked the comment as the brand
+  likedAt         DateTime?
+  /// The comment is hidden from everyone but its author and friends (Facebook / Instagram)
+  hiddenAt        DateTime?
+  /// The comment was deleted from the network
+  removedAt       DateTime?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 

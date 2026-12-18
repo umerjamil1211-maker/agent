@@ -182,3 +182,22 @@ export async function sendMetaReply(
   const reply = await graph<{ id: string }>(page, 'POST', `${item.externalId}/comments`, { message: text });
   return reply.id;
 }
+
+export type CommentAction = 'like' | 'hide' | 'unhide' | 'delete';
+
+/**
+ * Like, hide, show again or delete a comment as the Page. Instagram lets apps hide and delete
+ * comments but not like them; messages cannot be moderated this way.
+ */
+export async function moderateMetaComment(page: PageConnection, item: { platform: string; kind: string; externalId: string }, action: CommentAction): Promise<void> {
+  if (item.kind !== 'comment') throw new MetaError('Only comments can be liked, hidden or deleted');
+  if (item.platform === 'instagram') {
+    if (action === 'like') throw new MetaError('Instagram does not let apps like a comment: like it in the Instagram app');
+    if (action === 'delete') await graph(page, 'DELETE', item.externalId);
+    else await graph(page, 'POST', item.externalId, { hide: action === 'hide' });
+    return;
+  }
+  if (action === 'like') await graph(page, 'POST', `${item.externalId}/likes`);
+  else if (action === 'delete') await graph(page, 'DELETE', item.externalId);
+  else await graph(page, 'POST', item.externalId, { is_hidden: action === 'hide' });
+}

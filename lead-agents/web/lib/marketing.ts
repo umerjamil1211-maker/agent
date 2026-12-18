@@ -14,6 +14,46 @@ export interface MetaSettings {
   instagramUsername: string | null;
   lastTestedAt: string | null;
   lastError: string | null;
+  /** META_APP_ID / META_APP_SECRET are set: "Continue with Facebook" works. */
+  appConfigured: boolean;
+  redirectUrl: string;
+  scopesWanted: string[];
+  connectedVia: 'oauth' | 'manual' | null;
+  connectedName: string | null;
+  connectedAt: string | null;
+  tokenExpiresAt: string | null;
+  pages: MetaPage[];
+  adAccounts: MetaAdAccount[];
+}
+
+/** Fills what an API from before "Continue with Facebook" does not send, so the page never breaks on it. */
+function withMetaDefaults(s: MetaSettings): MetaSettings {
+  return {
+    ...s,
+    appConfigured: s.appConfigured ?? false,
+    redirectUrl: s.redirectUrl ?? 'http://localhost:4000/api/marketing/meta/callback',
+    scopesWanted: Array.isArray(s.scopesWanted) ? s.scopesWanted : [],
+    connectedVia: s.connectedVia ?? (s.hasToken ? 'manual' : null),
+    connectedName: s.connectedName ?? null,
+    connectedAt: s.connectedAt ?? null,
+    tokenExpiresAt: s.tokenExpiresAt ?? null,
+    pages: Array.isArray(s.pages) ? s.pages : [],
+    adAccounts: Array.isArray(s.adAccounts) ? s.adAccounts : [],
+  };
+}
+
+export interface MetaPage {
+  id: string;
+  name: string;
+  instagramUserId: string | null;
+  instagramUsername: string | null;
+}
+
+export interface MetaAdAccount {
+  id: string;
+  name: string;
+  currency: string;
+  active: boolean;
 }
 
 export type AdStatus = 'DRAFT' | 'APPROVED' | 'REJECTED' | 'LIVE' | 'FAILED';
@@ -116,7 +156,12 @@ export interface InboxItem {
   error: string | null;
   sentAt: string | null;
   canReply: boolean;
+  likedAt?: string | null;
+  hiddenAt?: string | null;
+  removedAt?: string | null;
 }
+
+export type CommentAction = 'like' | 'hide' | 'unhide' | 'delete';
 
 export interface SyncResult {
   fetched: number;
@@ -142,10 +187,13 @@ export interface MarketingPost {
 const q = (brandId: string) => `brandId=${encodeURIComponent(brandId)}`;
 
 export const marketing = {
-  meta: (brandId: string) => api<MetaSettings>(`/api/marketing/meta?${q(brandId)}`),
+  meta: (brandId: string) => api<MetaSettings>(`/api/marketing/meta?${q(brandId)}`).then(withMetaDefaults),
   saveMeta: (brandId: string, body: Partial<{ adAccountId: string; pageId: string; accessToken: string; apiVersion: string }>) =>
-    api<MetaSettings>(`/api/marketing/meta?${q(brandId)}`, { method: 'PUT', body: JSON.stringify(body) }),
-  testMeta: (brandId: string) => post<{ ok: boolean; message: string; settings: MetaSettings }>(`/api/marketing/meta/test?${q(brandId)}`, {}),
+    api<MetaSettings>(`/api/marketing/meta?${q(brandId)}`, { method: 'PUT', body: JSON.stringify(body) }).then(withMetaDefaults),
+  connectMeta: (brandId: string) => post<{ url: string }>(`/api/marketing/meta/connect?${q(brandId)}`, {}),
+  disconnectMeta: (brandId: string) => api<MetaSettings>(`/api/marketing/meta?${q(brandId)}`, { method: 'DELETE' }).then(withMetaDefaults),
+  testMeta: (brandId: string) =>
+    post<{ ok: boolean; message: string; settings: MetaSettings }>(`/api/marketing/meta/test?${q(brandId)}`, {}).then((r) => ({ ...r, settings: withMetaDefaults(r.settings) })),
 
   campaigns: (brandId: string) => api<{ campaigns: MarketingCampaign[]; goals: GoalOption[]; ctaTypes: string[] }>(`/api/marketing/campaigns?${q(brandId)}`),
   plan: (brandId: string, body: { goal: string; dailyBudget: number; days: number; countries: string[]; landingUrl: string; brief: string }) =>
@@ -176,6 +224,11 @@ export const marketing = {
     api<{ items: InboxItem[]; open: number; leads: number; syncMinutes: number }>(`/api/social/inbox?${q(brandId)}&status=${status}`),
   syncInbox: (brandId: string) => post<SyncResult>(`/api/social/inbox/sync?${q(brandId)}`, {}),
   updateInboxItem: (brandId: string, id: string, body: { replyText?: string; status?: 'IGNORED' | 'DRAFTED' }) => patch<InboxItem>(`/api/social/inbox/${id}?${q(brandId)}`, body),
+  commentAction: (brandId: string, id: string, action: CommentAction) => post<InboxItem>(`/api/social/inbox/${id}/action?${q(brandId)}`, { action }),
+  /** Deletes a published post from Facebook or LinkedIn, then from the list. */
+  unpublishPost: (brandId: string, id: string) => post<{ ok: true }>(`/api/marketing/posts/${id}/unpublish?${q(brandId)}`, {}),
+  /** Removes a published post from the list only; it stays on the network. */
+  forgetPost: (brandId: string, id: string) => post<{ ok: true }>(`/api/marketing/posts/${id}/forget?${q(brandId)}`, {}),
   redraft: (brandId: string, id: string) => post<InboxItem>(`/api/social/inbox/${id}/redraft?${q(brandId)}`, {}),
   sendReply: (brandId: string, id: string, replyText: string) => post<InboxItem>(`/api/social/inbox/${id}/send?${q(brandId)}`, { replyText }),
 };

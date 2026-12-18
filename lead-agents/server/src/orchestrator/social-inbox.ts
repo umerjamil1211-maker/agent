@@ -4,10 +4,10 @@ import { config } from '../config.js';
 import { bus } from '../events/bus.js';
 import { getBrand } from '../lib/brands.js';
 import { prisma } from '../lib/db.js';
-import { accessToken, getLinkedInSettings, LinkedInError, postComments, replyToComment } from '../lib/linkedin-api.js';
+import { accessToken, deleteComment, getLinkedInSettings, likeComment, LinkedInError, postComments, replyToComment } from '../lib/linkedin-api.js';
 import { logger } from '../lib/logger.js';
 import { getMetaSettings, MetaError } from '../lib/meta.js';
-import { asPage, directMessages, facebookComments, instagramComments, pageConnectionOf, sendMetaReply, type InboxItem } from '../lib/meta-inbox.js';
+import { asPage, directMessages, facebookComments, instagramComments, moderateMetaComment, pageConnectionOf, sendMetaReply, type CommentAction, type InboxItem } from '../lib/meta-inbox.js';
 import { errorMessage, truncate } from '../lib/util.js';
 
 /**
@@ -189,6 +189,44 @@ export async function sendReply(item: SocialInteraction, text: string): Promise<
     await prisma.socialInteraction.update({ where: { id: item.id }, data: { status: 'FAILED', replyText: reply, error: message } });
     throw error;
   }
+}
+
+const DONE: Record<CommentAction, string> = { like: 'Liked', hide: 'Hid', unhide: 'Showed again', delete: 'Deleted' };
+
+/**
+ * The operator's action on a comment: like it, hide it, show it again or delete it, as the brand.
+ * LinkedIn lets the company page like and delete comments but has no hide.
+ */
+export async function moderateComment(item: SocialInteraction, action: CommentAction): Promise<SocialInteraction> {
+  if (item.kind !== 'comment') throw new MetaError('Only comments can be liked, hidden or deleted');
+  if (item.removedAt) throw new MetaError('This comment is already deleted');
+  if (item.platform === 'linkedin') {
+    if (action === 'hide' || action === 'unhide') throw new LinkedInError('LinkedIn has no way to hide a comment: delete it instead');
+    const li = await getLinkedInSettings(item.brandId);
+    if (!li.organizationUrn) throw new LinkedInError('No LinkedIn company page is connected');
+    const token = await accessToken(li);
+    const commentUrn = item.replyTo ?? item.externalId;
+    if (action === 'like') await likeComment(token, li.organizationUrn, commentUrn);
+    else await deleteComment(token, li.organizationUrn, item.threadId, commentUrn);
+  } else {
+    const page = await asPage(pageConnectionOf(await getMetaSettings(item.brandId)));
+    await moderateMetaComment(page, item, action);
+  }
+  const now = new Date();
+  const saved = await prisma.socialInteraction.update({
+    where: { id: item.id },
+    data:
+      action === 'like'
+        ? { likedAt: now }
+        : action === 'hide'
+          ? { hiddenAt: now }
+          : action === 'unhide'
+            ? { hiddenAt: null }
+            : // A deleted comment needs no answer: it moves to Set aside.
+              { removedAt: now, status: item.status === 'SENT' ? 'SENT' : 'IGNORED', error: null },
+  });
+  await note(item.brandId, `inbox_${action}`, `${DONE[action]} ${item.authorName}'s comment on ${item.platform}: “${truncate(item.text, 60)}”`, action === 'delete' ? 'warn' : 'success');
+  return saved;
 }
 
 /** Brands with something to read: a Meta Page token or a LinkedIn company page. */

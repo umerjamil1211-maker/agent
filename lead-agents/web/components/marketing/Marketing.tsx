@@ -10,6 +10,7 @@ import { Skeleton } from '../ui/skeleton';
 import { Campaigns } from './Campaigns';
 import { ContentCalendar } from './ContentCalendar';
 import { Inbox } from './Inbox';
+import { ConnectionsOverview } from './ConnectionsOverview';
 import { LinkedInConnection } from './LinkedInConnection';
 import { MetaConnection } from './MetaConnection';
 
@@ -22,15 +23,19 @@ const TABS: { key: Tab; label: string; icon: typeof Megaphone }[] = [
   { key: 'connection', label: 'Connections', icon: PlugZap },
 ];
 
-/** "?linkedin=connected" (or "error&message=…") when LinkedIn sent the browser back: read once, then removed. */
-function takeLinkedInOutcome(): { outcome: string; message: string | null } | null {
+/**
+ * "?linkedin=connected" or "?meta=connected" (or "error&message=…") when LinkedIn or Facebook sent the
+ * browser back from its sign-in: read once, then removed from the address bar.
+ */
+function takeSignInOutcome(): { network: 'linkedin' | 'meta'; outcome: string; message: string | null } | null {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
-  const outcome = params.get('linkedin');
-  if (!outcome) return null;
+  const network = params.has('meta') ? 'meta' : params.has('linkedin') ? 'linkedin' : null;
+  if (!network) return null;
+  const outcome = params.get(network) ?? '';
   const message = params.get('message');
   window.history.replaceState(null, '', `${window.location.pathname}${window.location.hash}`);
-  return { outcome, message };
+  return { network, outcome, message };
 }
 
 /** Social media and marketing for one brand: ads, organic posts, the inbox and the account connections. */
@@ -64,11 +69,13 @@ export function Marketing({ brandId, websiteUrl }: { brandId: string; websiteUrl
   }, [load]);
 
   useEffect(() => {
-    const back = takeLinkedInOutcome();
+    const back = takeSignInOutcome();
     if (!back) return;
     setTab('connection');
-    if (back.outcome === 'connected') toast.success('LinkedIn connected');
-    else toast.error(back.message ?? 'LinkedIn could not be connected');
+    const name = back.network === 'meta' ? 'Facebook and Instagram' : 'LinkedIn';
+    if (back.outcome === 'connected') toast.success(`${name} connected`);
+    else if (back.outcome === 'warning') toast.warning(`${name} connected, with a problem: ${back.message ?? 'check the connection'}`);
+    else toast.error(back.message ?? `${name} could not be connected`);
   }, []);
 
   const upsertCampaign = (c: MarketingCampaign) => setCampaigns((list) => (list?.some((x) => x.id === c.id) ? list.map((x) => (x.id === c.id ? c : x)) : [c, ...(list ?? [])]));
@@ -140,6 +147,7 @@ export function Marketing({ brandId, websiteUrl }: { brandId: string; websiteUrl
           {tab === 'inbox' && <Inbox brandId={brandId} connected={Boolean((meta.pageId && meta.hasToken) || linkedin.organizationUrn)} />}
           {tab === 'connection' && (
             <div className="space-y-8">
+              <ConnectionsOverview brandId={brandId} meta={meta} linkedin={linkedin} />
               <MetaConnection brandId={brandId} settings={meta} onChange={setMeta} />
               <LinkedInConnection brandId={brandId} settings={linkedin} onChange={setLinkedIn} />
             </div>

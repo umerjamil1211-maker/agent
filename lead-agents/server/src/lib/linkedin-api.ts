@@ -167,6 +167,7 @@ export async function apiCall<T>(token: string, method: 'GET' | 'POST' | 'DELETE
     headers: {
       authorization: `Bearer ${token}`,
       ...(rest ? { 'LinkedIn-Version': config.LINKEDIN_API_VERSION, 'X-Restli-Protocol-Version': '2.0.0' } : {}),
+      ...(method === 'DELETE' ? { 'X-RestLi-Method': 'DELETE' } : {}),
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -298,4 +299,26 @@ export async function replyToComment(token: string, actor: string, postUrn: stri
     message: { text },
   });
   return created.commentUrn ?? created.id ?? '';
+}
+
+/** The comment's own id: the last number in urn:li:comment:(urn:li:activity:1,2). */
+export function commentIdOf(commentUrn: string): string | null {
+  return /,\s*(\d+)\)\s*$/.exec(commentUrn)?.[1] ?? null;
+}
+
+/** Like a comment as the company page. */
+export async function likeComment(token: string, actor: string, commentUrn: string): Promise<void> {
+  await apiCall(token, 'POST', `/rest/reactions?actor=${encodeURIComponent(actor)}`, { root: commentUrn, reactionType: 'LIKE' });
+}
+
+/** Delete a comment on one of the page's posts. */
+export async function deleteComment(token: string, actor: string, postUrn: string, commentUrn: string): Promise<void> {
+  const id = commentIdOf(commentUrn);
+  if (!id) throw new LinkedInError('This LinkedIn comment has no id to delete');
+  await apiCall(token, 'DELETE', `/rest/socialActions/${encodeURIComponent(postUrn)}/comments/${id}?actor=${encodeURIComponent(actor)}`);
+}
+
+/** Delete a post the brand published on LinkedIn. */
+export async function deleteLinkedInPost(s: LinkedInSettings, postUrn: string): Promise<void> {
+  await apiCall(await accessToken(s), 'DELETE', `/rest/posts/${encodeURIComponent(postUrn)}`);
 }

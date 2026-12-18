@@ -1,10 +1,10 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { CircleAlert, EyeOff, Inbox as InboxIcon, Loader2, MessageSquare, RefreshCw, Send, Sparkles, Undo2 } from 'lucide-react';
+import { CircleAlert, Eye, EyeOff, Inbox as InboxIcon, Loader2, MessageSquare, RefreshCw, Send, Sparkles, ThumbsUp, Trash2, Undo2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { relative } from '@/lib/format';
-import { errorText, marketing, type InboxItem, type Intent } from '@/lib/marketing';
+import { errorText, marketing, type CommentAction, type InboxItem, type Intent } from '@/lib/marketing';
 import { cn } from '@/lib/utils';
 import { IconFacebook, IconInstagram, IconLinkedIn } from '../icons';
 import { Badge } from '../ui/badge';
@@ -172,6 +172,9 @@ function InboxCard({ brandId, item, onChange }: { brandId: string; item: InboxIt
         {item.intent && <Badge variant={INTENT[item.intent].variant}>{INTENT[item.intent].label}</Badge>}
         {item.isLead && item.intent !== 'lead' && <Badge variant="success">Possible lead</Badge>}
         {done && <Badge variant="info">Answered {item.sentAt ? relative(item.sentAt) : ''}</Badge>}
+        {item.likedAt && <Badge variant="success">Liked</Badge>}
+        {item.hiddenAt && !item.removedAt && <Badge variant="warning">Hidden</Badge>}
+        {item.removedAt && <Badge variant="danger">Deleted from {net.label}</Badge>}
       </header>
 
       {item.context && (
@@ -182,8 +185,10 @@ function InboxCard({ brandId, item, onChange }: { brandId: string; item: InboxIt
       <p className="mt-2 whitespace-pre-line text-[14px] leading-relaxed">{item.text}</p>
       {item.summary && <p className="mt-1 text-xs text-muted-foreground">Agent: {item.summary}</p>}
 
+      {item.kind === 'comment' && !item.removedAt && <CommentTools brandId={brandId} item={item} onChange={onChange} />}
+
       <div className="mt-3 space-y-2">
-        {done ? (
+        {item.removedAt ? null : done ? (
           <p className="flex gap-2 rounded-lg bg-muted px-3 py-2 text-[13px]">
             <MessageSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
             <span className="whitespace-pre-line">{item.replyText}</span>
@@ -225,5 +230,68 @@ function InboxCard({ brandId, item, onChange }: { brandId: string; item: InboxIt
         )}
       </div>
     </article>
+  );
+}
+
+/**
+ * Like, hide (or show again) and delete a comment as the brand. What each network allows:
+ * Facebook all three; Instagram hide and delete (no like); LinkedIn company page like and delete (no hide).
+ */
+function CommentTools({ brandId, item, onChange }: { brandId: string; item: InboxItem; onChange: (i: InboxItem) => void }) {
+  const [busy, setBusy] = useState<CommentAction | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const net = NETWORK[item.platform];
+  const canLike = item.platform !== 'instagram';
+  const canHide = item.platform !== 'linkedin';
+
+  const run = async (action: CommentAction, message: string) => {
+    setBusy(action);
+    try {
+      onChange(await marketing.commentAction(brandId, item.id, action));
+      toast.success(message);
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setBusy(null);
+      setConfirmDelete(false);
+    }
+  };
+
+  const tool = 'inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50';
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-1 border-t pt-2">
+      {canLike && (
+        <button type="button" className={cn(tool, item.likedAt && 'text-brand-700')} disabled={busy !== null || Boolean(item.likedAt)} onClick={() => run('like', `Liked on ${net.label}`)}>
+          {busy === 'like' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ThumbsUp className="h-3.5 w-3.5" />}
+          {item.likedAt ? 'Liked' : 'Like'}
+        </button>
+      )}
+      {canHide &&
+        (item.hiddenAt ? (
+          <button type="button" className={tool} disabled={busy !== null} onClick={() => run('unhide', `Shown again on ${net.label}`)}>
+            {busy === 'unhide' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Eye className="h-3.5 w-3.5" />} Show again
+          </button>
+        ) : (
+          <button type="button" className={tool} disabled={busy !== null} title="Only its author and their friends still see it" onClick={() => run('hide', `Hidden on ${net.label}`)}>
+            {busy === 'hide' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <EyeOff className="h-3.5 w-3.5" />} Hide
+          </button>
+        ))}
+      {confirmDelete ? (
+        <span className="inline-flex items-center gap-1 rounded-md bg-red-50 px-1.5 py-0.5 text-[12px] text-red-700 ring-1 ring-inset ring-red-200">
+          Delete from {net.label}? It cannot be undone.
+          <button type="button" className="rounded px-1.5 py-0.5 font-semibold hover:bg-red-100" disabled={busy !== null} onClick={() => run('delete', `Deleted from ${net.label}`)}>
+            {busy === 'delete' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Delete'}
+          </button>
+          <button type="button" className="rounded px-1.5 py-0.5 hover:bg-red-100" disabled={busy !== null} onClick={() => setConfirmDelete(false)}>
+            Cancel
+          </button>
+        </span>
+      ) : (
+        <button type="button" className={cn(tool, 'hover:text-red-700')} disabled={busy !== null} onClick={() => setConfirmDelete(true)}>
+          <Trash2 className="h-3.5 w-3.5" /> Delete
+        </button>
+      )}
+      {!canLike && <span className="ml-auto text-[11px] text-muted-foreground">Instagram does not let apps like comments</span>}
+    </div>
   );
 }

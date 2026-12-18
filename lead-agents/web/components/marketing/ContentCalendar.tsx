@@ -208,6 +208,7 @@ function PostCard({ brandId, post: p, onPost, onRemove }: { brandId: string; pos
           </>
         )}
         {p.error && <p className="rounded bg-red-50 px-2 py-1 text-xs text-red-700">{p.error}</p>}
+        {published && <PublishedTools brandId={brandId} post={p} onRemove={onRemove} />}
         {!published && !editing && (
           <div className="flex flex-wrap gap-1.5">
             {p.status === 'DRAFT' && (
@@ -246,6 +247,56 @@ function PostCard({ brandId, post: p, onPost, onRemove }: { brandId: string; pos
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/**
+ * A published post: delete it from Facebook or LinkedIn (asks first). Instagram's API cannot delete
+ * posts, so there it is removed from this list only, after the operator deletes it in the app.
+ */
+function PublishedTools({ brandId, post: p, onRemove }: { brandId: string; post: MarketingPost; onRemove: (id: string) => void }) {
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const where = PLATFORM_LABEL[p.platform] ?? p.platform;
+  const instagram = p.platform === 'instagram';
+
+  const go = async () => {
+    setBusy(true);
+    try {
+      if (instagram) await marketing.forgetPost(brandId, p.id);
+      else await marketing.unpublishPost(brandId, p.id);
+      onRemove(p.id);
+      toast.success(instagram ? 'Removed from the list' : `Deleted from ${where}`);
+    } catch (error) {
+      toast.error(errorText(error));
+      setBusy(false);
+      setConfirm(false);
+    }
+  };
+
+  if (!confirm) {
+    return (
+      <div className="flex flex-wrap gap-1.5">
+        <Button size="sm" variant="ghost" className="hover:text-red-700" onClick={() => setConfirm(true)}>
+          <Trash2 className="h-3.5 w-3.5" /> {instagram ? 'Remove from list' : `Delete from ${where}`}
+        </Button>
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700 ring-1 ring-inset ring-red-200">
+      <span className="flex-1">
+        {instagram
+          ? 'Instagram does not let apps delete posts: delete it in the Instagram app, then remove it here.'
+          : `This deletes the post from ${where} for everyone, with its likes and comments. It cannot be undone.`}
+      </span>
+      <Button size="sm" variant="destructive" disabled={busy} onClick={() => void go()}>
+        {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />} {instagram ? 'Remove' : 'Delete'}
+      </Button>
+      <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirm(false)}>
+        Cancel
+      </Button>
     </div>
   );
 }

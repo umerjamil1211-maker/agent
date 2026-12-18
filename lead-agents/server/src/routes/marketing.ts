@@ -2,7 +2,7 @@ import type { MarketingAd, MarketingCampaign, MarketingPost, MetaAdsSettings } f
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { adviseOnResults, contentPlan, moreAds, planCampaign, POST_PLATFORMS } from '../agents/marketer.js';
-import { getLinkedInSettings, LinkedInError, publishLinkedInPost } from '../lib/linkedin-api.js';
+import { deleteLinkedInPost, getLinkedInSettings, LinkedInError, publishLinkedInPost } from '../lib/linkedin-api.js';
 import { pageConnectionOf } from '../lib/meta-inbox.js';
 import { bus } from '../events/bus.js';
 import { BrandNotFound, getBrand, resolveBrandId } from '../lib/brands.js';
@@ -14,6 +14,7 @@ import {
   connectionOf,
   createPausedCampaign,
   CTA_TYPES,
+  deletePublishedPost,
   getMetaSettings,
   GOALS,
   MetaError,
@@ -22,7 +23,10 @@ import {
   setCampaignStatus,
   type Goal,
 } from '../lib/meta.js';
+import { adAccountsOf, completeMetaConnection, metaAppConfigured, metaAuthorizeUrl, metaScopes, pagesOf, verifyMetaState } from '../lib/meta-oauth.js';
 import { encryptSecret } from '../lib/secret.js';
+import { config } from '../config.js';
+import { dashboardUrl } from './social.js';
 import { errorMessage, truncate } from '../lib/util.js';
 
 /**
@@ -120,6 +124,16 @@ function serializeSettings(s: MetaAdsSettings) {
     instagramUsername: s.instagramUsername,
     lastTestedAt: s.lastTestedAt?.toISOString() ?? null,
     lastError: s.lastError,
+    // Continue with Facebook
+    appConfigured: metaAppConfigured(),
+    redirectUrl: config.META_REDIRECT_URL,
+    scopesWanted: metaScopes(),
+    connectedVia: (s.connectedVia as 'oauth' | 'manual' | null) ?? (s.accessTokenEnc ? 'manual' : null),
+    connectedName: s.connectedName,
+    connectedAt: s.connectedAt?.toISOString() ?? null,
+    tokenExpiresAt: s.tokenExpiresAt?.toISOString() ?? null,
+    pages: pagesOf(s),
+    adAccounts: adAccountsOf(s),
   };
 }
 
@@ -213,13 +227,82 @@ export async function marketingRoutes(app: FastifyInstance) {
           ...(body.pageId !== undefined ? { pageId: blank(body.pageId) } : {}),
           ...(body.apiVersion ? { apiVersion: body.apiVersion } : {}),
           // An empty token field keeps the saved one.
-          ...(body.accessToken ? { accessTokenEnc: encryptSecret(body.accessToken) } : {}),
+          // A pasted token: a System User token does not expire, and the sign-in's lists no longer apply.
+          ...(body.accessToken
+            ? { accessTokenEnc: encryptSecret(body.accessToken), connectedVia: 'manual', connectedName: null, connectedAt: new Date(), tokenExpiresAt: null, pages: [], adAccounts: [] }
+            : {}),
           // A changed connection must be tested again.
           lastTestedAt: null,
           lastError: null,
         },
       });
       return serializeSettings(saved);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  /** Facebook's sign-in page to send the browser to ("Continue with Facebook"). */
+  app.post('/api/marketing/meta/connect', async (request, reply) => {
+    try {
+      return { url: metaAuthorizeUrl(await brandOf(request)) };
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  /**
+   * Facebook sends the browser back here. Public (the signed state names the brand and proves this
+   * server started the sign-in); it always ends on the dashboard with the outcome in the URL.
+   */
+  app.get<{ Querystring: { code?: string; state?: string; error?: string; error_description?: string; error_reason?: string } }>('/api/marketing/meta/callback', async (request, reply) => {
+    const back = (outcome: string, message?: string) =>
+      reply.redirect(`${dashboardUrl()}/?meta=${outcome}${message ? `&message=${encodeURIComponent(message.slice(0, 300))}` : ''}#marketing`);
+    const { code, state, error, error_description, error_reason } = request.query;
+    const brandId = state ? verifyMetaState(state) : null;
+    if (!brandId) return back('error', 'The sign-in link expired or was not started here: press Continue with Facebook again');
+    if (error_reason === 'user_denied') return back('error', 'Facebook sign-in was cancelled');
+    if (error || !code) return back('error', error_description ?? error ?? 'Facebook did not send a code');
+    try {
+      const saved = await completeMetaConnection(brandId, code);
+      const brand = await getBrand(brandId);
+      const what = [saved.pageName ? `Page ${saved.pageName}` : null, saved.instagramUsername ? `Instagram @${saved.instagramUsername}` : null, saved.adAccountId ? `ad account ${saved.accountName ?? saved.adAccountId}` : null]
+        .filter(Boolean)
+        .join(', ');
+      await note(brandId, 'meta_connected', `${brand.name}: Facebook connected as ${saved.connectedName ?? 'the account owner'}${what ? ` (${what})` : ''}`, 'success');
+      return back(saved.lastError ? 'warning' : 'connected', saved.lastError ?? undefined);
+    } catch (e) {
+      logger.warn({ err: errorMessage(e) }, 'meta connection failed');
+      await prisma.metaAdsSettings.update({ where: { id: brandId }, data: { lastError: errorMessage(e).slice(0, 500) } }).catch(() => undefined);
+      return back('error', errorMessage(e));
+    }
+  });
+
+  app.delete('/api/marketing/meta', async (request, reply) => {
+    try {
+      const brandId = await brandOf(request);
+      await getMetaSettings(brandId);
+      const cleared = await prisma.metaAdsSettings.update({
+        where: { id: brandId },
+        data: {
+          accessTokenEnc: null,
+          connectedVia: null,
+          connectedName: null,
+          connectedAt: null,
+          tokenExpiresAt: null,
+          pages: [],
+          adAccounts: [],
+          pageId: null,
+          adAccountId: null,
+          instagramUserId: null,
+          instagramUsername: null,
+          pageName: null,
+          accountName: null,
+          lastTestedAt: null,
+          lastError: null,
+        },
+      });
+      return serializeSettings(cleared);
     } catch (error) {
       return fail(reply, error);
     }
@@ -500,6 +583,35 @@ export async function marketingRoutes(app: FastifyInstance) {
     try {
       const brandId = await brandOf(request);
       await prisma.marketingPost.deleteMany({ where: { id: request.params.id, brandId, status: { not: 'PUBLISHED' } } });
+      return { ok: true };
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  /** Take a published post down from Facebook or LinkedIn, then remove it here. */
+  app.post<{ Params: { id: string } }>('/api/marketing/posts/:id/unpublish', async (request, reply) => {
+    try {
+      const brandId = await brandOf(request);
+      const post = await prisma.marketingPost.findFirst({ where: { id: request.params.id, brandId } });
+      if (!post) throw new Refused('Post not found');
+      if (post.status !== 'PUBLISHED') throw new Refused('Only a published post can be taken down');
+      if (!post.externalId) throw new Refused('This post has no id on the network to delete');
+      if (post.platform === 'linkedin' || post.platform === 'linkedin_page') await deleteLinkedInPost(await getLinkedInSettings(brandId), post.externalId);
+      else await deletePublishedPost(pageConnectionOf(await getMetaSettings(brandId)), post);
+      await prisma.marketingPost.delete({ where: { id: post.id } });
+      await note(brandId, 'post_deleted', `Deleted from ${PLATFORM_LABEL[post.platform] ?? post.platform}: “${truncate(post.text, 70)}”`, 'warn');
+      return { ok: true };
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  /** Remove a published post from this list only (it stays on the network). */
+  app.post<{ Params: { id: string } }>('/api/marketing/posts/:id/forget', async (request, reply) => {
+    try {
+      const brandId = await brandOf(request);
+      await prisma.marketingPost.deleteMany({ where: { id: request.params.id, brandId } });
       return { ok: true };
     } catch (error) {
       return fail(reply, error);

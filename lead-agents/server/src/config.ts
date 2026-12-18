@@ -109,6 +109,16 @@ const schema = z.object({
   // true once LinkedIn approved the app for the Community Management API: the agent then also posts
   // as the company page and answers comments on its posts.
   LINKEDIN_PAGES: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+  // Meta app (developers.facebook.com → My apps) for "Continue with Facebook": connects a brand's
+  // Facebook Page, the Instagram account linked to it, and its ad account in one sign-in.
+  META_APP_ID: optionalString,
+  META_APP_SECRET: optionalString,
+  // Must be listed under the app's Facebook Login → Settings → Valid OAuth Redirect URIs, exactly.
+  META_REDIRECT_URL: z.string().default('http://localhost:4000/api/marketing/meta/callback'),
+  // Graph API version the sign-in and new connections use.
+  META_API_VERSION: z.string().regex(/^v\d{1,2}\.\d$/).default('v21.0'),
+  // Permissions asked for at sign-in, comma separated. Empty = posts, inbox, Instagram and ads.
+  META_SCOPES: optionalString,
   // Where the browser goes back to after connecting an account. Empty = the first CORS_ORIGIN.
   DASHBOARD_URL: optionalString,
   // How often new comments and messages are fetched and drafted (0 = only when "Check now" is pressed).

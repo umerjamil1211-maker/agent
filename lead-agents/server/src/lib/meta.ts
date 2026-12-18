@@ -75,10 +75,10 @@ export function formBody(params: Params): URLSearchParams {
 }
 
 /** One Graph API call. Meta's own error message (often with a user-facing hint) is passed on. */
-export async function graph<T>(conn: Pick<MetaConnection, 'token' | 'version'>, method: 'GET' | 'POST', path: string, params: Params = {}): Promise<T> {
+export async function graph<T>(conn: Pick<MetaConnection, 'token' | 'version'>, method: 'GET' | 'POST' | 'DELETE', path: string, params: Params = {}): Promise<T> {
   const url = new URL(`${GRAPH}/${conn.version}/${path.replace(/^\//, '')}`);
   let body: URLSearchParams | undefined;
-  if (method === 'GET') {
+  if (method !== 'POST') {
     for (const [k, v] of formBody(params)) url.searchParams.set(k, v);
   } else {
     body = formBody(params);
@@ -98,7 +98,9 @@ export async function graph<T>(conn: Pick<MetaConnection, 'token' | 'version'>, 
   if (!response.ok || data.error) {
     const e = data.error ?? {};
     const detail = e.error_user_msg ? `${e.error_user_title ? `${e.error_user_title}: ` : ''}${e.error_user_msg}` : e.message;
-    throw new MetaError(`Meta: ${detail ?? `HTTP ${response.status}`}`, e.code);
+    // 190 = the token expired or was revoked (a Facebook sign-in lasts about 60 days).
+    const hint = e.code === 190 ? ' (the Facebook connection expired or was revoked: press Continue with Facebook again under Marketing → Connections)' : '';
+    throw new MetaError(`Meta: ${detail ?? `HTTP ${response.status}`}${hint}`, e.code);
   }
   return data as T;
 }
@@ -355,4 +357,15 @@ export async function publishPost(conn: PostConnection, post: MarketingPost): Pr
   }
   const feed = await graph<{ id: string }>(asPage, 'POST', `${conn.pageId}/feed`, { message: post.text, ...(post.link ? { link: post.link } : {}) });
   return feed.id;
+}
+
+/**
+ * Delete a published post from the Facebook Page. Instagram's API has no way for an app to delete a
+ * post, so an Instagram post is refused here with where to do it instead.
+ */
+export async function deletePublishedPost(conn: PostConnection, post: Pick<MarketingPost, 'platform' | 'externalId'>): Promise<void> {
+  if (post.platform === 'instagram') throw new MetaError('Instagram does not let apps delete a post: delete it in the Instagram app (… → Delete), then remove it here');
+  if (!post.externalId) throw new MetaError('This post has no Facebook id to delete');
+  const asPage = { ...conn, token: await pageToken(conn) };
+  await graph<{ success?: boolean }>(asPage, 'DELETE', post.externalId);
 }
