@@ -4,8 +4,11 @@ import { useMemo, useState } from 'react';
 import { MISSING_LABEL, postToAnswer, serviceLabel, shortDate, socialNetworkOf, socialPostName } from '@/lib/format';
 import type { Lead, LeadStatus, LinkedInJob, Stats } from '@/lib/types';
 import { countryName } from './CountryPicker';
-import { IconCheck, IconLinkedIn, IconRefresh, IconSearch } from './icons';
+import { buildXlsx, downloadBlob, type Column } from '@/lib/xlsx';
+import { toast } from 'sonner';
+import { IconCheck, IconChevronDown, IconLinkedIn, IconRefresh, IconSearch, IconSheet } from './icons';
 import { Button, Card, cx, FitScore, Flag, LeadStatusBadge, SectionTitle, SourceBadge } from './shared';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from './ui/dropdown-menu';
 
 /** Lead tabs: one per status, and Social media, which gathers every lead found on social media whatever its status. */
 type TabKey = LeadStatus | 'SOCIAL';
@@ -167,7 +170,113 @@ function LinkedInBackfill({ job, enabled, onStart }: { job: LinkedInJob | null; 
   );
 }
 
+const STATUS_TEXT: Record<LeadStatus, string> = {
+  NEW: 'New',
+  NEEDS_CONTACT: 'Needs contact',
+  QUALIFIED: 'Qualified',
+  REJECTED: 'Rejected',
+  CONTACTED: 'Contacted',
+};
+
+const excelDate = (iso: string | null) => (iso ? iso.slice(0, 10) : '');
+
+/** One spreadsheet row per lead: every email and phone found, with the page each was read from. */
+function exportLeads(leads: Lead[], services: Record<string, string> | undefined, business: boolean, fileLabel: string, sheetLabel: string) {
+  const columns: Column[] = [
+    { header: business ? 'Lead' : 'Author', width: 28 },
+    { header: business ? 'Company' : 'Institution', width: 28 },
+    { header: 'Job title', width: 22 },
+    { header: 'Status', width: 14 },
+    { header: 'Fit score', width: 9 },
+    { header: 'Email', width: 30 },
+    { header: 'Email verified (MX)', width: 12 },
+    { header: 'Other emails', width: 30 },
+    { header: 'Phone', width: 18 },
+    { header: 'Other phones', width: 22 },
+    { header: 'Country', width: 16 },
+    { header: 'Website', width: 30 },
+    { header: 'LinkedIn', width: 34 },
+    { header: 'LinkedIn headline', width: 30 },
+    { header: business ? 'Why now' : 'Paper', width: 44 },
+    { header: business ? 'Found on' : 'Journal', width: 20 },
+    { header: 'Services', width: 30 },
+    { header: 'Missing', width: 20 },
+    { header: 'Status reason', width: 34 },
+    { header: 'Analyst reasoning', width: 50 },
+    { header: 'Email source', width: 34 },
+    { header: 'Phone source', width: 34 },
+    { header: 'Found', width: 12 },
+    { header: 'Contacted', width: 12 },
+  ];
+  const rows = leads.map((l) => {
+    const network = socialNetworkOf(l);
+    const post = socialPostName(l.name);
+    return [
+      post?.title ?? l.name,
+      l.institution ?? '',
+      l.jobTitle ?? '',
+      STATUS_TEXT[l.status] ?? l.status,
+      l.fitScore,
+      l.email ?? '',
+      l.email ? (l.emailVerified ? 'Yes' : 'No') : '',
+      (l.emails ?? []).map((e) => e.value).filter((v) => v !== l.email).join(', '),
+      l.phone ?? '',
+      (l.phones ?? []).map((p) => p.value).filter((v) => v !== l.phone).join(', '),
+      l.country ? countryName(l.country) : '',
+      l.website ?? '',
+      l.linkedinUrl ?? '',
+      l.linkedinHeadline ?? '',
+      l.paperTitle,
+      network ?? (l.leadType === 'business' ? 'Web search' : (l.journal ?? '')),
+      l.relevantServices.map((s) => serviceLabel(s, services)).join(', '),
+      l.missingFields.map((f) => MISSING_LABEL[f] ?? f).join(', '),
+      l.statusReason ?? '',
+      l.reasoning ?? '',
+      l.emailSourceUrl ?? '',
+      l.phoneSourceUrl ?? '',
+      excelDate(l.createdAt),
+      excelDate(l.contactedAt),
+    ];
+  });
+  const stamp = new Date().toISOString().slice(0, 10);
+  const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  downloadBlob(buildXlsx(sheetLabel, columns, rows), `${slug(fileLabel) || 'leads'}-${stamp}.xlsx`);
+  toast.success(`${leads.length} lead${leads.length === 1 ? '' : 's'} exported to Excel`);
+}
+
+function ExportMenu({ visible, all, tabLabel, onExport }: { visible: number; all: number; tabLabel: string; onExport: (which: 'view' | 'all') => void }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          disabled={!all}
+          title={all ? 'Download the leads as an Excel sheet' : 'No leads to export yet'}
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-brand-600 px-3 text-[13px] font-medium text-white shadow-sm transition-colors hover:bg-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <IconSheet size={14} /> Export to Excel <IconChevronDown size={13} className="opacity-80" />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-64">
+        <DropdownMenuItem disabled={!visible} onSelect={() => onExport('view')}>
+          <IconSheet size={15} className="text-brand-600" />
+          <span className="flex-1">{tabLabel} leads</span>
+          <span className="text-xs tabular-nums text-muted-foreground">{visible}</span>
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={() => onExport('all')}>
+          <IconSheet size={15} className="text-brand-600" />
+          <span className="flex-1">All leads</span>
+          <span className="text-xs tabular-nums text-muted-foreground">{all}</span>
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
 interface Props {
+  /** Names the downloaded Excel file. */
+  brandName?: string;
   leads: Lead[];
   stats: Stats | null;
   services?: Record<string, string>;
@@ -179,7 +288,7 @@ interface Props {
   onLinkedInBackfill: () => Promise<void>;
 }
 
-export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled, linkedinJob, onOpen, onReenrich, onLinkedInBackfill }: Props) {
+export function LeadsPanel({ brandName, leads, stats, services, runActive, linkedinEnabled, linkedinJob, onOpen, onReenrich, onLinkedInBackfill }: Props) {
   const [tab, setTab] = useState<TabKey>('QUALIFIED');
   const [query, setQuery] = useState('');
   const [pending, setPending] = useState<string | null>(null);
@@ -214,6 +323,18 @@ export function LeadsPanel({ leads, stats, services, runActive, linkedinEnabled,
           right={
             <div className="flex flex-wrap items-center justify-end gap-2">
               <LinkedInBackfill job={linkedinJob} enabled={linkedinEnabled} onStart={onLinkedInBackfill} />
+              <ExportMenu
+                visible={rows.length}
+                all={leads.length}
+                tabLabel={query ? `${current.label} (search)` : current.label}
+                onExport={(which) => {
+                  const brand = brandName ?? 'leads';
+                  if (which === 'all') {
+                    const all = [...leads].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+                    exportLeads(all, services, business, `${brand} all leads`, 'All leads');
+                  } else exportLeads(rows, services, business, `${brand} ${current.label} leads`, `${current.label} leads`);
+                }}
+              />
               <label className="relative">
                 <span className="sr-only">Search leads</span>
                 <IconSearch size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-muted" />

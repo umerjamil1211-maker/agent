@@ -37,6 +37,12 @@ export const IconCheck = (p: IconProps) => (
     <path d="m5 12.5 4.5 4.5L19 7.5" />
   </svg>
 );
+export const IconSheet = (p: IconProps) => (
+  <svg {...base(p)}>
+    <rect x="4" y="3.5" width="16" height="17" rx="2" />
+    <path d="M4 9h16M4 14.5h16M10 9v11.5" />
+  </svg>
+);
 export const IconX = (p: IconProps) => (
   <svg {...base(p)}>
     <path d="M6 6l12 12M18 6 6 18" />

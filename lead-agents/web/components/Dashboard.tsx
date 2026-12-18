@@ -153,6 +153,7 @@ export function Dashboard() {
 
   const leadsPanel = (
     <LeadsPanel
+      brandName={state.server?.brand?.name}
       leads={leads}
       stats={state.stats}
       services={services}
