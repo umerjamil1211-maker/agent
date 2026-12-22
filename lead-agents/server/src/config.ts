@@ -40,6 +40,8 @@ const schema = z.object({
   // searxng = your own free SearXNG instance at SEARXNG_URL (no key, no cost).
   SEARCH_PROVIDER: z.enum(['tavily', 'serper', 'openai', 'searxng']).default('tavily'),
   SEARCH_API_KEY: optionalString,
+  // Serper backup key: used automatically when SEARCH_API_KEY runs out of credits or is refused.
+  SEARCH_API_KEY_2: optionalString,
   SEARXNG_URL: optionalString,
   NCBI_API_KEY: optionalString,
   // Free key from openalex.org/settings/api: its own daily budget instead of one shared by every user on this IP.

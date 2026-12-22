@@ -107,6 +107,39 @@ export async function serperError(response: Response): Promise<Error> {
   return new Error(`Serper search failed: HTTP ${response.status}${message ? ` (${message})` : ''}`);
 }
 
+/** Serper keys in order of use: the main key, then the backup. */
+function serperKeys(): string[] {
+  return [config.SEARCH_API_KEY, config.SEARCH_API_KEY_2].filter((k): k is string => Boolean(k));
+}
+
+/** Keys that ran out of credits or were refused in this server process: skipped until a restart. */
+const deadSerperKeys = new Set<string>();
+
+/**
+ * One Serper search. When a key has no credits left or is refused, the next key is tried at once
+ * and the dead key is skipped from then on; only when every key is used up does the run stop.
+ */
+async function serperSearch(body: Record<string, unknown>): Promise<z.infer<typeof serperResponse>> {
+  const keys = serperKeys();
+  let lastError: Error | undefined;
+  for (const [i, key] of keys.entries()) {
+    if (deadSerperKeys.has(key)) continue;
+    const response = await fetch('https://google.serper.dev/search', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': key },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (response.ok) return serperResponse.parse(await response.json());
+    const error = await serperError(response);
+    if (!(error instanceof SearchCreditsError)) throw error;
+    deadSerperKeys.add(key);
+    lastError = error;
+    if (i < keys.length - 1) console.warn(`[search] Serper key ${i + 1} is out of credits or refused: switching to the backup key`);
+  }
+  throw lastError ?? new SearchCreditsError('Every Serper key is out of credits or refused: top up at serper.dev or put new keys in SEARCH_API_KEY / SEARCH_API_KEY_2 in server/.env, then restart the server');
+}
+
 export async function searchWeb(query: string, options: { domain?: string; max?: number; page?: number; recent?: boolean } = {}): Promise<SearchResult[]> {
   const max = options.max ?? 6;
   const page = Math.max(1, options.page ?? 1);
@@ -137,14 +170,7 @@ export async function searchWeb(query: string, options: { domain?: string; max?:
     const data = tavilyResponse.parse(await response.json());
     results = data.results.map((r) => ({ title: r.title, url: r.url, snippet: r.content.slice(0, 300) }));
   } else {
-    const response = await fetch('https://google.serper.dev/search', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': config.SEARCH_API_KEY! },
-      body: JSON.stringify({ q: options.domain ? `${query} site:${options.domain}` : query, num: max, ...(page > 1 ? { page } : {}), ...(options.recent ? { tbs: 'qdr:y' } : {}) }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!response.ok) throw await serperError(response);
-    const data = serperResponse.parse(await response.json());
+    const data = await serperSearch({ q: options.domain ? `${query} site:${options.domain}` : query, num: max, ...(page > 1 ? { page } : {}), ...(options.recent ? { tbs: 'qdr:y' } : {}) });
     results = data.organic.map((r) => ({ title: r.title, url: r.link, snippet: r.snippet.slice(0, 300) }));
   }
 
@@ -181,14 +207,7 @@ export async function searchLinkedInIndex(query: string, max = 6, page = 1): Pro
     const data = tavilyResponse.parse(await response.json());
     results = data.results.map((r) => ({ title: r.title, url: r.url, snippet: r.content.slice(0, 400) }));
   } else {
-    const response = await fetch('https://google.serper.dev/search', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': config.SEARCH_API_KEY! },
-      body: JSON.stringify({ q: `${query} site:linkedin.com/in`, num: max, ...(page > 1 ? { page } : {}) }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!response.ok) throw await serperError(response);
-    const data = serperResponse.parse(await response.json());
+    const data = await serperSearch({ q: `${query} site:linkedin.com/in`, num: max, ...(page > 1 ? { page } : {}) });
     results = data.organic.map((r) => ({ title: r.title, url: r.link, snippet: r.snippet.slice(0, 400) }));
   }
   return results.slice(0, max);
