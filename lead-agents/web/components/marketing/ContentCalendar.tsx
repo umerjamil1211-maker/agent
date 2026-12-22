@@ -3,7 +3,8 @@
 import { useState } from 'react';
 import { CalendarDays, Check, ImageIcon, Loader2, Pencil, Send, Sparkles, Trash2, Undo2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { errorText, marketing, PLATFORM_LABEL, type LinkedInSettings, type MarketingPost, type MetaSettings, type PostPlatform } from '@/lib/marketing';
+import { errorText, marketing, PLATFORM_LABEL, type LinkedInSettings, type MarketingPost, type MetaSettings, type PostPlatform, type SocialAccount } from '@/lib/marketing';
+import { useSocialAccounts } from './SocialAccounts';
 import { cn } from '@/lib/utils';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -43,6 +44,7 @@ export function ContentCalendar({ brandId, meta, linkedin, posts, onPosts, onPos
 }) {
   const [days, setDays] = useState('7');
   const [focus, setFocus] = useState('');
+  const { accounts } = useSocialAccounts(brandId);
   const [platforms, setPlatforms] = useState<PostPlatform[]>(['facebook', 'instagram']);
   const choices: PostPlatform[] = ['facebook', 'instagram', 'linkedin', ...(linkedin?.pagesEnabled ? (['linkedin_page'] as const) : [])];
   const [busy, setBusy] = useState(false);
@@ -129,7 +131,7 @@ export function ContentCalendar({ brandId, meta, linkedin, posts, onPosts, onPos
             <h3 className="text-[13px] font-semibold">{day}</h3>
             <div className="grid gap-3 lg:grid-cols-2">
               {list.map((p) => (
-                <PostCard key={p.id} brandId={brandId} post={p} onPost={onPost} onRemove={onRemove} />
+                <PostCard key={p.id} brandId={brandId} post={p} accounts={accounts ?? []} onPost={onPost} onRemove={onRemove} />
               ))}
             </div>
           </section>
@@ -139,7 +141,7 @@ export function ContentCalendar({ brandId, meta, linkedin, posts, onPosts, onPos
   );
 }
 
-function PostCard({ brandId, post: p, onPost, onRemove }: { brandId: string; post: MarketingPost; onPost: (p: MarketingPost) => void; onRemove: (id: string) => void }) {
+function PostCard({ brandId, post: p, accounts, onPost, onRemove }: { brandId: string; post: MarketingPost; accounts: SocialAccount[]; onPost: (p: MarketingPost) => void; onRemove: (id: string) => void }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(p.text);
   const [imageUrl, setImageUrl] = useState(p.imageUrl ?? '');
@@ -147,6 +149,10 @@ function PostCard({ brandId, post: p, onPost, onRemove }: { brandId: string; pos
   const [busy, setBusy] = useState(false);
   const published = p.status === 'PUBLISHED';
   const status = STATUS[p.status];
+  // The accounts this post can go out from (the brand's switched-on ones of its platform).
+  const usable = accounts.filter((a) => a.platform === p.platform && a.enabled && a.available);
+  const from = accounts.find((a) => a.id === p.accountId);
+  const waiting = p.error?.startsWith('Waiting: ');
 
   const act = async (fn: () => Promise<MarketingPost>, done?: string) => {
     setBusy(true);
@@ -185,6 +191,28 @@ function PostCard({ brandId, post: p, onPost, onRemove }: { brandId: string; pos
           <span className="font-medium">{PLATFORM_LABEL[p.platform] ?? p.platform}</span>
           {p.scheduledFor && <span className="tabular-nums text-muted-foreground">{new Date(p.scheduledFor).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}</span>}
           <Badge variant={status.variant}>{status.label}</Badge>
+          {published && from && <span className="text-muted-foreground">as {from.name}</span>}
+          {!published && (usable.length > 1 || (p.accountId && !usable.some((a) => a.id === p.accountId))) && (
+            <label className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground">
+              From
+              <select
+                value={p.accountId ?? ''}
+                disabled={busy}
+                onChange={(e) => void act(() => marketing.updatePost(brandId, p.id, { accountId: e.target.value || null }))}
+                className="h-7 max-w-[180px] rounded-md border border-input bg-background px-1.5 text-xs text-foreground"
+                aria-label="Account this post goes out from"
+              >
+                <option value="">Default account</option>
+                {usable.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                    {a.health === 'paused' ? ' (paused)' : ''}
+                  </option>
+                ))}
+                {p.accountId && !usable.some((a) => a.id === p.accountId) && <option value={p.accountId}>{from ? `${from.name} (off)` : 'Removed account'}</option>}
+              </select>
+            </label>
+          )}
         </div>
         {editing ? (
           <div className="space-y-2">
@@ -207,7 +235,7 @@ function PostCard({ brandId, post: p, onPost, onRemove }: { brandId: string; pos
             {!p.imageUrl && p.imageBrief && <p className="text-xs text-muted-foreground">Image idea: {p.imageBrief}</p>}
           </>
         )}
-        {p.error && <p className="rounded bg-red-50 px-2 py-1 text-xs text-red-700">{p.error}</p>}
+        {p.error && <p className={cn('rounded px-2 py-1 text-xs', waiting ? 'bg-amber-50 text-amber-800' : 'bg-red-50 text-red-700')}>{p.error}</p>}
         {published && <PublishedTools brandId={brandId} post={p} onRemove={onRemove} />}
         {!published && !editing && (
           <div className="flex flex-wrap gap-1.5">

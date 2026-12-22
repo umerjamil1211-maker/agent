@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { adviseOnResults, contentPlan, moreAds, planCampaign, POST_PLATFORMS } from '../agents/marketer.js';
 import { deleteLinkedInPost, getLinkedInSettings, LinkedInError, publishLinkedInPost } from '../lib/linkedin-api.js';
-import { pageConnectionOf } from '../lib/meta-inbox.js';
+import { accountFor, accountPlatform, AccountBlocked, assertAllowed, blockedReason, linkedinAs, metaPageOf, recordAction, reportFailure } from '../lib/social-accounts.js';
 import { bus } from '../events/bus.js';
 import { BrandNotFound, getBrand, resolveBrandId } from '../lib/brands.js';
 import { prisma } from '../lib/db.js';
@@ -90,6 +90,8 @@ const postPatch = z.object({
   link: optionalUrl,
   scheduledFor: z.string().datetime({ offset: true }).nullable().optional(),
   status: z.enum(['DRAFT', 'APPROVED']).optional(),
+  /** The page / account it goes out from; null = the brand's default for the platform. */
+  accountId: z.string().trim().min(1).max(60).nullable().optional(),
 });
 
 class Refused extends Error {}
@@ -103,7 +105,7 @@ async function brandOf(request: FastifyRequest): Promise<string> {
 
 function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof z.ZodError) return reply.code(400).send({ error: error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') });
-  if (error instanceof Refused) return reply.code(409).send({ error: error.message });
+  if (error instanceof Refused || error instanceof AccountBlocked) return reply.code(409).send({ error: error.message });
   if (error instanceof MetaError || error instanceof LinkedInError) return reply.code(502).send({ error: error.message });
   if (error instanceof BrandNotFound) return reply.code(404).send({ error: error.message });
   return reply.code(500).send({ error: errorMessage(error) });
@@ -182,6 +184,7 @@ function serializePost(p: MarketingPost) {
   return {
     id: p.id,
     platform: p.platform,
+    accountId: p.accountId,
     text: p.text,
     imageBrief: p.imageBrief,
     imageUrl: p.imageUrl,
@@ -562,6 +565,8 @@ export async function marketingRoutes(app: FastifyInstance) {
       if (post.status === 'PUBLISHED') throw new Refused('This post is already published');
       const imageUrl = body.imageUrl === undefined ? post.imageUrl : body.imageUrl || null;
       if (body.status === 'APPROVED' && post.platform === 'instagram' && !imageUrl) throw new Refused('Instagram posts need an image: add an image URL before approving');
+      // A chosen account must be the brand's and of the post's platform.
+      if (body.accountId) await accountFor(brandId, accountPlatform(post.platform), body.accountId);
       const saved = await prisma.marketingPost.update({
         where: { id: post.id },
         data: {
@@ -571,6 +576,7 @@ export async function marketingRoutes(app: FastifyInstance) {
           ...(body.link !== undefined ? { link: body.link || null } : {}),
           ...(body.scheduledFor !== undefined ? { scheduledFor: body.scheduledFor ? new Date(body.scheduledFor) : null } : {}),
           ...(body.status ? { status: body.status, error: null } : {}),
+          ...(body.accountId !== undefined ? { accountId: body.accountId } : {}),
         },
       });
       return serializePost(saved);
@@ -597,8 +603,10 @@ export async function marketingRoutes(app: FastifyInstance) {
       if (!post) throw new Refused('Post not found');
       if (post.status !== 'PUBLISHED') throw new Refused('Only a published post can be taken down');
       if (!post.externalId) throw new Refused('This post has no id on the network to delete');
-      if (post.platform === 'linkedin' || post.platform === 'linkedin_page') await deleteLinkedInPost(await getLinkedInSettings(brandId), post.externalId);
-      else await deletePublishedPost(pageConnectionOf(await getMetaSettings(brandId)), post);
+      // Taken down by the account it went out from.
+      const account = await accountFor(brandId, accountPlatform(post.platform), post.accountId);
+      if (post.platform === 'linkedin' || post.platform === 'linkedin_page') await deleteLinkedInPost(await linkedinAs(account), post.externalId);
+      else await deletePublishedPost(await metaPageOf(account), post);
       await prisma.marketingPost.delete({ where: { id: post.id } });
       await note(brandId, 'post_deleted', `Deleted from ${PLATFORM_LABEL[post.platform] ?? post.platform}: “${truncate(post.text, 70)}”`, 'warn');
       return { ok: true };
@@ -625,7 +633,7 @@ export async function marketingRoutes(app: FastifyInstance) {
       const post = await prisma.marketingPost.findFirst({ where: { id: request.params.id, brandId } });
       if (!post) throw new Refused('Post not found');
       if (post.status !== 'APPROVED' && post.status !== 'FAILED') throw new Refused('Approve the post first');
-      return serializePost(await publishOne(post));
+      return serializePost(await publishOne(post, true));
     } catch (error) {
       return fail(reply, error);
     }
@@ -634,22 +642,44 @@ export async function marketingRoutes(app: FastifyInstance) {
 
 const PLATFORM_LABEL: Record<string, string> = { facebook: 'Facebook', instagram: 'Instagram', linkedin: 'LinkedIn', linkedin_page: 'the LinkedIn company page' };
 
-/** Publish one post and record the outcome on it. */
-async function publishOne(post: MarketingPost): Promise<MarketingPost> {
+/**
+ * Publish one post from its own account and record the outcome. An account that is switched off,
+ * paused, at its daily limit or still in its pause between actions does not publish: by hand that is
+ * an error, on schedule the post stays approved and goes out once the account may post again.
+ */
+async function publishOne(post: MarketingPost, byHand = false): Promise<MarketingPost> {
+  let account;
+  try {
+    account = await accountFor(post.brandId, accountPlatform(post.platform), post.accountId);
+    if (byHand) await assertAllowed(account);
+    else {
+      const reason = await blockedReason(account);
+      if (reason) {
+        // Waits; the reason shows on the post (written once, not every minute).
+        return post.error === `Waiting: ${reason}` ? post : prisma.marketingPost.update({ where: { id: post.id }, data: { error: `Waiting: ${reason}` } });
+      }
+    }
+  } catch (error) {
+    if (byHand || !(error instanceof AccountBlocked)) throw error;
+    const waiting = `Waiting: ${error.message}`;
+    return post.error === waiting ? post : prisma.marketingPost.update({ where: { id: post.id }, data: { error: waiting } });
+  }
   try {
     let externalId: string;
     if (post.platform === 'linkedin' || post.platform === 'linkedin_page') {
       const brand = await getBrand(post.brandId);
-      externalId = await publishLinkedInPost(await getLinkedInSettings(post.brandId), post, brand.name);
+      externalId = await publishLinkedInPost(await linkedinAs(account), post, brand.name);
     } else {
-      externalId = await publishPost(pageConnectionOf(await getMetaSettings(post.brandId)), post);
+      externalId = await publishPost(await metaPageOf(account), post);
     }
-    const saved = await prisma.marketingPost.update({ where: { id: post.id }, data: { status: 'PUBLISHED', externalId, publishedAt: new Date(), error: null } });
-    await note(post.brandId, 'post_published', `Published on ${PLATFORM_LABEL[post.platform] ?? post.platform}: “${truncate(post.text, 70)}”`, 'success');
+    await recordAction(account);
+    const saved = await prisma.marketingPost.update({ where: { id: post.id }, data: { status: 'PUBLISHED', accountId: account.id, externalId, publishedAt: new Date(), error: null } });
+    await note(post.brandId, 'post_published', `Published on ${PLATFORM_LABEL[post.platform] ?? post.platform} as ${account.name}: “${truncate(post.text, 70)}”`, 'success');
     return saved;
   } catch (error) {
     const message = errorMessage(error).slice(0, 1000);
-    await note(post.brandId, 'post_failed', `Could not publish on ${post.platform}: ${message}`, 'error');
+    const paused = await reportFailure(account, error);
+    await note(post.brandId, 'post_failed', `Could not publish on ${post.platform} as ${account.name}: ${message}${paused ? ' · the account is paused' : ''}`, 'error');
     return prisma.marketingPost.update({ where: { id: post.id }, data: { status: 'FAILED', error: message } });
   }
 }
@@ -664,7 +694,8 @@ export function startPostScheduler(): () => void {
     if (busy) return;
     busy = true;
     try {
-      const due = await prisma.marketingPost.findMany({ where: { status: 'APPROVED', scheduledFor: { lte: new Date() } }, orderBy: { scheduledFor: 'asc' }, take: 10 });
+      // Posts waiting on their account stay due, so more than one minute's worth is read each time.
+      const due = await prisma.marketingPost.findMany({ where: { status: 'APPROVED', scheduledFor: { lte: new Date() } }, orderBy: { scheduledFor: 'asc' }, take: 50 });
       for (const post of due) await publishOne(post);
     } catch (error) {
       logger.warn({ err: errorMessage(error) }, 'post scheduler failed');

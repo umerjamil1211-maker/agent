@@ -25,6 +25,8 @@ import { useWorkspaces } from '@/lib/brands';
 import { Badge } from './ui/badge';
 import { Card, CardContent } from './ui/card';
 import { Progress } from './ui/progress';
+import { NumberTicker } from './ui/motion';
+import { Orchestrator } from './Orchestrator';
 
 type View = 'overview' | 'leads' | 'review' | 'activity' | 'sources' | 'marketing' | 'brands' | 'smtp' | 'whatsapp';
 
@@ -53,7 +55,7 @@ function readView(): View {
   return VIEWS.some((v) => v.key === hash) ? hash : 'overview';
 }
 
-function Kpi({ label, value, sub, icon: Icon, children }: { label: string; value: number | string; sub?: string; icon: LucideIcon; children?: React.ReactNode }) {
+function Kpi({ label, value, sub, icon: Icon, children }: { label: string; value: number | React.ReactNode; sub?: string; icon: LucideIcon; children?: React.ReactNode }) {
   return (
     <Card>
       <CardContent className="p-5">
@@ -61,7 +63,7 @@ function Kpi({ label, value, sub, icon: Icon, children }: { label: string; value
           <div className="text-[13px] text-muted-foreground">{label}</div>
           <Icon className="h-4 w-4 text-muted-foreground" />
         </div>
-        <div className="mt-2 text-2xl font-semibold tabular-nums tracking-[-0.02em]">{value}</div>
+        <div className="mt-2 text-2xl font-semibold tabular-nums tracking-[-0.02em]">{typeof value === 'number' ? <NumberTicker value={value} /> : value}</div>
         {children && <div className="mt-3">{children}</div>}
         {sub && <div className="mt-1.5 text-xs text-muted-foreground">{sub}</div>}
       </CardContent>
@@ -81,7 +83,7 @@ function KpiRow({ stats }: { stats: Stats | null }) {
       <Kpi label="Leads found" value={total} icon={Users} sub={`${stats?.byStatus.NEEDS_CONTACT ?? 0} still need a contact`} />
       <Kpi label="Qualified" value={qualified + contacted} icon={Target} sub={`${contacted} already contacted`} />
       <Kpi label="Awaiting your review" value={pending} icon={Inbox} sub={`${sent} emails sent so far`} />
-      <Kpi label="Email and phone found" value={`${pctBoth}%`} icon={MailCheck}>
+      <Kpi label="Email and phone found" value={<NumberTicker value={pctBoth} suffix="%" />} icon={MailCheck}>
         <Progress value={pctBoth} />
       </Kpi>
     </div>
@@ -308,17 +310,17 @@ export function Dashboard() {
             </Card>
           )}
 
-          {!state.run && state.lastRun?.status === 'FAILED' && state.lastRun.error && view === 'overview' && (
-            <Card role="alert" className="border-red-200">
-              <CardContent className="p-4">
-                <div className="text-sm font-medium text-red-700">The last run failed</div>
-                <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">{state.lastRun.error}</p>
-              </CardContent>
-            </Card>
-          )}
-
           {view === 'overview' && (
             <>
+              <Orchestrator
+                run={state.run}
+                lastRun={state.lastRun}
+                events={state.events}
+                brandName={workspaces.brand?.name}
+                pendingReview={pendingReview}
+                onOpenReview={() => go('review')}
+                onOpenLeads={() => go('leads')}
+              />
               <KpiRow stats={state.stats} />
               <section aria-labelledby="team" className="space-y-3">
                 <div className="flex flex-wrap items-end justify-between gap-3">

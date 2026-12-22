@@ -59,6 +59,8 @@ export interface SocialParams {
   onlyCountries?: string[];
   maxLeads: number;
   researchers?: number;
+  /** Web search is off for the brand: leads and contacts come only from what the posts and pages print. */
+  socialOnly?: boolean;
 }
 
 const list = (networks: SocialNetwork[]) => networks.map((n) => NETWORK_LABEL[n]).join(', ').replace(/, ([^,]*)$/, ' and $1');
@@ -79,8 +81,9 @@ export function socialHandlers(params: SocialParams): PipelineHandlers {
     phoneWorkers: 2,
     followUpAll: true,
     async findPhone(p, ctx, worker) {
-      await linkedin(p, ctx);
-      if (needsPhone(p)) await huntSocialContact(p, ctx, worker);
+      // Social only: the LinkedIn look-up runs when the brand picked LinkedIn; no open-web phone search.
+      if (!params.socialOnly || params.networks.includes('linkedin')) await linkedin(p, ctx);
+      if (needsPhone(p) && !params.socialOnly) await huntSocialContact(p, ctx, worker);
     },
     async research(ctx, handOff) {
       const target = ctx.target ?? new LeadTarget(params.maxLeads);
@@ -101,6 +104,7 @@ export function socialHandlers(params: SocialParams): PipelineHandlers {
           if (post) attachPost(p, post);
         },
         params.onlyCountries,
+        params.socialOnly,
       );
       const countries: (string | undefined)[] = params.countries.length ? params.countries : [undefined];
       const networks = params.networks.length ? params.networks : DEFAULT_NETWORKS;
@@ -121,7 +125,7 @@ export function socialHandlers(params: SocialParams): PipelineHandlers {
       let answerByHand = 0;
       // The links the team gave come first, then the networks the brand picked.
       if (ctx.brand.sourceLinks.length) {
-        answerByHand += await huntSourceLinks(ctx, { scouts, target, pursue: pursuer.pursue, posts, goalMet: (found) => target.reached || target.accepted + found >= target.goal });
+        answerByHand += await huntSourceLinks(ctx, { scouts, target, pursue: pursuer.pursue, posts, goalMet: (found) => target.reached || target.accepted + found >= target.goal, socialOnly: params.socialOnly });
       }
       if (find !== 'pages' && !target.reached && target.accepted + answerByHand < target.goal) {
         answerByHand += await huntPosts(ctx, scouts, target, networks, countries, params.niches, posts, pursuer.pursue, params.onlyCountries ?? []);

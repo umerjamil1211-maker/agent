@@ -40,6 +40,7 @@ function brand(b: Pick<BrandInfo, 'id' | 'name' | 'websiteUrl' | 'services' | 's
     logoUrl: null,
     countries: [],
     socials: [],
+    webSearch: true,
     sourceLinks: [],
     instructions: { category: {}, brand: {} },
   };

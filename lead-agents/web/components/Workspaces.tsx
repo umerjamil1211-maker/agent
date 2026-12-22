@@ -30,6 +30,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Skeleton } from './ui/skeleton';
+import { Switch } from './ui/switch';
 import { Textarea } from './ui/textarea';
 
 function message(error: unknown) {
@@ -123,6 +124,28 @@ const keepOpenForList = (event: KeyboardEvent) => {
   if (event.target instanceof HTMLElement && event.target.getAttribute('role') === 'combobox' && event.target.getAttribute('aria-expanded') === 'true') event.preventDefault();
 };
 
+/** Web search on / off: off keeps every run on the brand's social networks only. */
+function WebSearchField({ id, value, onChange, socials }: { id: string; value: boolean; onChange: (on: boolean) => void; socials: SocialNetwork[] }) {
+  const on = socials.length ? networkList(socials) : 'Instagram and Facebook';
+  return (
+    <div className="flex items-start justify-between gap-4 rounded-lg border px-3.5 py-3">
+      <div className="min-w-0 space-y-1">
+        <Label htmlFor={id} className="flex items-center gap-1.5">
+          <Globe className="h-3.5 w-3.5 text-muted-foreground" />
+          Web search
+        </Label>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          {value
+            ? 'On: agents search the open web for leads and visit each business’s website to find its email and phone.'
+            : `Off: leads come only from ${on}. No web search and no website visits; only the email or phone printed on the post or page is used.`}
+        </p>
+      </div>
+      <Switch id={id} checked={value} onCheckedChange={onChange} className="mt-0.5 shrink-0" />
+    </div>
+  );
+}
+
+
 /** Add a brand: a category, a name and the website. The AI reads the site as soon as it is saved. */
 export function AddBrandDialog({
   open,
@@ -142,6 +165,7 @@ export function AddBrandDialog({
   const [website, setWebsite] = useState('');
   const [countries, setCountries] = useState<string[]>([]);
   const [socials, setSocials] = useState<SocialNetwork[]>(['instagram', 'facebook']);
+  const [webSearch, setWebSearch] = useState(true);
   const [instructions, setInstructions] = useState('');
   const [links, setLinks] = useState('');
   const [busy, setBusy] = useState(false);
@@ -149,6 +173,7 @@ export function AddBrandDialog({
   useEffect(() => {
     if (!open) return;
     setSocials(['instagram', 'facebook']);
+    setWebSearch(true);
     setInstructions('');
     setLinks('');
     setCategoryId(defaultCategoryId ?? categories[0]?.id ?? '');
@@ -179,6 +204,7 @@ export function AddBrandDialog({
         websiteUrl: website.trim(),
         countries,
         socials,
+        webSearch,
         sourceLinks: linksOf(links).slice(0, MAX_LINKS),
         ...(instructions.trim() ? { instructions: { all: instructions.trim() } } : {}),
       });
@@ -236,6 +262,7 @@ export function AddBrandDialog({
             <Label htmlFor="brand-countries">Countries to find leads in</Label>
             <CountryPicker id="brand-countries" value={countries} onChange={setCountries} />
           </div>
+          <WebSearchField id="add-web-search" value={webSearch} onChange={setWebSearch} socials={socials} />
           <div className="space-y-1.5">
             <span className="text-sm font-medium leading-none" id="add-socials">
               Social media to find leads on
@@ -408,6 +435,7 @@ function EditBrandDialog({
   const [newService, setNewService] = useState('');
   const [countries, setCountries] = useState<string[]>([]);
   const [socials, setSocials] = useState<SocialNetwork[]>([]);
+  const [webSearch, setWebSearch] = useState(true);
   const [links, setLinks] = useState('');
   const [instructions, setInstructions] = useState('');
   const [busy, setBusy] = useState(false);
@@ -418,6 +446,7 @@ function EditBrandDialog({
     setInstructions(brand.instructions?.all ?? '');
     setCountries((brand.countries ?? []).map((c) => c.code));
     setSocials(brand.socials ?? []);
+    setWebSearch(brand.webSearch ?? true);
     setForm({
       name: brand.name,
       websiteUrl: brand.websiteUrl,
@@ -452,6 +481,7 @@ function EditBrandDialog({
         services,
         countries,
         socials,
+        webSearch,
         sourceLinks: linksOf(links).slice(0, MAX_LINKS),
         instructions: { all: instructions.trim() },
       });
@@ -514,6 +544,7 @@ function EditBrandDialog({
           </div>
           {form.engine === 'web' && (
             <>
+              <WebSearchField id="eb-web-search" value={webSearch} onChange={setWebSearch} socials={socials} />
               <div className="space-y-1.5">
                 <span className="text-sm font-medium leading-none" id="eb-socials">
                   Social media to find leads on
@@ -689,6 +720,7 @@ function BrandRow({
       </div>
       <div className="hidden w-32 shrink-0 text-xs text-muted-foreground md:block">
         {ENGINE_LABEL[brand.engine]}
+        {brand.engine === 'web' && brand.webSearch === false && <div className="mt-0.5 text-[11px] text-amber-700">Socials only</div>}
         <MailboxState brand={brand} onClick={onMailboxes} />
         {(brand.countries?.length ?? 0) > 0 && (
           <button

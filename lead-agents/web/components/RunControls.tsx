@@ -53,6 +53,8 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
   const linkedinReady = Boolean(server?.linkedin?.enabled);
   // A web brand finds businesses with the searches its Source strategist planned.
   const web = server?.brand?.engine === 'web';
+  // Web search switched off for the brand (Edit brand): every run is a social media run.
+  const socialOnly = web && server?.brand?.webSearch === false;
   const queries = server?.defaults.queries ?? [];
   // The brand's own countries when the team set them (a papers brand: the Gulf ones among them).
   const locked = Boolean(server?.defaults.countriesLocked);
@@ -79,6 +81,9 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
   useEffect(() => {
     setNetworks(brandSocials ? (brandSocials.split(',') as SocialNetwork[]) : DEFAULT_NETWORKS);
   }, [server?.brand?.id, brandSocials]);
+  useEffect(() => {
+    if (socialOnly) setWebSource('social');
+  }, [socialOnly]);
 
   // A plan applied on the Lead sources page replaces the run's topics and sources.
   const defaultTopics = server?.defaults.topics.join(', ') ?? '';
@@ -236,7 +241,8 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
               </span>
               <div className="mt-1 grid grid-cols-3 gap-1 rounded-lg bg-canvas p-1 ring-1 ring-inset ring-line" role="group" aria-labelledby="web-source-label">
                 {(['web', 'linkedin', 'social'] as const).map((s) => {
-                  const disabled = s === 'linkedin' && !(server?.linkedin?.search ?? linkedinReady);
+                  const off = socialOnly && s !== 'social';
+                  const disabled = off || (s === 'linkedin' && !(server?.linkedin?.search ?? linkedinReady));
                   return (
                     <button
                       key={s}
@@ -244,7 +250,7 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
                       aria-pressed={webSource === s}
                       disabled={disabled}
                       onClick={() => setWebSource(s)}
-                      title={disabled ? 'Needs web search: set SEARCH_API_KEY (or SEARXNG_URL / OPENAI_API_KEY) in server/.env' : undefined}
+                      title={off ? 'Web search is off for this brand: turn it on in Edit brand' : disabled ? 'Needs web search: set SEARCH_API_KEY (or SEARXNG_URL / OPENAI_API_KEY) in server/.env' : undefined}
                       className={cx(
                         'inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-[13px] font-medium transition-colors',
                         webSource === s ? 'bg-card text-ink shadow-card ring-1 ring-line' : 'text-ink-muted hover:text-ink',
@@ -257,6 +263,11 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
                   );
                 })}
               </div>
+              {socialOnly && (
+                <p className="mt-1.5 text-[11.5px] leading-snug text-ink-muted">
+                  Web search is off for this brand: leads come only from its social networks, with the email or phone the post or page prints.
+                </p>
+              )}
             </>
           )}
 

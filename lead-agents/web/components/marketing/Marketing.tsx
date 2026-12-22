@@ -11,6 +11,7 @@ import { Campaigns } from './Campaigns';
 import { ContentCalendar } from './ContentCalendar';
 import { Inbox } from './Inbox';
 import { ConnectionsOverview } from './ConnectionsOverview';
+import { SocialAccounts } from './SocialAccounts';
 import { LinkedInConnection } from './LinkedInConnection';
 import { MetaConnection } from './MetaConnection';
 
@@ -148,6 +149,7 @@ export function Marketing({ brandId, websiteUrl }: { brandId: string; websiteUrl
           {tab === 'connection' && (
             <div className="space-y-8">
               <ConnectionsOverview brandId={brandId} meta={meta} linkedin={linkedin} />
+              <SocialAccounts key={`${meta.connected}-${linkedin.connected}`} brandId={brandId} ready={{ meta: meta.appConfigured, linkedin: linkedin.appConfigured }} />
               <MetaConnection brandId={brandId} settings={meta} onChange={setMeta} />
               <LinkedInConnection brandId={brandId} settings={linkedin} onChange={setLinkedIn} />
             </div>

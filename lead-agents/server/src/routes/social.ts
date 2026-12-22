@@ -11,6 +11,7 @@ import { logger } from '../lib/logger.js';
 import { MetaError } from '../lib/meta.js';
 import { withinMessageWindow } from '../lib/meta-inbox.js';
 import { errorMessage } from '../lib/util.js';
+import { AccountBlocked, listAccounts, serializeAccount, usageToday } from '../lib/social-accounts.js';
 import { moderateComment, sendReply, syncInbox } from '../orchestrator/social-inbox.js';
 
 /**
@@ -31,7 +32,7 @@ async function brandOf(request: FastifyRequest): Promise<string> {
 
 function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof z.ZodError) return reply.code(400).send({ error: error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') });
-  if (error instanceof Refused) return reply.code(409).send({ error: error.message });
+  if (error instanceof Refused || error instanceof AccountBlocked) return reply.code(409).send({ error: error.message });
   if (error instanceof MetaError || error instanceof LinkedInError) return reply.code(502).send({ error: error.message });
   if (error instanceof BrandNotFound) return reply.code(404).send({ error: error.message });
   return reply.code(500).send({ error: errorMessage(error) });
@@ -63,6 +64,7 @@ export function serializeInteraction(i: SocialInteraction) {
   return {
     id: i.id,
     platform: i.platform,
+    accountId: i.accountId,
     kind: i.kind,
     authorName: i.authorName,
     text: i.text,
@@ -87,6 +89,11 @@ const inboxQuery = z.object({ status: z.enum(['open', 'SENT', 'IGNORED', 'all'])
 const pagePick = z.object({ organizationUrn: z.string().trim().min(5).max(200) });
 const itemPatch = z.object({ replyText: z.string().max(2000).optional(), status: z.enum(['IGNORED', 'DRAFTED']).optional() });
 const actionBody = z.object({ action: z.enum(['like', 'hide', 'unhide', 'delete']) });
+const accountPatch = z.object({
+  enabled: z.boolean().optional(),
+  dailyLimit: z.number().int().min(1).max(100).optional(),
+  minGapMinutes: z.number().int().min(0).max(24 * 60).optional(),
+});
 const sendBody = z.object({ replyText: z.string().trim().min(1, 'Write a reply first').max(2000) });
 
 async function loadItem(id: string, brandId: string) {
@@ -240,6 +247,44 @@ export async function socialRoutes(app: FastifyInstance) {
       const body = sendBody.parse(request.body ?? {});
       const item = await loadItem(request.params.id, await brandOf(request));
       return serializeInteraction(await sendReply(item, body.replyText));
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  // ------------------------------------------------------------ the brand's social accounts
+  /** Every Page, Instagram account and LinkedIn page the brand's sign-ins can use, with today's usage. */
+  app.get('/api/social/accounts', async (request, reply) => {
+    try {
+      return { accounts: await listAccounts(await brandOf(request)) };
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  /** Switch an account on or off for the brand, or change its daily limit and pause between actions. */
+  app.patch<{ Params: { id: string } }>('/api/social/accounts/:id', async (request, reply) => {
+    try {
+      const body = accountPatch.parse(request.body ?? {});
+      const brandId = await brandOf(request);
+      const account = await prisma.socialAccount.findFirst({ where: { id: request.params.id, brandId } });
+      if (!account) throw new Refused('Account not found');
+      const saved = await prisma.socialAccount.update({ where: { id: account.id }, data: body });
+      return serializeAccount(saved, (await usageToday([saved.id])).get(saved.id) ?? 0);
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  /** The operator fixed what paused the account (signed in again, waited out a limit): it may act again. */
+  app.post<{ Params: { id: string } }>('/api/social/accounts/:id/resume', async (request, reply) => {
+    try {
+      const brandId = await brandOf(request);
+      const account = await prisma.socialAccount.findFirst({ where: { id: request.params.id, brandId } });
+      if (!account) throw new Refused('Account not found');
+      const saved = await prisma.socialAccount.update({ where: { id: account.id }, data: { health: 'ok', healthReason: null, pausedAt: null } });
+      await bus.event({ brandId, agent: 'system', type: 'account_resumed', level: 'info', message: `Resumed ${saved.name}: it may post and reply again` }).catch(() => undefined);
+      return serializeAccount(saved, (await usageToday([saved.id])).get(saved.id) ?? 0);
     } catch (error) {
       return fail(reply, error);
     }

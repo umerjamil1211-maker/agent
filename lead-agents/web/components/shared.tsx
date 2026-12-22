@@ -25,12 +25,14 @@ export function Button({
   return <UiButton variant={VARIANT_MAP[variant]} size={size === 'sm' ? 'sm' : 'default'} className={cn(size === 'md' && 'h-9 px-3.5', className)} {...props} />;
 }
 
+
 const AGENT_STATUS_STYLE: Record<AgentStatus, { label: string; pill: string; dot: string }> = {
   idle: { label: 'Idle', pill: 'bg-slate-100 text-slate-600', dot: 'bg-slate-400' },
   running: { label: 'Running', pill: 'bg-brand-50 text-brand-700', dot: 'bg-brand-500' },
   waiting: { label: 'Waiting', pill: 'bg-amber-50 text-amber-800', dot: 'bg-amber-500' },
   error: { label: 'Error', pill: 'bg-red-50 text-red-700', dot: 'bg-red-500' },
 };
+
 
 export function AgentStatusPill({ status }: { status: AgentStatus }) {
   const s = AGENT_STATUS_STYLE[status];
@@ -45,6 +47,8 @@ export function AgentStatusPill({ status }: { status: AgentStatus }) {
   );
 }
 
+
+
 const LEAD_STATUS_STYLE: Record<LeadStatus, 'muted' | 'warning' | 'success' | 'info'> = {
   NEW: 'muted',
   NEEDS_CONTACT: 'warning',
@@ -52,6 +56,8 @@ const LEAD_STATUS_STYLE: Record<LeadStatus, 'muted' | 'warning' | 'success' | 'i
   REJECTED: 'muted',
   CONTACTED: 'info',
 };
+
+
 
 const LEAD_STATUS_LABEL: Record<LeadStatus, string> = {
   NEW: 'New',
@@ -61,11 +67,19 @@ const LEAD_STATUS_LABEL: Record<LeadStatus, string> = {
   CONTACTED: 'Contacted',
 };
 
+
+
+
+
 export function LeadStatusBadge({ status }: { status: LeadStatus }) {
   return (
     <Badge variant={LEAD_STATUS_STYLE[status]}>{LEAD_STATUS_LABEL[status]}</Badge>
   );
 }
+
+
+
+
 
 export function SourceBadge({ type, url }: { type: SourceType | null; url: string | null }) {
   if (!type) return null;
@@ -87,6 +101,9 @@ export function SourceBadge({ type, url }: { type: SourceType | null; url: strin
   );
 }
 
+
+
+
 export function Flag({ children, tone = 'amber', title }: { children: ReactNode; tone?: 'amber' | 'slate' | 'brand' | 'red'; title?: string }) {
   const tones = {
     amber: 'text-amber-800 bg-amber-50',
@@ -101,9 +118,12 @@ export function Flag({ children, tone = 'amber', title }: { children: ReactNode;
   );
 }
 
+
+
 export function Card({ className, children }: { className?: string; children: ReactNode }) {
   return <UiCard className={className}>{children}</UiCard>;
 }
+
 
 export function SectionTitle({ title, hint, right }: { title: string; hint?: ReactNode; right?: ReactNode }) {
   return (
@@ -116,6 +136,7 @@ export function SectionTitle({ title, hint, right }: { title: string; hint?: Rea
     </div>
   );
 }
+
 
 export function FitScore({ score, compact = false }: { score: number | null; compact?: boolean }) {
   if (score === null) return <span className="text-ink-muted">—</span>;
@@ -140,3 +161,4 @@ export function FitScore({ score, compact = false }: { score: number | null; com
     </div>
   );
 }
+

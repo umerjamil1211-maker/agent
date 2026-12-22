@@ -217,6 +217,11 @@ class RunManager {
     const maxLeads = Math.max(1, Math.min(100, params.maxLeads ?? 20));
     const researchers = Math.max(1, Math.min(10, params.researchers ?? config.RESEARCH_CONCURRENCY));
 
+    // Web search switched off for the brand: every run (by hand or autopilot) is a social media run on
+    // the brand's own networks, reading only what the posts and pages print.
+    const socialOnly = brand.engine === 'web' && !brand.webSearch;
+    if (socialOnly && params.source !== 'social') params = { ...params, source: 'social', networks: [] };
+
     // A service brand's LinkedIn run: decision makers in its customers' niches, planned from its website.
     if (brand.engine === 'web' && params.source === 'linkedin') {
       if (mode !== 'LIVE') throw new RunConfigError('The LinkedIn agent needs live mode: it searches real profiles');
@@ -237,10 +242,13 @@ class RunManager {
       if (mode !== 'LIVE') throw new RunConfigError('The social media search needs live mode: it searches real pages');
       if (!searchConfigured()) throw new RunConfigError('Social media leads need web search: set SEARCH_PROVIDER and SEARCH_API_KEY (or SEARXNG_URL) in server/.env');
       const networks = normalizeNetworks(params.networks);
+      // Social only: the run stays on the networks the brand picked.
+      const picked = socialOnly && brand.socials.length ? networks.filter((n) => brand.socials.includes(n)) : networks;
       const normalized = {
         niches: [...new Set((params.topics ?? []).map((t) => t.trim()).filter((t) => t.length >= 2))].slice(0, 10),
-        networks: networks.length ? networks : brand.socials.length ? brand.socials : DEFAULT_NETWORKS,
+        networks: picked.length ? picked : brand.socials.length ? brand.socials : DEFAULT_NETWORKS,
         find: params.find ?? 'both',
+        socialOnly,
         countries: runCountries(params.countries, brand.countries, strategy?.countries),
         onlyCountries: brand.countries,
         maxLeads,

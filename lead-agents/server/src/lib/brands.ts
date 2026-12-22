@@ -31,6 +31,8 @@ export interface BrandInfo {
   countries: string[];
   /** Social networks the team picked for social media runs; empty = Instagram + Facebook. */
   socials: SocialNetwork[];
+  /** Off: leads come only from the brand's social networks; no web lead hunt, website visits or open-web searches. */
+  webSearch: boolean;
   /** Sites the team pointed the Lead scout at (a directory, a Facebook group ...); searched first in every web and social run. */
   sourceLinks: string[];
   /** What the team wrote for the agents' system prompts, the category's and the brand's own. */
@@ -103,6 +105,7 @@ function toInfo(brand: Brand & { category: Category }, profile: Record<string, u
     logoUrl: brand.logoUrl?.trim() || (brand.id === DEFAULT_BRAND_ID ? config.EMAIL_LOGO_URL || null : null),
     countries: normalizeCountryCodes(brand.countries),
     socials: normalizeNetworks(brand.socials),
+    webSearch: brand.webSearch,
     sourceLinks: normalizeSourceLinks(brand.sourceLinks),
     instructions: { category: parseInstructions(brand.category.instructions), brand: parseInstructions(brand.instructions) },
     summary: typeof profile?.summary === 'string' ? profile.summary : brand.description,

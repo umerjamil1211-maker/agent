@@ -143,6 +143,8 @@ export type Intent = 'lead' | 'question' | 'complaint' | 'praise' | 'spam' | 'ot
 export interface InboxItem {
   id: string;
   platform: 'facebook' | 'instagram' | 'linkedin';
+  /** The brand's account it came to; replies go out from it. */
+  accountId?: string | null;
   kind: 'comment' | 'message';
   authorName: string;
   text: string;
@@ -173,6 +175,8 @@ export interface SyncResult {
 export interface MarketingPost {
   id: string;
   platform: PostPlatform;
+  /** The account it goes out from; null = the brand's default for the platform. */
+  accountId?: string | null;
   text: string;
   imageBrief: string;
   imageUrl: string | null;
@@ -182,6 +186,24 @@ export interface MarketingPost {
   externalId: string | null;
   error: string | null;
   publishedAt: string | null;
+}
+
+/** One of the brand's own social accounts (a Page, an Instagram account, a LinkedIn page or profile). */
+export interface SocialAccount {
+  id: string;
+  platform: PostPlatform;
+  externalId: string;
+  name: string;
+  enabled: boolean;
+  available: boolean;
+  health: 'ok' | 'paused';
+  healthReason: string | null;
+  pausedAt: string | null;
+  dailyLimit: number;
+  minGapMinutes: number;
+  usedToday: number;
+  lastActionAt: string | null;
+  nextActionAt: string | null;
 }
 
 const q = (brandId: string) => `brandId=${encodeURIComponent(brandId)}`;
@@ -213,6 +235,11 @@ export const marketing = {
   updatePost: (brandId: string, id: string, body: Record<string, unknown>) => patch<MarketingPost>(`/api/marketing/posts/${id}?${q(brandId)}`, body),
   deletePost: (brandId: string, id: string) => api<{ ok: true }>(`/api/marketing/posts/${id}?${q(brandId)}`, { method: 'DELETE' }),
   publishPost: (brandId: string, id: string) => post<MarketingPost>(`/api/marketing/posts/${id}/publish?${q(brandId)}`, {}),
+
+  accounts: (brandId: string) => api<{ accounts: SocialAccount[] }>(`/api/social/accounts?${q(brandId)}`),
+  updateAccount: (brandId: string, id: string, body: Partial<Pick<SocialAccount, 'enabled' | 'dailyLimit' | 'minGapMinutes'>>) =>
+    patch<SocialAccount>(`/api/social/accounts/${id}?${q(brandId)}`, body),
+  resumeAccount: (brandId: string, id: string) => post<SocialAccount>(`/api/social/accounts/${id}/resume?${q(brandId)}`, {}),
 
   linkedin: (brandId: string) => api<LinkedInSettings>(`/api/social/linkedin?${q(brandId)}`),
   connectLinkedIn: (brandId: string) => post<{ url: string }>(`/api/social/linkedin/connect?${q(brandId)}`, {}),

@@ -1,0 +1,1 @@
+ALTER TABLE "brands" ADD COLUMN "webSearch" BOOLEAN NOT NULL DEFAULT true;

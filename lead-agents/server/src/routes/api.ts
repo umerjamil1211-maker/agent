@@ -120,7 +120,7 @@ export async function apiRoutes(app: FastifyInstance) {
       const gulf = brand.countries.length ? TARGET_COUNTRIES.filter((c) => brand.countries.includes(c.code)) : [];
       const paperCountries = gulf.length ? gulf : TARGET_COUNTRIES;
       return {
-        brand: { id: brand.id, name: brand.name, websiteUrl: brand.websiteUrl, engine: brand.engine, categoryId: brand.categoryId, categoryName: brand.categoryName, socials: brand.socials },
+        brand: { id: brand.id, name: brand.name, websiteUrl: brand.websiteUrl, engine: brand.engine, categoryId: brand.categoryId, categoryName: brand.categoryName, socials: brand.socials, webSearch: brand.webSearch },
         agents: agentStates(brandId),
         run: runManager.current(brandId),
         activeRuns: runManager.all(),

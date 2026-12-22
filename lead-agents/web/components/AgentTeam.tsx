@@ -1,5 +1,6 @@
 'use client';
 import { useEffect, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
   Ban,
   Check,
@@ -19,9 +20,10 @@ import {
   CircleX,
   type LucideIcon,
 } from 'lucide-react';
-import { AGENT_ORDER, AGENT_TONE } from '@/lib/format';
+import { AGENT_ORDER, AGENT_RGB, AGENT_TONE } from '@/lib/format';
 import type { AgentState, WorkerState, WorkerStep } from '@/lib/types';
 import { cx } from './shared';
+import { BorderBeam, NumberTicker } from './ui/motion';
 
 /** One icon per kind of step, so a glance at a card says what the sub-agent is doing. */
 const STEP_ICON: Record<string, LucideIcon> = {
@@ -114,11 +116,12 @@ function PipelineNode({ agent, step }: { agent: AgentState; step: number }) {
   return (
     <div
       className={cx(
-        'flex min-w-[160px] flex-1 flex-col rounded-xl bg-card p-3 ring-1 transition-colors xl:min-w-0',
-        error ? 'ring-red-200' : working ? 'ring-brand-200' : 'ring-line',
+        'relative flex min-w-[160px] flex-1 flex-col rounded-xl bg-card p-3 ring-1 transition-[box-shadow,opacity] xl:min-w-0',
+        error ? 'ring-red-200' : 'ring-line',
         off && 'opacity-60',
       )}
     >
+      <BorderBeam active={working > 0 && !error} color={AGENT_RGB[agent.key]} duration={4} />
       <div className="flex min-h-[2.1rem] items-center gap-2">
         <span className={cx('grid h-6 w-6 shrink-0 place-items-center rounded-md text-[11px] font-semibold ring-1 ring-inset', tone.chip)}>{step}</span>
         <h3 className="line-clamp-2 min-w-0 flex-1 text-[13px] font-semibold leading-tight text-ink" title={agent.name}>
@@ -132,13 +135,13 @@ function PipelineNode({ agent, step }: { agent: AgentState; step: number }) {
       <dl className="mt-2.5 grid grid-cols-3 gap-1 border-t border-line pt-2 tabular-nums">
         <Stat label="working" value={workers.length > 0 ? `${working}/${workers.length}` : working ? '1' : '0'} strong={working > 0} />
         <Stat label="queued" value={String(agent.queued.length)} strong={agent.queued.length > 0} />
-        <Stat label="done" value={String(agent.processed)} strong />
+        <Stat label="done" value={<NumberTicker value={agent.processed} />} strong />
       </dl>
     </div>
   );
 }
 
-function Stat({ label, value, strong }: { label: string; value: string; strong?: boolean }) {
+function Stat({ label, value, strong }: { label: string; value: React.ReactNode; strong?: boolean }) {
   return (
     <div className="min-w-0">
       <dd className={cx('text-[13px] font-semibold leading-tight', strong ? 'text-ink' : 'text-ink-muted')}>{value}</dd>
@@ -164,12 +167,13 @@ function WorkerCard({ worker, agent, now }: { worker: WorkerState; agent: AgentS
   // Researchers and phone hunters take many steps per author; analysts and writers one or two.
   const detailed = agent.key === 'researcher' || agent.key === 'phone';
   const working = worker.status === 'working';
+  const reduce = useReducedMotion();
   const latest = worker.steps[0];
   const LatestIcon = (latest && STEP_ICON[latest.kind]) || CircleDot;
   return (
     <article
       className={cx(
-        'flex min-w-0 flex-col rounded-xl p-3.5 ring-1 transition-colors',
+        'relative flex min-w-0 flex-col rounded-xl p-3.5 ring-1 transition-colors',
         detailed ? 'min-h-[214px]' : 'min-h-[118px]',
         working ? 'bg-card ring-line' : 'bg-canvas/60 ring-line/70',
       )}
@@ -186,27 +190,48 @@ function WorkerCard({ worker, agent, now }: { worker: WorkerState; agent: AgentS
           <div className="mt-2 truncate text-[13px] font-medium text-ink" title={worker.label ?? undefined}>
             {worker.label}
           </div>
-          <div className="mt-2 flex gap-2 rounded-lg bg-canvas px-2.5 py-2">
-            <LatestIcon className={cx('mt-0.5 h-3.5 w-3.5 shrink-0', latest ? LEVEL_TEXT[latest.level] : 'text-ink-muted')} />
-            <p className="line-clamp-2 text-[12px] leading-snug text-ink" title={worker.task ?? undefined}>
-              {worker.task ?? 'Starting'}
-              <span aria-hidden className="ml-0.5 inline-block h-3 w-[2px] translate-y-[2px] bg-brand-400 animate-caret" />
-            </p>
+          <div className="mt-2 overflow-hidden rounded-lg bg-canvas px-2.5 py-2">
+            <AnimatePresence mode="popLayout" initial={false}>
+              <motion.div
+                key={latest ? `${latest.at}-${latest.kind}` : 'start'}
+                initial={reduce ? false : { opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={reduce ? undefined : { opacity: 0, y: -10 }}
+                transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+                className="flex gap-2"
+              >
+                <LatestIcon className={cx('mt-0.5 h-3.5 w-3.5 shrink-0', latest ? LEVEL_TEXT[latest.level] : 'text-ink-muted')} />
+                <p className="line-clamp-2 text-[12px] leading-snug text-ink" title={worker.task ?? undefined}>
+                  {worker.task ?? 'Starting'}
+                  <span aria-hidden className="ml-0.5 inline-block h-3 w-[2px] translate-y-[2px] bg-brand-400 animate-caret" />
+                </p>
+              </motion.div>
+            </AnimatePresence>
           </div>
           {detailed && (
           <ol className="mt-2 flex-1 space-y-1" aria-label="Earlier steps">
-            {worker.steps.slice(1, 4).map((s, i) => {
-              const Icon = STEP_ICON[s.kind] ?? CircleDot;
-              return (
-                <li key={`${s.at}-${i}`} className={cx('flex items-center gap-2 text-[11.5px]', i === 0 ? 'opacity-90' : i === 1 ? 'opacity-70' : 'opacity-50')}>
-                  <Icon className={cx('h-3 w-3 shrink-0', LEVEL_TEXT[s.level])} />
-                  <span className="min-w-0 flex-1 truncate text-ink-soft" title={s.text}>
-                    {s.text}
-                  </span>
-                  <span className="shrink-0 tabular-nums text-ink-muted">{ago(s.at, now)}</span>
-                </li>
-              );
-            })}
+            <AnimatePresence initial={false}>
+              {worker.steps.slice(1, 4).map((s, i) => {
+                const Icon = STEP_ICON[s.kind] ?? CircleDot;
+                return (
+                  <motion.li
+                    layout={!reduce}
+                    key={`${s.at}-${s.kind}`}
+                    initial={reduce ? false : { opacity: 0, height: 0 }}
+                    animate={{ opacity: i === 0 ? 0.9 : i === 1 ? 0.7 : 0.5, height: 'auto' }}
+                    exit={{ opacity: 0, height: 0 }}
+                    transition={{ duration: 0.22 }}
+                    className="flex items-center gap-2 text-[11.5px]"
+                  >
+                    <Icon className={cx('h-3 w-3 shrink-0', LEVEL_TEXT[s.level])} />
+                    <span className="min-w-0 flex-1 truncate text-ink-soft" title={s.text}>
+                      {s.text}
+                    </span>
+                    <span className="shrink-0 tabular-nums text-ink-muted">{ago(s.at, now)}</span>
+                  </motion.li>
+                );
+              })}
+            </AnimatePresence>
           </ol>
           )}
           {detailed && (

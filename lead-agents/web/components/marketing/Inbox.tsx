@@ -11,6 +11,7 @@ import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Skeleton } from '../ui/skeleton';
 import { Textarea } from '../ui/textarea';
+import { useSocialAccounts } from './SocialAccounts';
 
 type Filter = 'open' | 'SENT' | 'IGNORED';
 
@@ -37,6 +38,8 @@ const NETWORK = {
 
 /** Comments and messages from the connected accounts, each with the agent's reply draft to send. */
 export function Inbox({ brandId, connected }: { brandId: string; connected: boolean }) {
+  const { accounts } = useSocialAccounts(brandId);
+  const accountName = (id?: string | null) => (id ? accounts?.find((a) => a.id === id)?.name : undefined);
   const [filter, setFilter] = useState<Filter>('open');
   const [items, setItems] = useState<InboxItem[] | null>(null);
   const [counts, setCounts] = useState({ open: 0, leads: 0, syncMinutes: 0 });
@@ -133,7 +136,7 @@ export function Inbox({ brandId, connected }: { brandId: string; connected: bool
       ) : (
         <div className="space-y-3">
           {items.map((item) => (
-            <InboxCard key={item.id} brandId={brandId} item={item} onChange={replace} />
+            <InboxCard key={item.id} brandId={brandId} item={item} account={accountName(item.accountId)} onChange={replace} />
           ))}
         </div>
       )}
@@ -141,7 +144,7 @@ export function Inbox({ brandId, connected }: { brandId: string; connected: bool
   );
 }
 
-function InboxCard({ brandId, item, onChange }: { brandId: string; item: InboxItem; onChange: (i: InboxItem) => void }) {
+function InboxCard({ brandId, item, account, onChange }: { brandId: string; item: InboxItem; account?: string; onChange: (i: InboxItem) => void }) {
   const [reply, setReply] = useState(item.replyText ?? '');
   const [busy, setBusy] = useState<'send' | 'redraft' | 'ignore' | null>(null);
   const net = NETWORK[item.platform];
@@ -167,7 +170,7 @@ function InboxCard({ brandId, item, onChange }: { brandId: string; item: InboxIt
         <net.Icon size={14} className={net.tone} />
         <span className="font-medium">{item.authorName}</span>
         <span className="text-muted-foreground">
-          {item.kind === 'message' ? 'messaged' : 'commented'} on {net.label} · {relative(item.receivedAt)}
+          {item.kind === 'message' ? 'messaged' : 'commented'} on {account ?? net.label} · {relative(item.receivedAt)}
         </span>
         {item.intent && <Badge variant={INTENT[item.intent].variant}>{INTENT[item.intent].label}</Badge>}
         {item.isLead && item.intent !== 'lead' && <Badge variant="success">Possible lead</Badge>}

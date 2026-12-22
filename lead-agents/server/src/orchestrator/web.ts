@@ -66,7 +66,7 @@ export function prospectFromCandidate(c: WebCandidate): Prospect {
 }
 
 /** Find the company's website and the email / phone it prints. Contacts the source page printed count too. */
-export async function researchBusiness(p: Prospect, ctx: RunContext, worker: string, candidate?: WebCandidate): Promise<void> {
+export async function researchBusiness(p: Prospect, ctx: RunContext, worker: string, candidate?: WebCandidate, socialOnly = false): Promise<void> {
   const company = p.author.institution ?? p.author.name;
   const w = { worker };
   // A contact printed next to the company on the page it was found on.
@@ -79,7 +79,11 @@ export async function researchBusiness(p: Prospect, ctx: RunContext, worker: str
   }
 
   let website = p.website;
-  if (!website && candidate?.noSiteSearch) {
+  if (socialOnly) {
+    // The brand switched web search off: no website search, no website visit, only what the post or page printed.
+    await ctx.emit('researcher', 'post_contacts', `${company}: web search is off for this brand, so only the email / phone printed on the social post or page is used`, { data: { company, ...w } });
+    website = undefined;
+  } else if (!website && candidate?.noSiteSearch) {
     await ctx.emit('researcher', 'post_contacts', `${company}: a person's post, so only the email / phone printed in it is used`, { data: { company, ...w } });
   } else if (!website) {
     await ctx.emit('researcher', 'site_search', `Looking for the website of ${company}`, { data: { company, ...w } });
@@ -91,7 +95,7 @@ export async function researchBusiness(p: Prospect, ctx: RunContext, worker: str
       if (found.query) p.sources.push({ url: website, type: 'SEARCH', title: `Search: ${found.query}` });
     }
   }
-  if (!website && candidate?.noSiteSearch) {
+  if (!website && (candidate?.noSiteSearch || socialOnly)) {
     // Nothing to read: the post's own contacts are all there is.
   } else if (!website) {
     await ctx.emit('researcher', 'site_not_found', `${company}: no website of its own found`, { level: 'warn', data: { company, ...w } });
@@ -155,6 +159,8 @@ export function businessPursuer(
   handOff: (p: Prospect) => void,
   prepare?: (p: Prospect, candidate: WebCandidate) => void,
   onlyCountries: readonly string[] = [],
+  /** Web search is off for the brand: keep to the contacts the source printed. */
+  socialOnly = false,
 ) {
   const seen = new Set<string>();
   let handed = 0;
@@ -191,7 +197,7 @@ export function businessPursuer(
       if (target.reached) return;
       updateAgent('researcher', { status: 'running', currentTask: `${researchers.active} of ${researchers.size} researchers working · latest: ${candidate.company}` });
       try {
-        await researchBusiness(p, ctx, worker, candidate);
+        await researchBusiness(p, ctx, worker, candidate, socialOnly);
       } catch (error) {
         if (error instanceof StopSignal || isFatalError(error)) throw error;
         ctx.stats.errors += 1;

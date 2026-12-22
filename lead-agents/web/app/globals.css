@@ -228,6 +228,96 @@
   }
 }
 
+/* ------------------------------------------------------------------ agent micro-motion (components/ui/motion.tsx) */
+
+@property --beam-angle {
+  syntax: '<angle>';
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@layer components {
+  /* A faint light running around the border of a working agent's card. */
+  .border-beam {
+    padding: 1px;
+    background: conic-gradient(from var(--beam-angle), transparent 0 75%, rgb(var(--beam-color) / 0.9) 92%, transparent 100%);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    animation: beam-spin var(--beam-duration, 4s) linear infinite;
+  }
+
+  /* Text with a soft light sweeping across it while an agent thinks. */
+  .shimmer-text {
+    background-image: linear-gradient(100deg, hsl(var(--muted-foreground)) 40%, hsl(var(--foreground)) 50%, hsl(var(--muted-foreground)) 60%);
+    background-size: 250% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: shimmer-sweep 2.4s linear infinite;
+  }
+
+  /* The orchestrator's icon breathes while it works. */
+  .think {
+    animation: think 2.4s ease-in-out infinite;
+  }
+
+  /* A light moving along the progress bar while the run goes. */
+  .bar-sheen {
+    background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.55), transparent);
+    background-size: 40% 100%;
+    background-repeat: no-repeat;
+    animation: bar-sheen 1.8s ease-in-out infinite;
+  }
+}
+
+@keyframes beam-spin {
+  to {
+    --beam-angle: 360deg;
+  }
+}
+
+@keyframes shimmer-sweep {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -150% 0;
+  }
+}
+
+@keyframes think {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.7;
+    transform: scale(0.92);
+  }
+}
+
+@keyframes bar-sheen {
+  from {
+    background-position: -40% 0;
+  }
+  to {
+    background-position: 140% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shimmer-text {
+    animation: none;
+    background: none;
+    color: hsl(var(--foreground));
+  }
+  .border-beam {
+    display: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

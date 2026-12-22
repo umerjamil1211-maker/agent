@@ -9,6 +9,7 @@ export function ThemeToggle({ className }: { className?: string }) {
   const [theme, setTheme] = useTheme();
   const dark = theme === 'dark';
   return (
+   <>
     <button
       type="button"
       onClick={() => setTheme(dark ? 'light' : 'dark')}
@@ -21,5 +22,6 @@ export function ThemeToggle({ className }: { className?: string }) {
     >
       {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
     </button>
+   </>
   );
 }

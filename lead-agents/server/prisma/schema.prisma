@@ -94,6 +94,8 @@ model Brand {
   countries   String[] @default([])
   /// Social networks the brand's social media runs search (instagram, facebook, x, tiktok, linkedin, reddit); empty = Instagram + Facebook
   socials     String[] @default([])
+  /// Off: every run finds leads on the brand's social networks only (no web lead hunt, no website visits, no open-web contact search)
+  webSearch   Boolean  @default(true)
   /// Links the team gave (a directory, a member list, a Facebook group ...): the Lead scout looks for
   /// leads on these sites first, following the brand's instructions. Social links are only searched, never fetched.
   sourceLinks String[] @default([])
@@ -118,6 +120,7 @@ model Brand {
   posts       MarketingPost[]
   linkedin    LinkedInSettings?
   socialInbox SocialInteraction[]
+  socialAccounts SocialAccount[]
 
   @@index([categoryId])
   @@map("brands")
@@ -565,6 +568,9 @@ model MarketingPost {
   id           String    @id @default(cuid())
   brandId      String
   brand        Brand     @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  /// The page / account it goes out from; null = the brand's default account for the platform
+  accountId    String?
+  account      SocialAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
   /// facebook | instagram | linkedin (the connected member) | linkedin_page (the company page)
   platform     String
   text         String
@@ -613,6 +619,9 @@ model SocialInteraction {
   id              String    @id @default(cuid())
   brandId         String
   brand           Brand     @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  /// The brand's page / account the comment or message came to (replies go out from it)
+  accountId       String?
+  account         SocialAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
   /// facebook | instagram | linkedin
   platform        String
   /// comment | message
@@ -652,4 +661,42 @@ model SocialInteraction {
   @@unique([platform, externalId])
   @@index([brandId, status, receivedAt])
   @@map("social_interactions")
+}
+
+/// One of a brand's own social accounts, from its Facebook and LinkedIn sign-ins: a Facebook Page, an
+/// Instagram business account, a LinkedIn company page or the signed-in LinkedIn member. Each has its
+/// own daily limit and pause between actions; one the network refuses is paused until the operator
+/// resumes it. Work is never moved to another account.
+model SocialAccount {
+  id            String    @id @default(cuid())
+  brandId       String
+  brand         Brand     @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  /// facebook | instagram | linkedin_page | linkedin (the signed-in member)
+  platform      String
+  /// Page id, Instagram user id, organization URN or member URN
+  externalId    String
+  name          String
+  /// Instagram: the Facebook Page it is linked to (its token publishes and reads)
+  pageId        String?
+  /// The operator switched it on for this brand (new accounts start off, except the one already in use)
+  enabled       Boolean   @default(false)
+  /// Still offered by the sign-in (false once it is no longer in the connection's list)
+  available     Boolean   @default(true)
+  /// ok | paused (the network refused it: waits for the operator to resume)
+  health        String    @default("ok")
+  healthReason  String?
+  pausedAt      DateTime?
+  /// Posts + replies a day at most
+  dailyLimit    Int       @default(10)
+  /// Minutes between two posts / replies at least
+  minGapMinutes Int       @default(20)
+  lastActionAt  DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  posts         MarketingPost[]
+  interactions  SocialInteraction[]
+
+  @@unique([brandId, platform, externalId])
+  @@index([brandId])
+  @@map("social_accounts")
 }

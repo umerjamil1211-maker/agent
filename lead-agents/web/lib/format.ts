@@ -42,6 +42,18 @@ export const AGENT_TONE: Record<EventAgent, { dot: string; chip: string; text: s
   system: { dot: 'bg-slate-400', chip: 'bg-slate-100 text-slate-600 ring-slate-200', text: 'text-slate-600' },
 };
 
+/** Each agent's identity colour as an RGB variable, for beams, halos and rings (components/ui/motion). */
+export const AGENT_RGB: Record<EventAgent, string> = {
+  linkedin: 'var(--c-azure-500)',
+  scout: 'var(--c-teal-500)',
+  researcher: 'var(--c-brand-400)',
+  phone: 'var(--c-coral-500)',
+  analyst: 'var(--c-sky-500)',
+  qualifier: 'var(--c-amber-500)',
+  outreach: 'var(--c-violet-500)',
+  system: 'var(--c-slate-400)',
+};
+
 export const AGENT_ORDER: AgentKey[] = ['linkedin', 'scout', 'researcher', 'phone', 'analyst', 'qualifier', 'outreach'];
 
 export const DISCOVERY_LABEL: Record<string, string> = { openalex: 'OpenAlex', crossref: 'Crossref', pubmed: 'PubMed', linkedin: 'LinkedIn agent', instagram: 'Instagram', facebook: 'Facebook', x: 'X (Twitter)', tiktok: 'TikTok', reddit: 'Reddit', web: 'Web search' };

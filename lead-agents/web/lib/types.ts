@@ -222,7 +222,7 @@ export interface LinkedInJob {
 export type BrandEngine = 'papers' | 'web';
 
 export interface ServerState {
-  brand: { id: string; name: string; websiteUrl: string; engine: BrandEngine; categoryId: string; categoryName: string; socials?: SocialNetwork[] };
+  brand: { id: string; name: string; websiteUrl: string; engine: BrandEngine; categoryId: string; categoryName: string; socials?: SocialNetwork[]; webSearch?: boolean };
   agents: AgentState[];
   run: RunInfo | null;
   activeRuns?: RunInfo[];
@@ -380,6 +380,8 @@ export interface BrandSummary {
   countries: { code: string; name: string }[];
   /** Social networks its social media runs search; empty = Instagram + Facebook. */
   socials?: SocialNetwork[];
+  /** Off: leads come only from its social networks (no web search, no website visits). */
+  webSearch?: boolean;
   /** Sites the team pointed the Lead scout at (a directory, a Facebook group ...): searched first in every run. */
   sourceLinks?: string[];
   /** Where its approved drafts can go out: its own mailboxes (or the .env one for MacWill), its WhatsApp number. */

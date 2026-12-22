@@ -4,10 +4,11 @@ import { config } from '../config.js';
 import { bus } from '../events/bus.js';
 import { getBrand } from '../lib/brands.js';
 import { prisma } from '../lib/db.js';
-import { accessToken, deleteComment, getLinkedInSettings, likeComment, LinkedInError, postComments, replyToComment } from '../lib/linkedin-api.js';
+import { accessToken, deleteComment, likeComment, LinkedInError, postComments, replyToComment } from '../lib/linkedin-api.js';
 import { logger } from '../lib/logger.js';
-import { getMetaSettings, MetaError } from '../lib/meta.js';
-import { asPage, directMessages, facebookComments, instagramComments, moderateMetaComment, pageConnectionOf, sendMetaReply, type CommentAction, type InboxItem } from '../lib/meta-inbox.js';
+import { MetaError } from '../lib/meta.js';
+import { asPage, directMessages, facebookComments, instagramComments, moderateMetaComment, sendMetaReply, type CommentAction, type InboxItem } from '../lib/meta-inbox.js';
+import { accountFor, accountPlatform, assertAllowed, linkedinAs, metaPageOf, recordAction, reportFailure, syncAccounts } from '../lib/social-accounts.js';
 import { errorMessage, truncate } from '../lib/util.js';
 
 /**
@@ -34,50 +35,62 @@ async function note(brandId: string, type: string, message: string, level: 'info
 }
 
 /** A comment or message from any network (LinkedIn included). */
-type Item = Omit<InboxItem, 'platform'> & { platform: InboxItem['platform'] | 'linkedin' };
+type Item = Omit<InboxItem, 'platform'> & { platform: InboxItem['platform'] | 'linkedin'; accountId: string };
 
-/** Everything new on the connected networks. A network that fails is reported, the others still count. */
+/** Everything new on the brand's switched-on accounts. An account that fails is reported, the others still count. */
 async function collect(brandId: string): Promise<{ items: Item[]; problems: string[] }> {
   const items: Item[] = [];
   const problems: string[] = [];
-  const meta = await getMetaSettings(brandId);
-  if (meta.pageId && meta.accessTokenEnc) {
+  await syncAccounts(brandId);
+  const accounts = await prisma.socialAccount.findMany({ where: { brandId, enabled: true, available: true }, orderBy: { createdAt: 'asc' } });
+
+  for (const account of accounts.filter((a) => a.platform === 'facebook' || a.platform === 'instagram')) {
     let page;
     try {
-      page = await asPage(pageConnectionOf(meta));
+      page = await asPage(await metaPageOf(account));
     } catch (error) {
-      problems.push(`Facebook Page: ${errorMessage(error)}`);
+      problems.push(`${account.name}: ${errorMessage(error)}`);
+      continue;
     }
-    if (page) {
-      const reads: [string, () => Promise<InboxItem[]>][] = [
-        ['Facebook comments', () => facebookComments(page)],
-        ['Messenger', () => directMessages(page, 'facebook')],
-        ...(page.instagramUserId
-          ? ([
-              ['Instagram comments', () => instagramComments(page)],
-              ['Instagram Direct', () => directMessages(page, 'instagram')],
-            ] as [string, () => Promise<InboxItem[]>][])
-          : []),
-      ];
-      for (const [label, read] of reads) {
-        try {
-          items.push(...(await read()));
-        } catch (error) {
-          problems.push(`${label}: ${errorMessage(error)}`);
-        }
+    const reads: [string, () => Promise<InboxItem[]>][] =
+      account.platform === 'facebook'
+        ? [
+            ['comments', () => facebookComments(page)],
+            ['Messenger', () => directMessages(page, 'facebook')],
+          ]
+        : [
+            ['comments', () => instagramComments(page)],
+            ['Direct', () => directMessages(page, 'instagram')],
+          ];
+    for (const [label, read] of reads) {
+      try {
+        items.push(...(await read()).map((i) => ({ ...i, accountId: account.id })));
+      } catch (error) {
+        problems.push(`${account.name} ${label}: ${errorMessage(error)}`);
       }
     }
   }
 
-  const li = await getLinkedInSettings(brandId);
-  if (li.accessTokenEnc && li.organizationUrn) {
+  const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  for (const account of accounts.filter((a) => a.platform === 'linkedin_page')) {
     try {
-      const token = await accessToken(li);
-      const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-      const posts = await prisma.marketingPost.findMany({ where: { brandId, platform: 'linkedin_page', status: 'PUBLISHED', externalId: { not: null }, publishedAt: { gte: since } }, take: 15 });
+      const token = await accessToken(await linkedinAs(account));
+      const fallback = await accountFor(brandId, 'linkedin_page').catch(() => null);
+      // The page's own posts; posts made before accounts existed belong to the default page.
+      const posts = await prisma.marketingPost.findMany({
+        where: {
+          brandId,
+          platform: 'linkedin_page',
+          status: 'PUBLISHED',
+          externalId: { not: null },
+          publishedAt: { gte: since },
+          OR: [{ accountId: account.id }, ...(fallback?.id === account.id ? [{ accountId: null }] : [])],
+        },
+        take: 15,
+      });
       for (const post of posts) {
         for (const c of await postComments(token, post.externalId!)) {
-          if (c.actor === li.organizationUrn) continue;
+          if (c.actor === account.externalId) continue;
           items.push({
             platform: 'linkedin',
             kind: 'comment',
@@ -89,14 +102,21 @@ async function collect(brandId: string): Promise<{ items: Item[]; problems: stri
             authorId: c.actor,
             text: c.text,
             receivedAt: c.createdAt,
+            accountId: account.id,
           });
         }
       }
     } catch (error) {
-      problems.push(`LinkedIn page comments: ${errorMessage(error)}`);
+      problems.push(`${account.name} comments: ${errorMessage(error)}`);
     }
   }
   return { items, problems };
+}
+
+/** The account an inbox item came to (items from before accounts existed: the brand's default). */
+async function accountOf(item: SocialInteraction) {
+  const platform = item.platform === 'linkedin' ? 'linkedin_page' : accountPlatform(item.platform);
+  return accountFor(item.brandId, platform, item.accountId);
 }
 
 /** Draft replies for items still without one (newest first). */
@@ -144,6 +164,7 @@ export async function syncInbox(brandId: string): Promise<SyncResult> {
     await prisma.socialInteraction.create({
       data: {
         brandId,
+        accountId: item.accountId,
         platform: item.platform,
         kind: item.kind,
         externalId: item.externalId,
@@ -171,22 +192,25 @@ export async function sendReply(item: SocialInteraction, text: string): Promise<
   if (item.status === 'SENT') throw new MetaError('This one is already answered');
   const reply = text.trim();
   if (!reply) throw new MetaError('Write a reply first');
+  // The reply goes out from the account the comment or message came to, within its limits.
+  const account = await accountOf(item);
+  await assertAllowed(account);
   try {
     let externalId: string;
     if (item.platform === 'linkedin') {
-      const li = await getLinkedInSettings(item.brandId);
-      if (!li.organizationUrn) throw new LinkedInError('No LinkedIn company page is connected');
-      externalId = await replyToComment(await accessToken(li), li.organizationUrn, item.threadId, item.replyTo ?? item.externalId, reply);
+      externalId = await replyToComment(await accessToken(await linkedinAs(account)), account.externalId, item.threadId, item.replyTo ?? item.externalId, reply);
     } else {
-      const page = await asPage(pageConnectionOf(await getMetaSettings(item.brandId)));
+      const page = await asPage(await metaPageOf(account));
       externalId = await sendMetaReply(page, item, reply);
     }
+    await recordAction(account);
     const saved = await prisma.socialInteraction.update({ where: { id: item.id }, data: { status: 'SENT', replyText: reply, replyExternalId: externalId || null, sentAt: new Date(), error: null } });
     await note(item.brandId, 'inbox_replied', `Replied to ${item.authorName} on ${item.platform}: “${truncate(reply, 70)}”`, 'success');
     return saved;
   } catch (error) {
     const message = errorMessage(error).slice(0, 1000);
-    await prisma.socialInteraction.update({ where: { id: item.id }, data: { status: 'FAILED', replyText: reply, error: message } });
+    await reportFailure(account, error);
+    await prisma.socialInteraction.update({ where: { id: item.id }, data: { status: 'FAILED', accountId: account.id, replyText: reply, error: message } });
     throw error;
   }
 }
@@ -202,14 +226,13 @@ export async function moderateComment(item: SocialInteraction, action: CommentAc
   if (item.removedAt) throw new MetaError('This comment is already deleted');
   if (item.platform === 'linkedin') {
     if (action === 'hide' || action === 'unhide') throw new LinkedInError('LinkedIn has no way to hide a comment: delete it instead');
-    const li = await getLinkedInSettings(item.brandId);
-    if (!li.organizationUrn) throw new LinkedInError('No LinkedIn company page is connected');
-    const token = await accessToken(li);
+    const account = await accountOf(item);
+    const token = await accessToken(await linkedinAs(account));
     const commentUrn = item.replyTo ?? item.externalId;
-    if (action === 'like') await likeComment(token, li.organizationUrn, commentUrn);
-    else await deleteComment(token, li.organizationUrn, item.threadId, commentUrn);
+    if (action === 'like') await likeComment(token, account.externalId, commentUrn);
+    else await deleteComment(token, account.externalId, item.threadId, commentUrn);
   } else {
-    const page = await asPage(pageConnectionOf(await getMetaSettings(item.brandId)));
+    const page = await asPage(await metaPageOf(await accountOf(item)));
     await moderateMetaComment(page, item, action);
   }
   const now = new Date();
@@ -231,11 +254,12 @@ export async function moderateComment(item: SocialInteraction, action: CommentAc
 
 /** Brands with something to read: a Meta Page token or a LinkedIn company page. */
 async function connectedBrands(): Promise<string[]> {
-  const [meta, li] = await Promise.all([
+  const [meta, li, accounts] = await Promise.all([
     prisma.metaAdsSettings.findMany({ where: { pageId: { not: null }, accessTokenEnc: { not: null } }, select: { id: true } }),
     prisma.linkedInSettings.findMany({ where: { accessTokenEnc: { not: null }, organizationUrn: { not: null } }, select: { id: true } }),
+    prisma.socialAccount.findMany({ where: { enabled: true, available: true }, select: { brandId: true }, distinct: ['brandId'] }),
   ]);
-  return [...new Set([...meta, ...li].map((r) => r.id))];
+  return [...new Set([...meta.map((r) => r.id), ...li.map((r) => r.id), ...accounts.map((r) => r.brandId)])];
 }
 
 /** Check every connected brand's inbox every INBOX_SYNC_MINUTES. */

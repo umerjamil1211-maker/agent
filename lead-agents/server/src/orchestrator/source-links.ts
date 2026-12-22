@@ -23,6 +23,8 @@ export interface LinkHunt {
   posts: Map<string, JudgedPost>;
   /** True once the run has enough leads; `answerByHand` = buyers found here to answer on their post (social runs count them). */
   goalMet?: (answerByHand: number) => boolean;
+  /** Web search is off for the brand: only the social links are searched, websites are not read. */
+  socialOnly?: boolean;
 }
 
 /**
@@ -31,7 +33,10 @@ export interface LinkHunt {
  * (kept as leads to answer on their post).
  */
 export async function huntSourceLinks(ctx: RunContext, hunt: LinkHunt): Promise<number> {
-  const links = ctx.brand.sourceLinks.map(classifySourceLink).filter((l): l is SourceLink => Boolean(l));
+  const links = ctx.brand.sourceLinks
+    .map(classifySourceLink)
+    .filter((l): l is SourceLink => Boolean(l))
+    .filter((l) => !hunt.socialOnly || l.kind === 'social');
   if (!links.length) return 0;
   let answerByHand = 0;
   const done = () => hunt.goalMet?.(answerByHand) ?? hunt.target.reached;

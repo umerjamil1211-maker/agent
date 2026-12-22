@@ -39,6 +39,8 @@ const brandCreate = z.object({
   countries: z.array(z.string().trim().length(2)).max(12).optional(),
   /** Social networks to find leads on (instagram, facebook, x, tiktok, linkedin, reddit). */
   socials: z.array(z.string().trim().max(20)).max(10).optional(),
+  /** Off: leads only from the social networks above, nothing from the open web (default on). */
+  webSearch: z.boolean().optional(),
   /** Sites to look for leads on first (a directory, a Facebook group ...); optional. */
   sourceLinks: z.array(z.string().trim().max(500)).max(MAX_SOURCE_LINKS).optional(),
   /** What every agent of this brand should follow (stored as the "All agents" instructions). */
@@ -57,6 +59,7 @@ const brandUpdate = z.object({
   services: z.array(z.string().trim().min(2).max(80)).max(12).optional(),
   countries: z.array(z.string().trim().length(2)).max(12).optional(),
   socials: z.array(z.string().trim().max(20)).max(10).optional(),
+  webSearch: z.boolean().optional(),
   sourceLinks: z.array(z.string().trim().max(500)).max(MAX_SOURCE_LINKS).optional(),
   senderName: z.string().trim().max(80).nullable().optional(),
   address: z.string().trim().max(200).nullable().optional(),
@@ -136,6 +139,7 @@ export async function workspaces() {
           logoUrl: b.logoUrl,
           countries: normalizeCountryCodes(b.countries).map((code) => ({ code, name: anyCountryName(code) ?? code })),
           socials: normalizeNetworks(b.socials),
+          webSearch: b.webSearch,
           sourceLinks: normalizeSourceLinks(b.sourceLinks),
           instructions: parseInstructions(b.instructions),
           channels: {
@@ -234,7 +238,7 @@ export async function brandRoutes(app: FastifyInstance) {
       const slug = await uniqueSlug(body.name, async (s) => (await prisma.brand.count({ where: { slug: s } })) > 0);
       const position = await prisma.brand.count({ where: { categoryId: category.id } });
       const brand = await prisma.brand.create({
-        data: { categoryId: category.id, name: body.name, slug, websiteUrl, color: body.color ?? category.color, position, senderName: `The ${body.name} team`, countries: normalizeCountryCodes(body.countries), socials: normalizeNetworks(body.socials), sourceLinks: normalizeSourceLinks(body.sourceLinks), instructions: mergeInstructions({}, body.instructions ?? {}) },
+        data: { categoryId: category.id, name: body.name, slug, websiteUrl, color: body.color ?? category.color, position, senderName: `The ${body.name} team`, countries: normalizeCountryCodes(body.countries), socials: normalizeNetworks(body.socials), webSearch: body.webSearch ?? true, sourceLinks: normalizeSourceLinks(body.sourceLinks), instructions: mergeInstructions({}, body.instructions ?? {}) },
       });
       await bus.event({ brandId: brand.id, agent: 'system', type: 'brand_created', level: 'success', message: `${brand.name} added to ${category.name}` });
       if (body.analyze) await startStrategy(brand.id, websiteUrl);
