@@ -142,10 +142,14 @@ export type Intent = 'lead' | 'question' | 'complaint' | 'praise' | 'spam' | 'ot
 
 export interface InboxItem {
   id: string;
-  platform: 'facebook' | 'instagram' | 'linkedin';
+  platform: 'facebook' | 'instagram' | 'linkedin' | 'email';
   /** The brand's account it came to; replies go out from it. */
   accountId?: string | null;
-  kind: 'comment' | 'message';
+  /** Email: the brand mailbox it came to. */
+  mailboxId?: string | null;
+  fromEmail?: string | null;
+  subject?: string | null;
+  kind: 'comment' | 'message' | 'email';
   authorName: string;
   text: string;
   context: string;
@@ -161,6 +165,13 @@ export interface InboxItem {
   likedAt?: string | null;
   hiddenAt?: string | null;
   removedAt?: string | null;
+}
+
+/** A brand mailbox whose inbox is read. */
+export interface InboxMailbox {
+  id: string;
+  label: string;
+  fromEmail: string;
 }
 
 export type CommentAction = 'like' | 'hide' | 'unhide' | 'delete';
@@ -248,7 +259,7 @@ export const marketing = {
   disconnectLinkedIn: (brandId: string) => api<LinkedInSettings>(`/api/social/linkedin?${q(brandId)}`, { method: 'DELETE' }),
 
   inbox: (brandId: string, status: 'open' | 'SENT' | 'IGNORED' | 'all' = 'open') =>
-    api<{ items: InboxItem[]; open: number; leads: number; syncMinutes: number }>(`/api/social/inbox?${q(brandId)}&status=${status}`),
+    api<{ items: InboxItem[]; open: number; leads: number; syncMinutes: number; mailboxes: InboxMailbox[] }>(`/api/social/inbox?${q(brandId)}&status=${status}`),
   syncInbox: (brandId: string) => post<SyncResult>(`/api/social/inbox/sync?${q(brandId)}`, {}),
   updateInboxItem: (brandId: string, id: string, body: { replyText?: string; status?: 'IGNORED' | 'DRAFTED' }) => patch<InboxItem>(`/api/social/inbox/${id}?${q(brandId)}`, body),
   commentAction: (brandId: string, id: string, action: CommentAction) => post<InboxItem>(`/api/social/inbox/${id}/action?${q(brandId)}`, { action }),

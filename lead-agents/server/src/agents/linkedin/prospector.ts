@@ -7,7 +7,7 @@ import { anyCountryName } from '../../lib/regions.js';
 import { searchLinkedInIndex, type SearchResult } from '../../lib/search.js';
 import { normalizeName, normalizeText, truncate } from '../../lib/util.js';
 import type { Prospect } from '../../orchestrator/types.js';
-import { brandBrief, type WebCandidate } from '../web-hunter.js';
+import { avoidNote, brandBrief, type WebCandidate } from '../web-hunter.js';
 
 /**
  * LinkedIn agent for service brands (engine "web": IT, visa, trade, marketing ...).
@@ -68,12 +68,12 @@ Rules:
 - Do not add a country or city: the team adds the markets itself.`;
 
 /** The model's LinkedIn search plan for one brand. Operator niches, when given, come first. */
-export async function planLinkedInSearches(brand: BrandInfo, hints: string[] = []): Promise<LinkedInSearchPlan[]> {
+export async function planLinkedInSearches(brand: BrandInfo, hints: string[] = [], avoid: string[] = []): Promise<LinkedInSearchPlan[]> {
   const parsed = await parseStructured(PlanSchema, 'linkedin_plan', [
     { role: 'system', content: `${PLAN_PROMPT}${instructionsBlock(brand, 'finder')}` },
     {
       role: 'user',
-      content: `${brandBrief(brand)}${hints.length ? `\n\nThe team wants these niches searched first: ${hints.join('; ')}` : ''}`,
+      content: `${brandBrief(brand)}${hints.length ? `\n\nThe team wants these niches searched first: ${hints.join('; ')}` : ''}${avoidNote(avoid, 'niches')}`,
     },
   ]);
   return cleanPlan(parsed.searches, hints);

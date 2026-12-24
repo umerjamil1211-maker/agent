@@ -1,5 +1,5 @@
 import { normalizeNetworks, type SocialNetwork } from './socials.js';
-import { normalizeSourceLinks } from './source-links.js';
+import { normalizeSourceLinks, wantsLinksOnly } from './source-links.js';
 import type { Brand, Category } from '@prisma/client';
 import { prisma } from './db.js';
 import { config } from '../config.js';
@@ -35,6 +35,8 @@ export interface BrandInfo {
   webSearch: boolean;
   /** Sites the team pointed the Lead scout at (a directory, a Facebook group ...); searched first in every web and social run. */
   sourceLinks: string[];
+  /** Leads only from the source links: no AI-planned searches (the switch, or instructions saying "only on this link"). */
+  linksOnly: boolean;
   /** What the team wrote for the agents' system prompts, the category's and the brand's own. */
   instructions: { category: Instructions; brand: Instructions };
   /** From the Source strategist's reading of the website, when it ran. */
@@ -107,6 +109,7 @@ function toInfo(brand: Brand & { category: Category }, profile: Record<string, u
     socials: normalizeNetworks(brand.socials),
     webSearch: brand.webSearch,
     sourceLinks: normalizeSourceLinks(brand.sourceLinks),
+    linksOnly: wantsLinksOnly(normalizeSourceLinks(brand.sourceLinks), brand.linksOnly, [parseInstructions(brand.category.instructions), parseInstructions(brand.instructions)]),
     instructions: { category: parseInstructions(brand.category.instructions), brand: parseInstructions(brand.instructions) },
     summary: typeof profile?.summary === 'string' ? profile.summary : brand.description,
     idealCustomers: list(profile?.idealCustomers),

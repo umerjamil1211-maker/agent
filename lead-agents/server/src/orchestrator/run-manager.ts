@@ -48,10 +48,21 @@ export interface StartParams {
   queries?: string[];
   /** Sub-agents for this run: parallel researchers and phone hunters. */
   researchers?: number;
+  /** Web and social runs: Lead scout sub-agents, each running one search at a time. */
+  scouts?: number;
   phoneHunters?: number;
   /** Lead databases to search; default: the applied Source strategy, else all. */
   sources?: string[];
+  /**
+   * Web brands: the sources to try after this one, in order (e.g. web, then LinkedIn, then social
+   * media). When a run ends short of its target, the next source starts with the leads still missing.
+   */
+  then?: ChainSource[];
 }
+
+export type ChainSource = 'web' | 'linkedin' | 'social';
+
+const CHAIN_LABEL: Record<ChainSource, string> = { web: 'web search', linkedin: 'LinkedIn', social: 'social media' };
 
 export class RunConflictError extends Error {}
 
@@ -61,6 +72,8 @@ interface LaunchOptions {
   continuesRunId?: string;
   /** Start paused: the interrupted run was paused, so nothing runs until the operator resumes. */
   startPaused?: boolean;
+  /** The source to run next when this run ends short of its target (web brands, several sources picked). */
+  chain?: StartParams;
 }
 
 /**
@@ -81,6 +94,7 @@ interface ActiveRun {
   run: Run;
   control: RunControl;
   ctx: RunContext;
+  chain?: StartParams;
 }
 
 function prospectFromLead(lead: Lead): Prospect {
@@ -153,6 +167,12 @@ function prospectFromLead(lead: Lead): Prospect {
   return p;
 }
 
+/** The sources still to run after this one, kept in the run's params so the UI can show them. */
+function chainParam(options: LaunchOptions): { then?: string[] } {
+  const c = options.chain;
+  return c?.source ? { then: [c.source, ...(c.then ?? [])] } : {};
+}
+
 class RunManager {
   /** One run per brand at a time; runs of different brands work in parallel. */
   private readonly active = new Map<string, ActiveRun>();
@@ -216,11 +236,17 @@ class RunManager {
     const strategy = await appliedStrategy(brand.id);
     const maxLeads = Math.max(1, Math.min(100, params.maxLeads ?? 20));
     const researchers = Math.max(1, Math.min(10, params.researchers ?? config.RESEARCH_CONCURRENCY));
+    const scouts = Math.max(1, Math.min(10, params.scouts ?? config.SCOUT_CONCURRENCY));
+    const phoneHunters = Math.max(1, Math.min(10, params.phoneHunters ?? (config.PHONE_CONCURRENCY || 3)));
 
     // Web search switched off for the brand: every run (by hand or autopilot) is a social media run on
     // the brand's own networks, reading only what the posts and pages print.
     const socialOnly = brand.engine === 'web' && !brand.webSearch;
     if (socialOnly && params.source !== 'social') params = { ...params, source: 'social', networks: [] };
+
+    // Several sources picked: this run is the first, the next starts when it ends short of the target.
+    const rest = brand.engine === 'web' ? [...new Set(params.then ?? [])].filter((s) => s !== params.source && !(socialOnly && s !== 'social')) : [];
+    if (rest.length && !options.chain) options = { ...options, chain: { ...params, source: rest[0], then: rest.slice(1) } };
 
     // A service brand's LinkedIn run: decision makers in its customers' niches, planned from its website.
     if (brand.engine === 'web' && params.source === 'linkedin') {
@@ -232,8 +258,9 @@ class RunManager {
         onlyCountries: brand.countries,
         maxLeads,
         researchers,
+        phoneHunters,
       };
-      const runParams = { kind: 'discovery', source: 'linkedin', ...normalized, ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
+      const runParams = { kind: 'discovery', source: 'linkedin', ...normalized, ...chainParam(options), ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
       return this.launch(brand, mode, runParams, linkedinWebHandlers(normalized), maxLeads, options);
     }
 
@@ -253,8 +280,10 @@ class RunManager {
         onlyCountries: brand.countries,
         maxLeads,
         researchers,
+        scouts,
+        phoneHunters,
       };
-      const runParams = { kind: 'discovery', source: 'social', ...normalized, ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
+      const runParams = { kind: 'discovery', source: 'social', ...normalized, ...chainParam(options), ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
       return this.launch(brand, mode, runParams, socialHandlers(normalized), maxLeads, options);
     }
 
@@ -271,8 +300,10 @@ class RunManager {
         onlyCountries: brand.countries,
         maxLeads,
         researchers,
+        scouts,
+        phoneHunters,
       };
-      const runParams = { kind: 'discovery', source: 'web', ...normalized, ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
+      const runParams = { kind: 'discovery', source: 'web', ...normalized, ...chainParam(options), ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}) };
       return this.launch(brand, mode, runParams, webHandlers(normalized), maxLeads, options);
     }
 
@@ -339,7 +370,7 @@ class RunManager {
       target: targetLeads
         ? new LeadTarget(targetLeads, (accepted) => {
             if (accepted !== targetLeads) return;
-            void ctx.emit('system', 'target_reached', `Target reached: ${accepted} qualified leads with a published email or phone. Agents finish their current step and stop.`, {
+            void ctx.emit('system', 'target_reached', `Target reached: ${accepted} leads (qualified or need contact). Agents finish their current step and stop.`, {
               level: 'success',
               data: { target: targetLeads, accepted },
             });
@@ -365,7 +396,7 @@ class RunManager {
         this.publishRunSoon(brand.id);
       },
     };
-    this.active.set(brand.id, { run, control, ctx });
+    this.active.set(brand.id, { run, control, ctx, chain: options.chain });
     resetAgents('waiting');
     // The LinkedIn agent only works in LinkedIn runs: in any other run it stays off.
     if (params.source !== 'linkedin') {
@@ -387,7 +418,7 @@ class RunManager {
         : params.source === 'social'
           ? `${brand.name}: social media lead hunt started on ${normalizeNetworks(params.networks as string[]).map((n) => NETWORK_LABEL[n]).join(', ')} · ${params.find === 'pages' ? 'business pages' : params.find === 'posts' ? 'posts asking for the service' : 'posts asking for the service, then business pages'}${(params.niches as string[]).length ? ` · your “${(params.niches as string[]).join('”, “')}” first` : ''} · target ${String(params.maxLeads)} leads with an email or phone`
           : params.source === 'web'
-          ? `${brand.name}: web lead hunt started · ${brand.sourceLinks.length ? `your ${brand.sourceLinks.length} link(s) first, then ` : ''}${queries.length} AI-planned searches · target ${String(params.maxLeads)} leads with an email or phone`
+          ? `${brand.name}: web lead hunt started · ${brand.linksOnly ? `only your ${brand.sourceLinks.length} link(s), no other searches (as the instructions say)` : `${brand.sourceLinks.length ? `your ${brand.sourceLinks.length} link(s) first, then ` : ''}${queries.length} AI-planned searches`} · target ${String(params.maxLeads)} leads with an email or phone`
           : params.source === 'linkedin' && Array.isArray(params.niches)
           ? `${brand.name}: LinkedIn run started · the LinkedIn agent plans buyer searches from the website${(params.niches as string[]).length ? ` and your niches “${(params.niches as string[]).join('”, “')}”` : ''} · target ${String(params.maxLeads)} leads with an email or phone`
           : params.source === 'linkedin'
@@ -443,8 +474,10 @@ class RunManager {
       await ctx.emit(
         'system',
         'target_short',
-        ctx.brand.engine === 'web'
-          ? `Ran out of new leads: ${ctx.target.accepted} of ${ctx.target.goal} found. Analyse the website again for more searches, or add your own on Lead sources.`
+        ctx.brand.linksOnly
+          ? `Your links gave ${ctx.target.accepted} of ${ctx.target.goal} leads: the scout read their pages round after round and ran new searches on them until they gave no new customers (or hit the page limit). The instructions say to search only these links: add more links, or take “only on this link” out of the instructions to let the AI search the web too.`
+          : ctx.brand.engine === 'web'
+          ? `Ran out of new leads: ${ctx.target.accepted} of ${ctx.target.goal} found, even after the AI planned new searches, and the last ones found no new business with an email or phone. Add your own searches or links on Lead sources, or more countries.`
           : `Ran out of new authors: ${ctx.target.accepted} of ${ctx.target.goal} leads found. Try more topics, more countries or a longer date range.`,
         { level: 'warn', data: { target: ctx.target.goal, accepted: ctx.target.accepted } },
       );
@@ -462,6 +495,22 @@ class RunManager {
     idleWorkers();
     for (const key of AGENT_KEYS) updateAgent(key, { active: null, queued: [] });
     bus.publish({ kind: 'run', payload: { ...serializeRun(run), brandId, active: false }, brandId });
+
+    // Several sources picked: the next one goes after the leads this one did not find.
+    const chain = active?.chain;
+    const missing = ctx.target ? ctx.target.goal - ctx.target.accepted : 0;
+    if (chain?.source && missing > 0 && status !== 'STOPPED' && !ctx.fatalError) {
+      const next = chain.source as ChainSource;
+      await ctx.emit('system', 'next_source', `${ctx.target!.accepted} of ${ctx.target!.goal} leads so far: now looking on ${CHAIN_LABEL[next]} for the ${missing} still missing`, {
+        level: 'info',
+        data: { next, missing, after: chain.then ?? [] },
+      });
+      try {
+        await this.start({ ...chain, maxLeads: missing });
+      } catch (err) {
+        await bus.event({ brandId, runId: ctx.runId, agent: 'system', type: 'next_source_failed', message: `Could not start ${CHAIN_LABEL[next]}: ${errorMessage(err)}`, level: 'error' });
+      }
+    }
   }
 
   private readonly publishTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -540,7 +589,7 @@ class RunManager {
         const count = (...statuses: string[]) => counts.filter((c) => statuses.includes(c.status)).reduce((n, c) => n + c._count._all, 0);
         const saved = (run.stats ?? {}) as Record<string, unknown>;
         const stats = { ...saved, qualified: count('QUALIFIED', 'CONTACTED'), needsContact: count('NEEDS_CONTACT'), rejected: count('REJECTED') };
-        qualifiedSoFar.set(run.id, stats.qualified);
+        qualifiedSoFar.set(run.id, stats.qualified + stats.needsContact);
         await prisma.run.update({
           where: { id: run.id },
           data: { status: 'STOPPED', error: null, endedAt: new Date(), stats: stats as Prisma.InputJsonValue },
@@ -591,6 +640,7 @@ class RunManager {
           networks: Array.isArray(params.networks) ? normalizeNetworks(params.networks as string[]) : undefined,
           find: params.find === 'posts' || params.find === 'pages' ? params.find : undefined,
           researchers: typeof params.researchers === 'number' ? params.researchers : undefined,
+          scouts: typeof params.scouts === 'number' ? params.scouts : undefined,
           phoneHunters: typeof params.phoneHunters === 'number' ? params.phoneHunters : undefined,
           sources: Array.isArray(params.sources) ? (params.sources as string[]) : undefined,
           queries: Array.isArray(params.queries) ? (params.queries as string[]) : undefined,

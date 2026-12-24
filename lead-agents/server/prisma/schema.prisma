@@ -99,6 +99,8 @@ model Brand {
   /// Links the team gave (a directory, a member list, a Facebook group ...): the Lead scout looks for
   /// leads on these sites first, following the brand's instructions. Social links are only searched, never fetched.
   sourceLinks String[] @default([])
+  /// On: leads come only from sourceLinks (no AI-planned web searches); a broken link is an error
+  linksOnly   Boolean  @default(false)
   /// Instructions for this brand's agents, after its category's: {all, strategist, finder, analyst, writer}
   instructions Json    @default("{}")
   /// Autopilot: start a lead hunt by itself on these weekdays (0 = Sunday) at this hour (server time)
@@ -323,9 +325,20 @@ model SmtpAccount {
   lastError     String?
   lastErrorAt   DateTime?
   lastUsedAt    DateTime?
+  /// Read this mailbox's inbox over IMAP (same login): new emails get a reply draft in Marketing → Inbox
+  readInbox     Boolean     @default(false)
+  /// Empty: the SMTP host with smtp. changed to imap. (smtp.gmail.com → imap.gmail.com)
+  imapHost      String?
+  imapPort      Int         @default(993)
+  /// The last message read (UID), so every check reads only what is new
+  imapLastUid   Int?
+  imapUidValidity String?
+  imapCheckedAt DateTime?
+  imapError     String?
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
   sends         EmailSend[]
+  emails        SocialInteraction[]
 
   @@index([position])
   @@index([brandId, position])
@@ -622,9 +635,14 @@ model SocialInteraction {
   /// The brand's page / account the comment or message came to (replies go out from it)
   accountId       String?
   account         SocialAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
-  /// facebook | instagram | linkedin
+  /// Email: the brand mailbox it came to (the reply goes out from it)
+  mailboxId       String?
+  mailbox         SmtpAccount? @relation(fields: [mailboxId], references: [id], onDelete: SetNull)
+  /// Email: its subject line
+  subject         String?
+  /// facebook | instagram | linkedin | email
   platform        String
-  /// comment | message
+  /// comment | message | email
   kind            String
   /// The comment's or message's id on the network
   externalId      String

@@ -222,7 +222,7 @@ export interface LinkedInJob {
 export type BrandEngine = 'papers' | 'web';
 
 export interface ServerState {
-  brand: { id: string; name: string; websiteUrl: string; engine: BrandEngine; categoryId: string; categoryName: string; socials?: SocialNetwork[]; webSearch?: boolean };
+  brand: { id: string; name: string; websiteUrl: string; engine: BrandEngine; categoryId: string; categoryName: string; socials?: SocialNetwork[]; webSearch?: boolean; sourceLinks?: string[]; linksOnly?: boolean; instructions?: string };
   agents: AgentState[];
   run: RunInfo | null;
   activeRuns?: RunInfo[];
@@ -296,6 +296,14 @@ export interface SmtpAccount {
   sentLast24h: number;
   remaining: number;
   state: 'ready' | 'limit' | 'paused' | 'disabled';
+  /** Its inbox is read over IMAP: new emails get a reply draft in Marketing → Inbox. */
+  readInbox: boolean;
+  imapHost: string | null;
+  /** The IMAP server actually used (the one set, or the SMTP host with smtp. → imap.). */
+  imapHostUsed: string;
+  imapPort: number;
+  imapCheckedAt: string | null;
+  imapError: string | null;
 }
 
 export interface SmtpList {
@@ -384,6 +392,10 @@ export interface BrandSummary {
   webSearch?: boolean;
   /** Sites the team pointed the Lead scout at (a directory, a Facebook group ...): searched first in every run. */
   sourceLinks?: string[];
+  /** On: leads only from sourceLinks, no other web search. */
+  linksOnly?: boolean;
+  /** In force for runs: the switch, or the instructions say "only on this link". */
+  linksOnlyActive?: boolean;
   /** Where its approved drafts can go out: its own mailboxes (or the .env one for MacWill), its WhatsApp number. */
   channels: { mailboxes: number; envMailbox: boolean; whatsapp: boolean };
   instructions: Instructions;

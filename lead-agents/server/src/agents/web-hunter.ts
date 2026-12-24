@@ -5,7 +5,7 @@ import type { BrandInfo } from '../lib/brands.js';
 import { extractContacts, type PageExtraction } from '../lib/extract.js';
 import { fetcher, isBlockedHost } from '../lib/fetcher.js';
 import { parseStructured } from '../lib/llm.js';
-import { anyCountryName } from '../lib/regions.js';
+import { anyCountryName, isoCountry } from '../lib/regions.js';
 import { searchWeb, type SearchResult } from '../lib/search.js';
 import { truncate } from '../lib/util.js';
 import type { EmailFinding, PhoneFinding, SourceRecord } from '../orchestrator/types.js';
@@ -34,6 +34,32 @@ export interface WebPage {
   phones: PageExtraction['phones'];
   /** Links to other sites: "anchor text -> url". */
   outbound: { text: string; href: string }[];
+  /** The listing's next page on the same site ("Next ›" link), when the page has one. */
+  next?: string;
+  /** Links to other pages of the same site (its subdomains too): "anchor text -> url", without #fragments. */
+  internal?: { text: string; href: string }[];
+}
+
+/** The site a host belongs to, for same-site checks: "getpublished.penguin.co.uk" and "penguin.co.uk" are one site. */
+function siteOf(host: string): string {
+  const parts = host.split('.');
+  const twoPart = /^(co|com|org|net|ac|gov|edu)\.[a-z]{2}$/i.test(parts.slice(-2).join('.'));
+  return parts.slice(twoPart ? -3 : -2).join('.');
+}
+
+const NEXT_TEXT = /^(next( page)?|next\s*[›»>→]|[›»>→]|older( posts| entries)?|more results)$/i;
+
+/** The same-site link a listing labels "Next", else undefined. */
+export function nextLink(links: readonly { text: string; href: string }[], pageUrl: string): string | undefined {
+  const own = hostname(pageUrl);
+  const current = pageUrl.replace(/#.*$/, '');
+  for (const link of links) {
+    const text = link.text.replace(/\s+/g, ' ').trim();
+    if (!NEXT_TEXT.test(text)) continue;
+    const href = link.href.replace(/#.*$/, '');
+    if (hostname(href) === own && href !== current) return href;
+  }
+  return undefined;
 }
 
 export interface WebCandidate {
@@ -75,6 +101,45 @@ export function readableResult(result: SearchResult, ownHost: string): boolean {
 export async function readWebPage(url: string): Promise<WebPage | null> {
   const page = await fetcher.page(url);
   if (!page.ok) return null;
+  return webPageFrom(page);
+}
+
+/** Sites whose pages are built by JavaScript: read with the browser from then on. Null = not known yet. */
+const rendersWithScript = new Map<string, boolean>();
+let browserMissing = false;
+
+/** A page that came back nearly empty or without its own links: probably built by JavaScript. */
+export function looksScriptBuilt(page: WebPage | null): boolean {
+  return !page || page.text.length < 1500 || (page.internal?.length ?? 0) < 10;
+}
+
+/**
+ * Reads a page the way the site needs: plain first; when the page comes back nearly empty or
+ * without its own links, again with the browser (JavaScript run). The site is remembered, so
+ * later pages of a JavaScript site go to the browser at once.
+ */
+export async function readSitePage(url: string): Promise<WebPage | null> {
+  const host = hostname(url);
+  const known = rendersWithScript.get(host);
+  const plain = known ? null : await readWebPage(url).catch(() => null);
+  if (browserMissing || (known === false) || (!known && !looksScriptBuilt(plain))) return plain;
+  let fetched: Awaited<ReturnType<typeof fetcher.rendered>> | null = null;
+  try {
+    fetched = await fetcher.rendered(url);
+  } catch {
+    fetched = null;
+  }
+  if (!fetched?.ok) {
+    if (fetched?.reason?.includes('Playwright')) browserMissing = true;
+    return plain ?? (known ? await readWebPage(url).catch(() => null) : null);
+  }
+  const rendered = webPageFrom(fetched);
+  const better = !plain || rendered.text.length + (rendered.internal?.length ?? 0) * 40 > (plain.text.length + (plain.internal?.length ?? 0) * 40) * 1.3;
+  if (known === undefined) rendersWithScript.set(host, better);
+  return better ? rendered : plain;
+}
+
+function webPageFrom(page: { body: string; finalUrl: string }): WebPage {
   const extraction = extractContacts(page.body, page.finalUrl);
   const own = hostname(page.finalUrl);
   const outbound: WebPage['outbound'] = [];
@@ -85,6 +150,18 @@ export async function readWebPage(url: string): Promise<WebPage | null> {
     seen.add(host);
     outbound.push({ text: link.text.replace(/\s+/g, ' ').trim().slice(0, 80), href: link.href });
   }
+  const site = siteOf(own);
+  const internal: NonNullable<WebPage['internal']> = [];
+  const seenInternal = new Set<string>([page.finalUrl.replace(/#.*$/, '')]);
+  for (const link of extraction.links) {
+    const host = hostname(link.href);
+    if (!host || siteOf(host) !== site || !/^https?:/i.test(link.href)) continue;
+    const href = link.href.replace(/#.*$/, '');
+    if (seenInternal.has(href)) continue;
+    seenInternal.add(href);
+    internal.push({ text: link.text.replace(/\s+/g, ' ').trim().slice(0, 80), href });
+    if (internal.length >= 500) break;
+  }
   return {
     url: page.finalUrl,
     title: extraction.title || page.finalUrl,
@@ -92,6 +169,8 @@ export async function readWebPage(url: string): Promise<WebPage | null> {
     emails: extraction.emails,
     phones: extraction.phones.filter((p) => !p.isFax),
     outbound: outbound.slice(0, 60),
+    next: nextLink(extraction.links, page.finalUrl),
+    internal,
   };
 }
 
@@ -123,7 +202,13 @@ export function brandBrief(brand: BrandInfo): string {
     .join('\n');
 }
 
-const EXTRACT_PROMPT = `You are a lead researcher. From ONE web page, list the organisations (or named people) on it that could become CUSTOMERS of the client described below.
+/** Tells a search planner what this run already searched, so a new plan reaches other buyers. */
+export function avoidNote(avoid: readonly string[], what: string): string {
+  if (!avoid.length) return '';
+  return `\n\nThese ${what} were already searched in this run and the team still needs more customers: ${avoid.slice(-40).join('; ')}. Give DIFFERENT ${what} that reach other buyers; never repeat or merely reword one of these.`;
+}
+
+const EXTRACT_PROMPT =`You are a lead researcher. From ONE web page, list the organisations (or named people) on it that could become CUSTOMERS of the client described below.
 
 Rules:
 - Only organisations or people actually named on the page. At most 8, the most likely buyers first.
@@ -145,14 +230,61 @@ export function finderPrompt(brand: BrandInfo): string {
 }
 
 /** Ask the model which organisations on a page could buy from the brand. Contacts are checked against the page. */
-export async function spotCandidates(page: WebPage, brand: BrandInfo): Promise<WebCandidate[]> {
+/** Added when the page is one the team picked as its lead list: it is the market, not a page to second-guess. */
+export const TEAM_LIST_NOTE = `
+
+THE TEAM PICKED THIS PAGE AS ITS LIST OF LEADS. Here these rules win over the fit rules above:
+- List every person or organisation on it that the team's instructions describe (for a store's book list: each book's author; two authors = two leads), up to 8, the newest first.
+- company: the PERSON's or organisation's name exactly as printed (the name after "by"). NEVER a book title, series name ("Zodiac Academy", "Assassin Series"), publisher imprint or character: skip an entry whose author is not named.
+- Do NOT judge whether they need the client's service or are too well known, too successful or already published: the team chose this list, it decides who to contact.
+- An email or phone does NOT have to be on this page: other agents look up each lead's contacts afterwards on the wider web. "Only on this link" means the LEADS come from this page, not their contacts.
+- Leave out only the site itself, its own sponsored ads and the client's competitors.
+- signal: what the page shows about them (e.g. "New Kindle book 'Title', 2026"); date: when it came out if the page says, else "".`;
+
+export async function spotCandidates(page: WebPage, brand: BrandInfo, opts: { parts?: number; teamList?: boolean } = {}): Promise<WebCandidate[]> {
   const links = page.outbound.map((l) => `- ${l.text || '(link)'} -> ${l.href}`).join('\n');
-  const parsed = await parseStructured(CandidateSchema, 'page_leads', [
+  // A long listing (a store's search results, a member list) is read in parts: its first 6000
+  // characters are often only menus, and the names come after them.
+  const parts = textParts(page.text, PART_CHARS, Math.max(1, opts.parts ?? 1));
+  const out: WebCandidate[] = [];
+  const seen = new Set<string>();
+  for (const [i, text] of parts.entries()) {
+    const parsed = await parseStructured(CandidateSchema, 'page_leads', [
       { role: 'system', content: finderPrompt(brand) },
-      { role: 'user', content: `Today is ${new Date().toISOString().slice(0, 10)}.
-Page: ${page.title}\nURL: ${page.url}\n\n${truncate(page.text, 6000)}${links ? `\n\nLinks to other sites on this page:\n${truncate(links, 2500)}` : ''}${instructionsReminder(brand, 'finder')}` },
-  ]);
-  return cleanCandidates(parsed.leads, page, brand);
+      {
+        role: 'user',
+        content: `Today is ${new Date().toISOString().slice(0, 10)}.
+Page: ${page.title}\nURL: ${page.url}${parts.length > 1 ? `\n(Part ${i + 1} of ${parts.length} of this page)` : ''}${opts.teamList ? TEAM_LIST_NOTE : ''}\n\n${text}${links && i === 0 ? `\n\nLinks to other sites on this page:\n${truncate(links, 2500)}` : ''}${instructionsReminder(brand, 'finder')}`,
+      },
+    ]);
+    for (const c of cleanCandidates(parsed.leads, page, brand)) {
+      const key = c.company.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(c);
+    }
+  }
+  return out;
+}
+
+const PART_CHARS = 6000;
+
+/** The page's text cut into at most `max` parts of about `size` characters, on line breaks. */
+export function textParts(text: string, size: number, max: number): string[] {
+  if (max <= 1 || text.length <= size) return [truncate(text, size)];
+  const parts: string[] = [];
+  let rest = text;
+  while (rest.length && parts.length < max) {
+    if (rest.length <= size) {
+      parts.push(rest);
+      break;
+    }
+    let cut = rest.lastIndexOf('\n', size);
+    if (cut < size * 0.6) cut = size;
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\s+/, '');
+  }
+  return parts.filter((p) => p.trim().length > 50);
 }
 
 /**
@@ -203,7 +335,7 @@ export function cleanCandidates(raw: z.infer<typeof CandidateSchema>['leads'], p
       person: decodeEntities(lead.person).trim() || undefined,
       role: decodeEntities(lead.role).trim() || undefined,
       website,
-      country: anyCountryName(lead.country) ? lead.country.trim().toUpperCase() : undefined,
+      country: isoCountry(lead.country),
       signal: truncate(decodeEntities(lead.signal).trim() || `Listed on ${page.title}`, 280),
       email: email && pageEmails.has(email) ? email : undefined,
       phone: digits.length >= 7 && page.phones.some((p) => p.raw.replace(/\D/g, '').endsWith(digits.slice(-7))) ? phone : undefined,

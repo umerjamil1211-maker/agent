@@ -23,20 +23,20 @@ import {
   type JudgedPost,
   type SocialPost,
 } from '../agents/social-posts.js';
-import { findPosterLinkedIn, looksLikePersonName, searchBusinessContact } from '../agents/social-followup.js';
+import { findPosterLinkedIn, looksLikePersonName } from '../agents/social-followup.js';
 import { config } from '../config.js';
 import { updateAgent } from '../events/agents.js';
-import { isGenericEmail, verifyMx } from '../lib/contact.js';
 import { linkedinEnabled } from '../lib/linkedin.js';
 import { anyCountryName } from '../lib/regions.js';
 import { DEFAULT_NETWORKS, NETWORK_LABEL, PAGE_NETWORKS, type SocialNetwork } from '../lib/socials.js';
-import { errorMessage, truncate } from '../lib/util.js';
+import { errorMessage, normalizeText, truncate } from '../lib/util.js';
 import { needsPhone, type PipelineHandlers } from './pipeline.js';
 import { LeadTarget } from './target.js';
 import { isFatalError, type Prospect, type RunContext } from './types.js';
 import { huntSourceLinks } from './source-links.js';
-import { businessPursuer } from './web.js';
+import { businessPursuer, MAX_EMPTY_BATCHES, MAX_SEARCH_BATCHES } from './web.js';
 import { WorkerPool } from './workers.js';
+import { huntBusinessContact } from './contact-hunt.js';
 
 /** Search rounds per business type, network and country (each round adds another signal word). */
 const MAX_ROUNDS = 3;
@@ -59,6 +59,10 @@ export interface SocialParams {
   onlyCountries?: string[];
   maxLeads: number;
   researchers?: number;
+  /** Lead scout sub-agents for this run (default SCOUT_CONCURRENCY). */
+  scouts?: number;
+  /** Phone & email hunter sub-agents (default PHONE_CONCURRENCY). */
+  phoneHunters?: number;
   /** Web search is off for the brand: leads and contacts come only from what the posts and pages print. */
   socialOnly?: boolean;
 }
@@ -78,18 +82,18 @@ export function socialHandlers(params: SocialParams): PipelineHandlers {
   return {
     // After the researcher every social lead goes to the follow-up stage: the LinkedIn agent looks
     // the poster up, the Phone hunter searches for a phone the business's own site did not print.
-    phoneWorkers: 2,
+    phoneWorkers: Math.max(1, Math.min(10, params.phoneHunters ?? (config.PHONE_CONCURRENCY || 3))),
     followUpAll: true,
     async findPhone(p, ctx, worker) {
       // Social only: the LinkedIn look-up runs when the brand picked LinkedIn; no open-web phone search.
       if (!params.socialOnly || params.networks.includes('linkedin')) await linkedin(p, ctx);
-      if (needsPhone(p) && !params.socialOnly) await huntSocialContact(p, ctx, worker);
+      if ((needsPhone(p) || !p.email) && !params.socialOnly) await huntSocialContact(p, ctx, worker);
     },
     async research(ctx, handOff) {
       const target = ctx.target ?? new LeadTarget(params.maxLeads);
       const researchers = new WorkerPool('researcher', Math.max(1, Math.min(10, params.researchers ?? config.RESEARCH_CONCURRENCY)));
       // Scout sub-agents: each runs one search on one network, so the dashboard shows every one at work.
-      const scouts = new WorkerPool('scout', Math.max(2, config.SCOUT_CONCURRENCY));
+      const scouts = new WorkerPool('scout', Math.max(1, Math.min(10, params.scouts ?? config.SCOUT_CONCURRENCY)));
       const accounts = new Map<string, JudgedAccount>();
       const posts = new Map<string, JudgedPost>();
       const pursuer = businessPursuer(
@@ -110,7 +114,7 @@ export function socialHandlers(params: SocialParams): PipelineHandlers {
       const networks = params.networks.length ? params.networks : DEFAULT_NETWORKS;
       const find = params.find ?? 'both';
       const on = list(networks);
-      updateAgent('phone', { status: 'waiting', currentTask: 'Waiting for leads: searches the phone of each business named' });
+      updateAgent('phone', { status: 'waiting', currentTask: 'Waiting for leads: searches the phone and email of each business named' });
       updateAgent('linkedin', {
         status: linkedinEnabled() ? 'waiting' : 'idle',
         currentTask: linkedinEnabled() ? 'Waiting for leads: finds the public LinkedIn profile of each person who posted' : 'Off: web search is not configured',
@@ -123,17 +127,55 @@ export function socialHandlers(params: SocialParams): PipelineHandlers {
       }
 
       let answerByHand = 0;
+      const short = () => !target.reached && target.accepted + answerByHand < target.goal;
       // The links the team gave come first, then the networks the brand picked.
+      const linksOnly = ctx.brand.linksOnly;
       if (ctx.brand.sourceLinks.length) {
-        answerByHand += await huntSourceLinks(ctx, { scouts, target, pursue: pursuer.pursue, posts, goalMet: (found) => target.reached || target.accepted + found >= target.goal, socialOnly: params.socialOnly });
+        const fromLinks = await huntSourceLinks(ctx, {
+          scouts,
+          target,
+          pursue: pursuer.pursue,
+          posts,
+          goalMet: (found) => target.reached || target.accepted + found >= target.goal,
+          socialOnly: params.socialOnly,
+          only: linksOnly,
+        });
+        answerByHand += fromLinks.answerByHand;
+        if (linksOnly && !fromLinks.usable) {
+          throw new Error(`None of ${ctx.brand.name}'s links could be used (${fromLinks.broken.join('; ')}). The instructions say to search only these links, so nothing else was searched: fix the links under Edit brand.`);
+        }
       }
-      if (find !== 'pages' && !target.reached && target.accepted + answerByHand < target.goal) {
-        answerByHand += await huntPosts(ctx, scouts, target, networks, countries, params.niches, posts, pursuer.pursue, params.onlyCountries ?? []);
+      if (linksOnly) {
+        await ctx.emit('scout', 'links_only', `Only your links are searched, as ${ctx.brand.name}'s instructions say: no other searches on the networks`, { level: 'info' });
       }
       const pageNetworks = networks.filter((n) => PAGE_NETWORKS.includes(n));
-      if (find !== 'posts' && !target.reached && target.accepted + answerByHand < target.goal) {
-        if (pageNetworks.length) await huntPages(ctx, scouts, target, pageNetworks, countries, params.niches, accounts, pursuer.pursue);
-        else if (find === 'pages') await ctx.emit('scout', 'no_results', `${on} has no business pages to search: pick Instagram, Facebook, X or TikTok`, { level: 'warn' });
+      if (find === 'pages' && !pageNetworks.length) {
+        await ctx.emit('scout', 'no_results', `${on} has no business pages to search: pick Instagram, Facebook, X or TikTok`, { level: 'warn' });
+      }
+      // The run keeps going until the target is met: when the searches run dry, the AI plans new topics and business types.
+      const usedTopics: string[] = [];
+      const usedNiches: string[] = [];
+      let emptyBatches = 0;
+      for (let batchNo = 1; short() && !linksOnly; batchNo++) {
+        const before = pursuer.handed() + answerByHand;
+        if (find !== 'pages' && short()) {
+          answerByHand += await huntPosts(ctx, scouts, target, networks, countries, params.niches, posts, pursuer.pursue, params.onlyCountries ?? [], usedTopics, answerByHand);
+        }
+        if (find !== 'posts' && pageNetworks.length && short()) {
+          await huntPages(ctx, scouts, target, pageNetworks, countries, params.niches, accounts, pursuer.pursue, usedNiches);
+        }
+        updateAgent('scout', { status: 'waiting', currentTask: `Waiting for the team to finish checking the leads found · ${target.accepted}/${target.goal}`, active: null, queued: [] });
+        await researchers.drain();
+        await target.settled(ctx.control);
+        if (!short() || ctx.control.stopped) break;
+        emptyBatches = pursuer.handed() + answerByHand > before ? 0 : emptyBatches + 1;
+        if (emptyBatches >= MAX_EMPTY_BATCHES || batchNo >= MAX_SEARCH_BATCHES) break;
+        await ctx.emit(
+          'scout',
+          'more_searches',
+          `${target.accepted} of ${target.goal} leads so far: the searches ran dry, so the AI is planning new ${find === 'pages' ? 'business types' : find === 'posts' ? 'buyer topics' : 'buyer topics and business types'} to reach the target`,
+          { data: { accepted: target.accepted, target: target.goal, batch: batchNo + 1 } },
+        );
       }
 
       updateAgent('scout', { status: 'waiting', currentTask: 'Done for this run', active: null, queued: [] });
@@ -165,20 +207,28 @@ async function huntPosts(
   judged: Map<string, JudgedPost>,
   pursue: Pursue,
   onlyCountries: readonly string[],
+  /** Topics earlier batches of this run searched: a new batch asks the AI for others. Filled in here. */
+  used: string[] = [],
+  /** Buyers to answer on their post that earlier batches found: they count toward the target too. */
+  carried = 0,
 ): Promise<number> {
   const on = list(networks);
-  updateAgent('scout', { status: 'running', currentTask: `Listing what buyers of ${ctx.brand.name} ask for`, active: null });
+  const again = used.length > 0;
+  updateAgent('scout', { status: 'running', currentTask: `Listing ${again ? 'more things' : 'what'} buyers of ${ctx.brand.name} ask for`, active: null });
   let plans: IntentPlan[];
   try {
-    plans = await planIntentSearches(ctx.brand, hints);
+    plans = await planIntentSearches(ctx.brand, again ? [] : hints, used);
   } catch (error) {
     if (isFatalError(error)) throw error;
     ctx.stats.errors += 1;
     await ctx.emit('scout', 'plan_failed', `Could not plan the buyer-post searches: ${errorMessage(error)}`, { level: 'error' });
-    plans = hints.map((topic) => ({ topic, service: 'Chosen by the team' }));
+    plans = again ? [] : hints.map((topic) => ({ topic, service: 'Chosen by the team' }));
   }
+  const done = new Set(used.map((t) => normalizeText(t)));
+  plans = plans.filter((p) => !done.has(normalizeText(p.topic)));
+  used.push(...plans.map((p) => p.topic));
   if (!plans.length) {
-    await ctx.emit('scout', 'no_results', 'Nothing to search for buyer posts: type a few things buyers ask for (like “website, logo designer”) in Run settings', { level: 'warn' });
+    if (!again) await ctx.emit('scout', 'no_results', 'Nothing to search for buyer posts: type a few things buyers ask for (like “website, logo designer”) in Run settings', { level: 'warn' });
     return 0;
   }
   await ctx.emit('scout', 'plan_ready', `Buyer posts on ${on}: people asking for “${plans.slice(0, 6).map((p) => p.topic).join('”, “')}”${plans.length > 6 ? ` and ${plans.length - 6} more` : ''}`, {
@@ -191,7 +241,7 @@ async function huntPosts(
   let answerByHand = 0;
   let unplaced = 0;
   // Buyers to answer on their post count toward the run's target too, so the hunt does not search on forever.
-  const goalMet = () => target.reached || target.accepted + answerByHand >= target.goal;
+  const goalMet = () => target.reached || target.accepted + carried + answerByHand >= target.goal;
 
   /** One search on one network, run by one scout sub-agent: search, drop adverts, judge, hand buyers on. */
   const runSearch = async (plan: IntentPlan, network: SocialNetwork, country: string | undefined, round: number, worker: string): Promise<number> => {
@@ -286,8 +336,8 @@ async function huntPosts(
     updateAgent('scout', { queued: [] });
     if (fresh === 0) break;
   }
-  if (!target.reached && target.accepted + answerByHand >= target.goal) {
-    await ctx.emit('scout', 'target_reached', `${target.accepted + answerByHand} buyer leads found (${answerByHand} to answer on their post): the target of ${target.goal} is reached`, { level: 'success' });
+  if (!target.reached && target.accepted + carried + answerByHand >= target.goal) {
+    await ctx.emit('scout', 'target_reached', `${target.accepted + carried + answerByHand} buyer leads found (${carried + answerByHand} to answer on their post): the target of ${target.goal} is reached`, { level: 'success' });
   }
   if (unplaced) {
     await ctx.emit('scout', 'posts_unplaced', `${unplaced} buyer post(s) left out because they do not say they are in ${ctx.brand.name}'s countries`);
@@ -305,19 +355,26 @@ async function huntPages(
   hints: string[],
   judged: Map<string, JudgedAccount>,
   pursue: Pursue,
+  /** Business types earlier batches of this run searched: a new batch asks the AI for others. Filled in here. */
+  used: string[] = [],
 ): Promise<void> {
   const on = list(networks);
-  updateAgent('scout', { status: 'running', currentTask: `Planning ${on} page searches for ${ctx.brand.name}`, active: null });
+  const again = used.length > 0;
+  updateAgent('scout', { status: 'running', currentTask: `Planning ${again ? 'more ' : ''}${on} page searches for ${ctx.brand.name}`, active: null });
   let plans: SocialPlan[];
   try {
-    plans = await planSocialSearches(ctx.brand, hints);
+    plans = await planSocialSearches(ctx.brand, again ? [] : hints, used);
   } catch (error) {
     if (isFatalError(error)) throw error;
     ctx.stats.errors += 1;
     await ctx.emit('scout', 'plan_failed', `Could not plan ${on} searches: ${errorMessage(error)}`, { level: 'error' });
-    plans = hints.map((niche) => ({ niche, signals: ['now open', 'opening soon'], why: 'Business type chosen by the team' }));
+    plans = again ? [] : hints.map((niche) => ({ niche, signals: ['now open', 'opening soon'], why: 'Business type chosen by the team' }));
   }
+  const done = new Set(used.map((n) => normalizeText(n)));
+  plans = plans.filter((p) => !done.has(normalizeText(p.niche)));
+  used.push(...plans.map((p) => p.niche));
   if (!plans.length) {
+    if (again) return;
     await ctx.emit('scout', 'no_results', `No ${on} searches could be planned: type a few business types in Run settings or analyse the website on Lead sources`, { level: 'warn' });
     return;
   }
@@ -461,22 +518,6 @@ async function huntSocialContact(p: Prospect, ctx: RunContext, worker: string): 
     await ctx.emit('phone', 'phone_skipped', `${p.author.name}: a person's post with no business named, nothing to search · reply on the post`, { data: { author: p.author.name, ...w } });
     return;
   }
-  await ctx.emit('phone', 'phone_search', `Searching the phone of ${company}`, { data: { company, ...w } });
-  const found = await searchBusinessContact(company, p.author.country ?? undefined);
-  if (!found) {
-    await ctx.emit('phone', 'phone_not_found', `${company}: no phone printed next to its name in search results`, { data: { company, ...w } });
-    return;
-  }
-  p.sources.push({ url: found.sourceUrl, type: 'SEARCH', title: `Search: ${found.query} · ${truncate(found.sourceTitle, 80)}` });
-  if (found.phone && needsPhone(p)) {
-    p.phone = { value: found.phone, raw: found.phone, sourceUrl: found.sourceUrl, sourceType: 'WEB_PAGE', isGeneric: false };
-    p.phones = [p.phone, ...(p.phones ?? []).filter((ph) => ph.value !== found.phone)].slice(0, 3);
-    await ctx.emit('phone', 'phone_found', `${company}: phone ${found.phone}`, { level: 'success', data: { phone: found.phone, sourceUrl: found.sourceUrl, ...w } });
-  }
-  if (found.email && !p.email) {
-    const verified = await verifyMx(found.email).catch(() => false);
-    p.email = { value: found.email, raw: found.email, method: 'text', sourceUrl: found.sourceUrl, sourceType: 'WEB_PAGE', isGeneric: isGenericEmail(found.email), verified, domainMismatch: false };
-    p.emails = [p.email];
-    await ctx.emit('phone', 'email_found', `${company}: email ${found.email}`, { level: 'success', data: { email: found.email, sourceUrl: found.sourceUrl, ...w } });
-  }
+  // The full Phone & email hunter: several searches at once, then the listing pages that name the business.
+  await huntBusinessContact(p, ctx, worker);
 }

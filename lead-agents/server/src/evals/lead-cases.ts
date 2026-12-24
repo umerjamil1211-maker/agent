@@ -42,6 +42,7 @@ function brand(b: Pick<BrandInfo, 'id' | 'name' | 'websiteUrl' | 'services' | 's
     socials: [],
     webSearch: true,
     sourceLinks: [],
+    linksOnly: false,
     instructions: { category: {}, brand: {} },
   };
 }

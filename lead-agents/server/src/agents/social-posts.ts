@@ -8,7 +8,7 @@ import { NETWORK_DOMAIN, NETWORK_LABEL, type SocialNetwork } from '../lib/social
 import { normalizeText, truncate } from '../lib/util.js';
 import type { Prospect } from '../orchestrator/types.js';
 import { contactsFromSnippet, sourceType } from './social.js';
-import { brandBrief, type WebCandidate } from './web-hunter.js';
+import { avoidNote, brandBrief, type WebCandidate } from './web-hunter.js';
 
 /**
  * Buying-posts agent: finds public posts where someone asks for what the brand sells ("need a
@@ -202,12 +202,12 @@ Rules:
 - service: the client's service the topic asks for, as named below.`;
 
 /** What buyers of the brand's services ask for in posts. Operator topics, when given, come first. */
-export async function planIntentSearches(brand: BrandInfo, hints: string[] = []): Promise<IntentPlan[]> {
+export async function planIntentSearches(brand: BrandInfo, hints: string[] = [], avoid: string[] = []): Promise<IntentPlan[]> {
   const parsed = await parseStructured(PlanSchema, 'intent_plan', [
     { role: 'system', content: `${PLAN_PROMPT}${instructionsBlock(brand, 'finder')}` },
     {
       role: 'user',
-      content: `${brandBrief(brand)}\n\nServices: ${brand.services.map((s) => s.name).join('; ')}${hints.length ? `\n\nThe team wants these searched first: ${hints.join('; ')}` : ''}`,
+      content: `${brandBrief(brand)}\n\nServices: ${brand.services.map((s) => s.name).join('; ')}${hints.length ? `\n\nThe team wants these searched first: ${hints.join('; ')}` : ''}${avoidNote(avoid, 'topics')}`,
     },
   ]);
   return cleanIntentPlan(parsed.topics, hints);

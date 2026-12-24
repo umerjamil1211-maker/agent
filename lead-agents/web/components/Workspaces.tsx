@@ -67,14 +67,45 @@ function host(url: string) {
 const MAX_LINKS = 10;
 
 /** The links typed in the box: one per line (or separated by spaces / commas). */
+const LINK_RE = /^(https?:\/\/)?[^\s/]+\.[^\s]+/i;
+
 function linksOf(text: string): string[] {
-  return [...new Set(text.split(/[\s,]+/).map((t) => t.trim()).filter((t) => /^(https?:\/\/)?[^\s/]+\.[^\s]+/i.test(t)))];
+  return [...new Set(text.split(/[\s,]+/).map((t) => t.trim()).filter((t) => LINK_RE.test(t)))];
 }
 
+/** Words typed in the links box that are not links ("amazon kindle", "htps//x"): shown as an error, never dropped silently. */
+function notLinksOf(text: string): string[] {
+  return [...new Set(text.split(/[\s,]+/).map((t) => t.trim().replace(/^["“”']+|["“”']+$/g, '')).filter((t) => t && !LINK_RE.test(t)))];
+}
+
+/** Same reading as the server's: instructions saying to take leads only from the links. */
+const ONLY_LINKS = [
+  /\b(only|just|solely|exclusively|sirf|srif)\b[^.\n]{0,40}\b(links?|urls?|sites?|websites?|pages?)\b/i,
+  /\b(links?|urls?|sites?|websites?|pages?)\b[^.\n]{0,12}\b(only|sirf|srif)\b/i,
+  /\bnowhere else\b|\b(not?|never|don'?t)\b[^.\n]{0,30}\b(anywhere|other)\b[^.\n]{0,12}\b(else|sites?|websites?|search(es)?|sources?)\b/i,
+];
+const instructionsSayLinksOnly = (text: string) => ONLY_LINKS.some((re) => re.test(text));
+
 /** Optional: sites where the agents look for this brand's leads first, the way its instructions say. */
-function SourceLinksField({ id, value, onChange }: { id: string; value: string; onChange: (text: string) => void }) {
+function SourceLinksField({
+  id,
+  value,
+  onChange,
+  only,
+  onOnly,
+  instructions,
+}: {
+  id: string;
+  value: string;
+  onChange: (text: string) => void;
+  only: boolean;
+  onOnly: (on: boolean) => void;
+  instructions: string;
+}) {
   const links = linksOf(value);
   const tooMany = links.length > MAX_LINKS;
+  const bad = notLinksOf(value);
+  const byInstructions = !only && links.length > 0 && instructionsSayLinksOnly(instructions);
   return (
     <div className="space-y-1.5">
       <Label htmlFor={id}>
@@ -93,6 +124,24 @@ function SourceLinksField({ id, value, onChange }: { id: string; value: string; 
           ? `${links.length} links: only the first ${MAX_LINKS} are kept.`
           : 'Every run looks on these sites first, as the instructions say: a directory or member list is read page by page; a Facebook group, subreddit, hashtag or LinkedIn page is searched through Google (never logged into).'}
       </p>
+      {bad.length > 0 && (
+        <p className="text-xs font-medium text-destructive">
+          Not a link: {bad.slice(0, 4).map((b) => `“${b.length > 40 ? `${b.slice(0, 40)}…` : b}”`).join(', ')}. Paste the full address (https://…), one per line.
+        </p>
+      )}
+      {links.length > 0 && (
+        <div className="flex items-start justify-between gap-4 rounded-lg border px-3.5 py-3">
+          <div className="min-w-0 space-y-1">
+            <Label htmlFor={`${id}-only`}>Only search these links</Label>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {only || byInstructions
+                ? `On${byInstructions ? ' (your instructions say “only on this link”)' : ''}: leads come only from these links, read page after page. No other web search runs. A broken or wrong link stops the run with an error.`
+                : 'Off: the links are read first, then the AI searches the web too.'}
+            </p>
+          </div>
+          <Switch id={`${id}-only`} checked={only || byInstructions} disabled={byInstructions} onCheckedChange={onOnly} className="mt-0.5 shrink-0" />
+        </div>
+      )}
     </div>
   );
 }
@@ -168,10 +217,12 @@ export function AddBrandDialog({
   const [webSearch, setWebSearch] = useState(true);
   const [instructions, setInstructions] = useState('');
   const [links, setLinks] = useState('');
+  const [linksOnly, setLinksOnly] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    setLinksOnly(false);
     setSocials(['instagram', 'facebook']);
     setWebSearch(true);
     setInstructions('');
@@ -196,6 +247,11 @@ export function AddBrandDialog({
   })();
 
   const save = async () => {
+    const bad = notLinksOf(links);
+    if (bad.length) {
+      toast.error(`Not a valid link: ${bad.join(', ')}. Paste the full address, e.g. https://www.example.com/page`);
+      return;
+    }
     setBusy(true);
     try {
       const brand = await call<{ id: string; name: string }>('/api/brands', 'POST', {
@@ -206,6 +262,7 @@ export function AddBrandDialog({
         socials,
         webSearch,
         sourceLinks: linksOf(links).slice(0, MAX_LINKS),
+        linksOnly,
         ...(instructions.trim() ? { instructions: { all: instructions.trim() } } : {}),
       });
       toast.success(`${brand.name} added: the AI is reading its website to plan the lead sources`);
@@ -274,7 +331,7 @@ export function AddBrandDialog({
                 : 'None picked: social media runs use Instagram and Facebook.'}
             </p>
           </div>
-          <SourceLinksField id="add-links" value={links} onChange={setLinks} />
+          <SourceLinksField id="add-links" value={links} onChange={setLinks} only={linksOnly} onOnly={setLinksOnly} instructions={instructions} />
           <BrandInstructionsField id="add-instructions" value={instructions} onChange={setInstructions} />
         </form>
         <DialogFooter>
@@ -437,12 +494,14 @@ function EditBrandDialog({
   const [socials, setSocials] = useState<SocialNetwork[]>([]);
   const [webSearch, setWebSearch] = useState(true);
   const [links, setLinks] = useState('');
+  const [linksOnly, setLinksOnly] = useState(false);
   const [instructions, setInstructions] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open || !brand) return;
     setLinks((brand.sourceLinks ?? []).join('\n'));
+    setLinksOnly(brand.linksOnly ?? false);
     setInstructions(brand.instructions?.all ?? '');
     setCountries((brand.countries ?? []).map((c) => c.code));
     setSocials(brand.socials ?? []);
@@ -471,6 +530,11 @@ function EditBrandDialog({
   };
 
   const save = async () => {
+    const bad = notLinksOf(links);
+    if (bad.length) {
+      toast.error(`Not a valid link: ${bad.join(', ')}. Paste the full address, e.g. https://www.example.com/page`);
+      return;
+    }
     setBusy(true);
     try {
       const saved = await call<{ replanning?: boolean }>(`/api/brands/${brand.id}`, 'PATCH', {
@@ -483,6 +547,7 @@ function EditBrandDialog({
         socials,
         webSearch,
         sourceLinks: linksOf(links).slice(0, MAX_LINKS),
+        linksOnly,
         instructions: { all: instructions.trim() },
       });
       toast.success(saved?.replanning ? `${form.name} saved. The Source strategist is planning new searches with the new instructions.` : `${form.name} saved`);
@@ -556,7 +621,7 @@ function EditBrandDialog({
                     : 'None picked: social media runs use Instagram and Facebook.'}
                 </p>
               </div>
-              <SourceLinksField id="eb-links" value={links} onChange={setLinks} />
+              <SourceLinksField id="eb-links" value={links} onChange={setLinks} only={linksOnly} onOnly={setLinksOnly} instructions={instructions} />
             </>
           )}
           <BrandInstructionsField id="eb-instructions" value={instructions} onChange={setInstructions} />

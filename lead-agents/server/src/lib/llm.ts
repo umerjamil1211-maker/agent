@@ -145,14 +145,14 @@ export function llm(): { client: OpenAI; model: string } {
   if ((!config.OPENAI_API_KEY && !config.OPENAI_BASE_URL) || !config.OPENAI_MODEL) {
     throw new Error('OPENAI_MODEL and OPENAI_API_KEY (or OPENAI_BASE_URL for a local model) must be set for live runs');
   }
-  const timeout = isLocalLlm() ? 120_000 : 90_000;
+  const timeout = (config.LLM_TIMEOUT_SECONDS ?? (isLocalLlm() ? 120 : 90)) * 1000;
   client ??= new OpenAI({
     // The OpenAI key goes to OpenAI only: a local / tunnelled server gets its own key (or none).
     apiKey: isLocalLlm() ? (config.LOCAL_LLM_API_KEY ?? 'local') : config.OPENAI_API_KEY,
     baseURL: config.OPENAI_BASE_URL,
     // ngrok's free tunnel shows a browser warning page unless this header is sent.
     defaultHeaders: isLocalLlm() ? { 'ngrok-skip-browser-warning': '1' } : undefined,
-    // A local model through a tunnel: a stuck call is cut after 2 minutes and retried once, not left hanging.
+    // A local model through a tunnel: a stuck call is cut after LLM_TIMEOUT_SECONDS (2 minutes) and retried once, not left hanging.
     // The gate enforces that limit from the moment a call leaves the queue; the client's own timeout
     // only guards against a call that waits in line for half an hour.
     maxRetries: isLocalLlm() ? 1 : 2,

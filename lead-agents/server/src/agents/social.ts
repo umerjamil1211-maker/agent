@@ -8,7 +8,7 @@ import { searchWeb, type SearchResult } from '../lib/search.js';
 import { NETWORK_DOMAIN, NETWORK_LABEL, type SocialNetwork } from '../lib/socials.js';
 import { normalizeText, truncate } from '../lib/util.js';
 import type { Prospect } from '../orchestrator/types.js';
-import { brandBrief, type WebCandidate } from './web-hunter.js';
+import { avoidNote, brandBrief, type WebCandidate } from './web-hunter.js';
 
 /**
  * Social media agent for service brands: finds businesses through their public Instagram, Facebook,
@@ -191,10 +191,10 @@ Rules:
 - Do not add a country or city: the team adds the markets itself.`;
 
 /** The model's social search plan for one brand. Operator niches, when given, come first. */
-export async function planSocialSearches(brand: BrandInfo, hints: string[] = []): Promise<SocialPlan[]> {
+export async function planSocialSearches(brand: BrandInfo, hints: string[] = [], avoid: string[] = []): Promise<SocialPlan[]> {
   const parsed = await parseStructured(PlanSchema, 'social_plan', [
     { role: 'system', content: `${PLAN_PROMPT}${instructionsBlock(brand, 'finder')}` },
-    { role: 'user', content: `${brandBrief(brand)}${hints.length ? `\n\nThe team wants these business types searched first: ${hints.join('; ')}` : ''}` },
+    { role: 'user', content: `${brandBrief(brand)}${hints.length ? `\n\nThe team wants these business types searched first: ${hints.join('; ')}` : ''}${avoidNote(avoid, 'business types')}` },
   ]);
   return cleanSocialPlan(parsed.searches, hints);
 }

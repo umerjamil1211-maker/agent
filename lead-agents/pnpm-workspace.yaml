@@ -6,7 +6,13 @@ packages:
 
 # pnpm blocks dependency build scripts until they are approved.
 allowBuilds:
-  prisma: true
-  '@prisma/engines': true
-  '@prisma/client': true
-  esbuild: true
+  '@prisma/client': set this to true or false
+  '@prisma/engines': set this to true or false
+  esbuild: set this to true or false
+  prisma: set this to true or false
+
+onlyBuiltDependencies:
+  - prisma
+  - '@prisma/engines'
+  - '@prisma/client'
+  - esbuild

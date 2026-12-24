@@ -206,6 +206,48 @@ export async function sendEmail(brand: BrandInfo, to: string, subject: string, t
   throw new MailerError(`No SMTP account could send this email (${skipped.join('; ')}). The draft stays pending.`);
 }
 
+export interface ThreadReply {
+  to: string;
+  subject: string;
+  text: string;
+  /** Message-ID of the email being answered, so the reply lands in the same thread. */
+  inReplyTo: string;
+  references: string[];
+}
+
+/**
+ * The answer to an email a brand mailbox received: it goes out from that same mailbox (never
+ * rotated to another), in the same thread, and counts toward the mailbox's daily limit.
+ */
+export async function sendThreadReply(account: SmtpAccount, brand: BrandInfo, reply: ThreadReply): Promise<string> {
+  if (!account.enabled) throw new MailerError(`${account.label} is turned off under SMTP accounts: turn it on to reply from it`);
+  if (account.pausedUntil && account.pausedUntil > new Date()) throw new MailerError(`${account.label} is paused after a sending error: resume it under SMTP accounts first`);
+  const sent = (await usageByAccount(brand.id)).get(account.id) ?? 0;
+  if (sent >= account.dailyLimit) throw new MailerError(`${account.label} reached its daily limit of ${account.dailyLimit} emails: try again tomorrow`);
+  try {
+    const info = await transporterFor(account).sendMail({
+      from: fromHeader(account.fromEmail, account.fromName ?? brand.name),
+      to: reply.to,
+      subject: reply.subject,
+      text: reply.text,
+      html: emailHtml(reply.text, null, brand.name),
+      inReplyTo: reply.inReplyTo,
+      references: reply.references,
+    });
+    await prisma.$transaction([
+      prisma.emailSend.create({ data: { accountId: account.id, to: reply.to, messageId: info.messageId } }),
+      prisma.smtpAccount.update({ where: { id: account.id }, data: { lastUsedAt: new Date(), lastError: null, lastErrorAt: null } }),
+    ]);
+    return info.messageId;
+  } catch (error) {
+    if (error instanceof MailerError) throw error;
+    const message = errorMessage(error).slice(0, 500);
+    const kind = classifySmtpError(error);
+    await prisma.smtpAccount.update({ where: { id: account.id }, data: { lastError: message, lastErrorAt: new Date(), ...(kind === 'limit' ? { pausedUntil: new Date(Date.now() + DAY_MS) } : {}) } });
+    throw new MailerError(`${account.label} could not send the reply: ${message}`);
+  }
+}
+
 /** Opens a connection and logs in, without sending anything. */
 export async function verifyAccount(account: SmtpAccount): Promise<void> {
   await transporterFor(account).verify();

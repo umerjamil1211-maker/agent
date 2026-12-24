@@ -87,6 +87,11 @@ export interface Prospect {
    * ClinicalTrials.gov contact), before verification. `sourceType` defaults to PUBMED.
    */
   harvested?: { email?: string; phone?: string; raw: string; sourceUrl: string; sourceType?: ContactSourceType };
+  /**
+   * Business lead whose own site printed no email or phone: the Phone & email hunter searches the web
+   * for them, and the lead is dropped only if it still has neither.
+   */
+  huntContact?: boolean;
   /** Set when the Lead scout verified a harvested email: the researcher's email search is skipped. */
   fastLane?: boolean;
   /** Primary contacts: the best (personal first) of the lists below. */

@@ -11,6 +11,7 @@ import type { BrandInfo, BrandService } from '../lib/brands.js';
 import { DEFAULT_BRAND_ID } from '../lib/brand-context.js';
 import type { RunContext } from '../orchestrator/types.js';
 import { checkDraft, draftFooter, MAX_BODY_WORDS, parseDraftOutput } from './draft-rules.js';
+import { errorMessage, sleep } from '../lib/util.js';
 
 const AUTHOR_RULES = `- Open with the author's name and mention their paper by its exact title.
 - Use ONLY the facts provided (paper, journal, date, analyst evidence). Do not invent achievements, citations or details.
@@ -70,11 +71,27 @@ export function brandAddress(brand: BrandInfo): string {
   return brand.address ?? (brand.id === DEFAULT_BRAND_ID ? config.macwillAddress : '');
 }
 
+/** The flag a draft gets when the brand has no postal address yet. */
+export function noAddressIssue(brand: BrandInfo): string {
+  return `${brand.name} has no postal address for the email footer: add it under Categories and brands → Edit brand, then edit this draft`;
+}
+
+/** Tries a dropped model stream may take before the draft fails. */
+const MAX_STREAM_TRIES = 3;
+
+/** A network hiccup that a second try usually gets past. */
+export function isTransientError(error: unknown): boolean {
+  const e = error as { status?: unknown; message?: unknown; code?: unknown; cause?: { code?: unknown } } | null;
+  if (typeof e?.status === 'number' && (e.status >= 500 || e.status === 408 || e.status === 429)) return true;
+  const text = `${String(e?.message ?? '')} ${String(e?.code ?? '')} ${String(e?.cause?.code ?? '')}`;
+  return /terminated|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|socket|timed? ?out|fetch failed|other side closed|network|premature close|aborted/i.test(text);
+}
+
 /** The rule check of a draft for this brand and lead. */
 export function checkBrandDraft(brand: BrandInfo, lead: Pick<Lead, 'paperTitle' | 'leadType'>, draft: { subject: string; body: string }): string[] {
   if (!brandAddress(brand)) {
     return [
-      `${brand.name} has no postal address for the email footer: add it under Categories and brands → Edit brand, then edit this draft`,
+      noAddressIssue(brand),
       ...checkDraft({ ...draft, paperTitle: lead.leadType === 'business' ? '' : lead.paperTitle, address: draft.body, bannedNames: config.bannedNames, publishingRules: brand.engine === 'papers' }),
     ];
   }
@@ -121,27 +138,50 @@ export async function writeDraft(lead: Lead, ctx: RunContext): Promise<Draft> {
   for (let attempt = 0; attempt < 3; attempt++) {
     await ctx.control.checkpoint();
     if (attempt > 0) bus.publish({ kind: 'token', payload: { draftId: created.id, leadId: lead.id, token: '', reset: true } });
-    const stream = await client.chat.completions.create({
-      model,
-      stream: true,
-      ...localExtras(),
-      messages: [
-        { role: 'system', content: outreachPrompt(brand, leadType) },
-        { role: 'user', content: JSON.stringify(brief(lead, services), null, 2) + instructionsReminder(brand, 'writer') + feedback },
-      ],
-    });
     let raw = '';
-    for await (const chunk of stream) {
-      const token = chunk.choices[0]?.delta?.content ?? '';
-      if (!token) continue;
-      raw += token;
-      bus.publish({ kind: 'token', payload: { draftId: created.id, leadId: lead.id, token } });
-      if (ctx.control.stopped) break;
+    // A dropped connection ("terminated", a reset or a timeout) is tried again, not left as an error.
+    for (let tryNo = 1; ; tryNo++) {
+      raw = '';
+      try {
+        const stream = await client.chat.completions.create({
+          model,
+          stream: true,
+          ...localExtras(),
+          messages: [
+            { role: 'system', content: outreachPrompt(brand, leadType) },
+            { role: 'user', content: JSON.stringify(brief(lead, services), null, 2) + instructionsReminder(brand, 'writer') + feedback },
+          ],
+        });
+        for await (const chunk of stream) {
+          const token = chunk.choices[0]?.delta?.content ?? '';
+          if (!token) continue;
+          raw += token;
+          bus.publish({ kind: 'token', payload: { draftId: created.id, leadId: lead.id, token } });
+          if (ctx.control.stopped) break;
+        }
+        break;
+      } catch (error) {
+        if (isFatalError(error) || !isTransientError(error) || tryNo >= MAX_STREAM_TRIES) {
+          // The empty draft row would wait forever as "generating": remove it, the lead keeps its status.
+          await prisma.draft.delete({ where: { id: created.id } }).catch(() => undefined);
+          throw error;
+        }
+        await ctx.emit('outreach', 'draft_reconnect', `Connection to the model dropped while drafting for ${lead.name} (${errorMessage(error)}): trying again`, {
+          level: 'warn',
+          leadId: lead.id,
+          data: { draftId: created.id, try: tryNo + 1 },
+        });
+        bus.publish({ kind: 'token', payload: { draftId: created.id, leadId: lead.id, token: '', reset: true } });
+        await sleep(1500 * tryNo);
+      }
     }
     const parsed = parseDraftOutput(stripThinking(raw));
     subject = parsed.subject;
     body = `${parsed.body}\n\n${footer}`;
-    issues = checkBrandDraft(brand, lead, { subject, body });
+    const all = checkBrandDraft(brand, lead, { subject, body });
+    // A missing postal address is the team's to add: rewriting the email cannot fix it.
+    const missing = all.filter((i) => i === noAddressIssue(brand));
+    issues = all.filter((i) => i !== noAddressIssue(brand));
     if (!issues.length && !ctx.control.stopped) {
       try {
         issues = await checkDraftInstructions({ subject, body: parsed.body }, brand);
@@ -149,9 +189,18 @@ export async function writeDraft(lead: Lead, ctx: RunContext): Promise<Draft> {
         if (isFatalError(error)) throw error;
         issues = []; // the check could not run: the draft still waits for review
       }
-      if (issues.length && attempt === 2) break; // shown on the draft for the reviewer
-    } else if (attempt === 2) break;
-    if (!issues.length) break;
+      if (issues.length && attempt === 2) {
+        issues = [...missing, ...issues];
+        break; // shown on the draft for the reviewer
+      }
+    } else if (attempt === 2) {
+      issues = [...missing, ...issues];
+      break;
+    }
+    if (!issues.length) {
+      issues = missing;
+      break;
+    }
     feedback = `\n\nYour previous draft broke these rules, fix them all:\n- ${issues.join('\n- ')}`;
     await ctx.emit('outreach', 'draft_retry', `Draft for ${lead.name} broke ${issues.length} rule(s); rewriting`, {
       level: 'warn',

@@ -1,6 +1,6 @@
 import type { Prospect } from '../orchestrator/types.js';
 import { normalizePhone } from './contact.js';
-import { anyCountryName } from './regions.js';
+import { anyCountryName, isoCountry } from './regions.js';
 import { normalizeText } from './util.js';
 
 /**
@@ -46,7 +46,8 @@ function countryNames(): [string, string][] {
     for (let b = 65; b <= 90; b++) {
       const code = String.fromCharCode(a, b);
       const name = anyCountryName(code);
-      if (name) pairs.push([normalizeText(name), code]);
+      // "UK" is named "United Kingdom" too: it maps to GB, the code the brand's countries use.
+      if (name) pairs.push([normalizeText(name), isoCountry(code) ?? code]);
     }
   }
   pairs.push(['uae', 'AE'], ['emirates', 'AE'], ['ksa', 'SA'], ['uk', 'GB'], ['england', 'GB'], ['scotland', 'GB'], ['usa', 'US'], ['united states', 'US']);
@@ -118,8 +119,8 @@ export function outsideAllowedCountries(p: Prospect, only: readonly string[]): s
   if (!only.length) return undefined;
   const clues: { code: string; from: string }[] = [];
   const add = (code: string | undefined | null, from: string) => {
-    const c = code?.trim().toUpperCase();
-    if (c && anyCountryName(c)) clues.push({ code: c, from });
+    const c = isoCountry(code);
+    if (c) clues.push({ code: c, from });
   };
   // A post's country is what the post itself says; a web lead's country is often only the country
   // the search ran in, so its phones, site and profile speak first.

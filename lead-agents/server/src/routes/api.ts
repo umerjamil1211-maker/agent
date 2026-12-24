@@ -42,6 +42,9 @@ const startBody = z.object({
   networks: z.array(z.enum(['instagram', 'facebook', 'x', 'tiktok', 'linkedin', 'reddit'])).max(6).optional(),
   find: z.enum(['posts', 'pages', 'both']).optional(),
   researchers: z.number().int().min(1).max(10).optional(),
+  scouts: z.number().int().min(1).max(10).optional(),
+  /** Web brands: sources to run after this one when it ends short of the target. */
+  then: z.array(z.enum(['web', 'linkedin', 'social'])).max(3).optional(),
   phoneHunters: z.number().int().min(0).max(10).optional(),
   sources: z.array(z.enum(SOURCE_KEYS)).max(SOURCE_KEYS.length).optional(),
 });
@@ -120,7 +123,7 @@ export async function apiRoutes(app: FastifyInstance) {
       const gulf = brand.countries.length ? TARGET_COUNTRIES.filter((c) => brand.countries.includes(c.code)) : [];
       const paperCountries = gulf.length ? gulf : TARGET_COUNTRIES;
       return {
-        brand: { id: brand.id, name: brand.name, websiteUrl: brand.websiteUrl, engine: brand.engine, categoryId: brand.categoryId, categoryName: brand.categoryName, socials: brand.socials, webSearch: brand.webSearch },
+        brand: { id: brand.id, name: brand.name, websiteUrl: brand.websiteUrl, engine: brand.engine, categoryId: brand.categoryId, categoryName: brand.categoryName, socials: brand.socials, webSearch: brand.webSearch, sourceLinks: brand.sourceLinks, linksOnly: brand.linksOnly, instructions: brand.instructions.brand.all ?? '' },
         agents: agentStates(brandId),
         run: runManager.current(brandId),
         activeRuns: runManager.all(),

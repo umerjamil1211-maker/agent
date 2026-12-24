@@ -184,7 +184,8 @@ export async function qualifyProspect(p: Prospect, ctx: RunContext): Promise<Lea
     competitor: p.analysis?.competitor ?? p.analysis?.instructionBreak,
     suppressed: await isSuppressed(p),
     contactedRecently: await contactedRecently(p, ctx.brand.id),
-    fitThreshold: config.FIT_THRESHOLD,
+    // A lead from the team's own list ("only on this link"): the team chose it, so no fit score drops it.
+    fitThreshold: fromTeamList(p, ctx) ? 0 : config.FIT_THRESHOLD,
     recontactDays: config.RECONTACT_DAYS,
   });
 
@@ -213,4 +214,9 @@ export async function qualifyProspect(p: Prospect, ctx: RunContext): Promise<Lea
 
 function postNetworkLabel(network: string): string {
   return ({ instagram: 'Instagram', facebook: 'Facebook', x: 'X', tiktok: 'TikTok', linkedin: 'LinkedIn', reddit: 'Reddit' } as Record<string, string>)[network] ?? network;
+}
+
+/** A lead found on the brand's own links in a links-only run: the team picked that list as its market. */
+export function fromTeamList(p: Pick<Prospect, 'sourceQuery'>, ctx: { brand: { linksOnly?: boolean } }): boolean {
+  return Boolean(ctx.brand.linksOnly && p.sourceQuery?.startsWith('Your link'));
 }

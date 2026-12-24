@@ -75,4 +75,41 @@ describe('pipeline with the Phone hunter', () => {
     expect(ctx.stats.withPhone).toBe(1);
     expect(drafted.sort()).toEqual(['a0', 'a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7']);
   });
+
+  it('drops a business lead the hunter found no contact for, without counting it, and keeps the one it found', async () => {
+    const { LeadTarget } = await import('../src/orchestrator/target.js');
+    const target = new LeadTarget(5);
+    const ctx: RunContext = {
+      runId: 'r',
+      demo: false,
+      fatalError: null,
+      control: new RunControl(),
+      stats: { withPhone: 0, errors: 0, noContact: 0, rejected: 0 } as unknown as RunContext['stats'],
+      emit: async () => {},
+      target,
+    } as unknown as RunContext;
+    const analysed: string[] = [];
+    const biz = (key: string) => ({ key, leadType: 'business', huntContact: true, author: { name: key, institution: key }, paper: { title: 't' }, sources: [] }) as unknown as Prospect;
+    await runPipeline(ctx, {
+      phoneWorkers: 2,
+      async research(_ctx, handOff) {
+        for (const k of ['found', 'nothing']) {
+          target.start(k);
+          handOff(biz(k));
+        }
+      },
+      async findPhone(p) {
+        if (p.key === 'found') p.phone = { value: '+97150000009', isGeneric: false } as Prospect['phone'];
+      },
+      async analyze(p) {
+        analysed.push(p.key);
+        return { relevantServices: ['x'], evidence: [], fitScore: 80, reasoning: 'ok' } as never;
+      },
+      async draft() {},
+    });
+    expect(analysed).toEqual(['found']);
+    expect(ctx.stats.noContact).toBe(1);
+    expect(target.pending).toBe(0);
+    expect(target.accepted).toBe(1);
+  });
 });

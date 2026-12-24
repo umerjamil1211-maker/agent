@@ -123,7 +123,8 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
     try {
       await handlers.research(ctx, (p) => {
         // No personal phone yet: the Phone hunter searches for it while the researcher moves on.
-        if (phoneWorkers > 0 && (handlers.followUpAll || needsPhone(p))) toPhone.push(p);
+        // A business lead with no email yet goes to the hunter too: it searches phones and emails.
+        if (phoneWorkers > 0 && (handlers.followUpAll || needsPhone(p) || p.huntContact || (p.leadType === 'business' && !p.email))) toPhone.push(p);
         else toAnalyst.push(p);
       });
       updateAgent('researcher', { status: 'waiting', currentTask: 'Done for this run', active: null, queued: [] });
@@ -147,7 +148,7 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
           toPhone,
           ctx,
           phoneWorkers,
-          (p) => ({ ...prospectInfo(p), task: `Hunting the phone of ${p.author.name}` }),
+          (p) => ({ ...prospectInfo(p), task: p.leadType === 'business' ? `Hunting the phone and email of ${p.author.institution ?? p.author.name}` : `Hunting the phone of ${p.author.name}` }),
           async (p, worker) => {
             try {
               const hadPhone = !needsPhone(p);
@@ -161,6 +162,16 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
                 level: 'warn',
                 data: { author: p.author.name, ...(worker ? { worker } : {}) },
               });
+            }
+            // Its own site printed nothing and the hunter found nothing either: no way to reach it.
+            if (p.huntContact && !p.email && !p.phone) {
+              ctx.stats.noContact += 1;
+              ctx.target?.settle(p.key, false);
+              await ctx.emit('phone', 'no_contact_skipped', `Skipped ${p.author.institution ?? p.author.name}: no published email or phone, on its site or anywhere on the web`, {
+                level: 'warn',
+                data: { author: p.author.name, ...(worker ? { worker } : {}) },
+              });
+              return;
             }
             toAnalyst.push(p);
           },
@@ -209,6 +220,7 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
       const elsewhere = outsideAllowedCountries(p, ctx.brand?.countries ?? []);
       if (elsewhere) {
         ctx.target?.settle(p.key, false);
+        ctx.stats.rejected += 1;
         await ctx.emit('qualifier', 'country_skipped', `Skipped ${p.author.name}: in ${elsewhere}, outside ${ctx.brand.name}'s countries`, {
           level: 'warn',
           data: { author: p.author.name, stage: 'before-save' },
@@ -222,7 +234,8 @@ export async function runPipeline(ctx: RunContext, handlers: PipelineHandlers): 
       try {
         lead = await qualifyProspect(p, ctx);
       } finally {
-        ctx.target?.settle(p.key, lead?.status === 'QUALIFIED');
+        // Qualified and need-contact leads count toward the target; rejected ones are saved to the CRM but do not.
+        ctx.target?.settle(p.key, lead?.status === 'QUALIFIED' || lead?.status === 'NEEDS_CONTACT');
       }
       if (lead?.status !== 'QUALIFIED') return;
       // Draft only to a personal, MX-valid email: a lead qualified on its phone may still carry an info@ address.

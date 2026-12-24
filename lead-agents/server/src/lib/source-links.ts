@@ -106,3 +106,32 @@ export function classifySourceLink(raw: string): SourceLink | null {
       return social(`${domain}/posts`, 'LinkedIn posts');
   }
 }
+
+const ONLY_LINKS = [
+  // "only on this link", "only from these sites", "only use the links", "just this url"
+  /\b(only|just|solely|exclusively|sirf|srif|sirf)\b[^.\n]{0,40}\b(links?|urls?|sites?|websites?|pages?)\b/i,
+  // "this link only", "links only"
+  /\b(links?|urls?|sites?|websites?|pages?)\b[^.\n]{0,12}\b(only|sirf|srif)\b/i,
+  // "nowhere else", "don't search anywhere else", "no other site"
+  /\bnowhere else\b|\b(not?|never|don'?t)\b[^.\n]{0,30}\b(anywhere|other)\b[^.\n]{0,12}\b(else|sites?|websites?|search(es)?|sources?)\b/i,
+];
+
+/** Do the team's instructions say to take leads only from the links they gave? */
+export function instructionsSayLinksOnly(text: string): boolean {
+  return ONLY_LINKS.some((re) => re.test(text));
+}
+
+/**
+ * Leads come only from the brand's links, never from AI-planned searches: the team turned the switch
+ * on, or its instructions say so ("only on this link"). Without a link there is nothing to search.
+ */
+export function wantsLinksOnly(links: readonly string[], toggle: boolean | null | undefined, instructions: readonly Partial<Record<string, string>>[]): boolean {
+  if (!links.length) return false;
+  if (toggle) return true;
+  return instructions.some((set) => ['all', 'strategist', 'finder'].some((key) => instructionsSayLinksOnly(set[key] ?? '')));
+}
+
+/** Links typed that are not web links at all ("amazon kindle", "htps//x"): reported, never dropped silently. */
+export function invalidSourceLinks(values: readonly string[]): string[] {
+  return values.map((v) => v.trim()).filter((v) => v && !parse(v));
+}

@@ -76,7 +76,8 @@ export function Orchestrator({
   const running = statusKey === 'running';
 
   const target = shown?.stats?.target ?? (typeof shown?.params?.maxLeads === 'number' ? (shown.params.maxLeads as number) : 0);
-  const qualified = shown?.stats?.qualified ?? 0;
+  // Qualified and need-contact leads count toward the target; rejected ones do not.
+  const qualified = (shown?.stats?.qualified ?? 0) + (shown?.stats?.needsContact ?? 0);
   const progress = target ? Math.min(1, qualified / target) : 0;
   const elapsed = shown ? duration(shown.startedAt, shown.endedAt ? new Date(shown.endedAt).getTime() : now) : null;
 
@@ -102,7 +103,7 @@ export function Orchestrator({
             {elapsed && <span className="font-mono text-[11.5px] tabular-nums text-ink-muted">{elapsed}</span>}
             {target > 0 && shown && (
               <span className="ml-auto text-[12px] tabular-nums text-ink-muted">
-                <NumberTicker value={qualified} className="font-semibold text-ink" /> of {target} qualified
+                <NumberTicker value={qualified} className="font-semibold text-ink" /> of {target} leads
               </span>
             )}
           </div>
@@ -145,7 +146,7 @@ export function Orchestrator({
 
           {/* Progress toward the target */}
           {shown && target > 0 && (
-            <div className="mt-3 h-1 overflow-hidden rounded-full bg-canvas ring-1 ring-inset ring-line" role="progressbar" aria-valuemin={0} aria-valuemax={target} aria-valuenow={qualified} aria-label="Qualified leads toward the target">
+            <div className="mt-3 h-1 overflow-hidden rounded-full bg-canvas ring-1 ring-inset ring-line" role="progressbar" aria-valuemin={0} aria-valuemax={target} aria-valuenow={qualified} aria-label="Leads toward the target">
               <div
                 className={cn('relative h-full rounded-full transition-[width] duration-700 ease-out', lastRun?.status === 'FAILED' && !active ? 'bg-red-400' : 'bg-brand-400')}
                 style={{ width: `${Math.max(progress * 100, active ? 3 : 0)}%` }}
@@ -154,9 +155,62 @@ export function Orchestrator({
               </div>
             </div>
           )}
+
+          {shown && <RunTally stats={shown.stats} rejectedEvents={runEvents.filter((e) => REJECT_EVENTS.has(e.type))} />}
         </div>
       </div>
     </section>
+  );
+}
+
+/** Events that mean a lead was turned down in this run: the reason is in the message. */
+const REJECT_EVENTS = new Set(['lead_rejected', 'country_skipped']);
+
+/** "Lead rejected: Acme — fit 40 below 60" -> { name: "Acme", reason: "fit 40 below 60" } */
+function rejectedLine(e: AgentEvent): { name: string; reason: string } {
+  const text = e.message.replace(/^(Lead rejected|Skipped):\s*/, '');
+  const cut = text.search(/\s—\s|:\s/);
+  return cut > 0 ? { name: text.slice(0, cut), reason: text.slice(cut).replace(/^\s*(—|:)\s*/, '') } : { name: text, reason: '' };
+}
+
+/** What happened to every lead this run looked at: qualified, rejected (and why), and those it skipped. */
+function RunTally({ stats, rejectedEvents }: { stats?: RunInfo['stats']; rejectedEvents: AgentEvent[] }) {
+  if (!stats) return null;
+  const items = [
+    { label: 'qualified', value: stats.qualified ?? 0, tone: 'text-brand-700' },
+    { label: 'rejected', value: stats.rejected ?? 0, tone: 'text-red-700' },
+    { label: 'need contact', value: stats.needsContact ?? 0, tone: 'text-amber-800' },
+    { label: 'no email or phone', value: stats.noContact ?? 0, tone: 'text-ink-soft' },
+    { label: 'duplicates (not counted, replaced by new leads)', value: stats.duplicates ?? 0, tone: 'text-ink-soft' },
+  ];
+  return (
+    <div className="mt-3">
+      <p className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] tabular-nums text-ink-muted">
+        {items.map((i) => (
+          <span key={i.label}>
+            <span className={cn('font-semibold', i.tone)}>{i.value}</span> {i.label}
+          </span>
+        ))}
+      </p>
+      {rejectedEvents.length > 0 && (
+        <details className="group mt-2">
+          <summary className="cursor-pointer select-none text-[12px] font-medium text-ink-soft hover:text-ink">
+            Rejected in this run ({rejectedEvents.length}){rejectedEvents.length < (stats.rejected ?? 0) ? `, latest ${rejectedEvents.length} shown` : ''}
+          </summary>
+          <ul className="mt-1.5 max-h-56 space-y-1 overflow-y-auto pr-1">
+            {rejectedEvents.map((e) => {
+              const { name, reason } = rejectedLine(e);
+              return (
+                <li key={e.id} className="text-[12px] leading-snug">
+                  <span className="font-medium text-ink">{name}</span>
+                  {reason && <span className="text-ink-muted"> · {reason}</span>}
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      )}
+    </div>
   );
 }
 
@@ -177,7 +231,7 @@ function Report({ run, note, pendingReview, onOpenReview, onOpenLeads }: { run: 
         <span className="min-w-0">
           {run.status === 'COMPLETED' ? 'Work done. ' : 'You stopped the run. '}
           <span className="text-ink-soft">
-            {s.qualified} qualified, {s.needsContact} still need a contact, {s.drafts} draft{s.drafts === 1 ? '' : 's'} written.
+            {s.qualified} qualified, {s.rejected ?? 0} rejected, {s.needsContact} still need a contact, {s.drafts} draft{s.drafts === 1 ? '' : 's'} written.
           </span>
           {note && <span className="mt-0.5 block text-[12px] text-ink-muted">{note}</span>}
         </span>

@@ -40,9 +40,20 @@ interface FormState {
   username: string;
   password: string;
   dailyLimit: string;
+  readInbox: boolean;
+  imapHost: string;
+  imapPort: string;
 }
 
-const EMPTY_FORM: FormState = { label: '', fromName: '', fromEmail: '', host: '', port: '587', secure: false, username: '', password: '', dailyLimit: '200' };
+const EMPTY_FORM: FormState = { label: '', fromName: '', fromEmail: '', host: '', port: '587', secure: false, username: '', password: '', dailyLimit: '200', readInbox: false, imapHost: '', imapPort: '993' };
+
+/** What the inbox will be read from when the IMAP host is left empty. */
+function guessImapHost(smtpHost: string): string {
+  const h = smtpHost.trim().toLowerCase();
+  if (!h) return 'imap.example.com';
+  if (h === 'smtp.office365.com' || h === 'smtp-mail.outlook.com') return 'outlook.office365.com';
+  return h.replace(/^smtp\./, 'imap.');
+}
 
 // Typical daily sending limits; check your plan, the field stays editable.
 const PRESETS = [
@@ -70,6 +81,9 @@ function toForm(a: SmtpAccount): FormState {
     username: a.username ?? '',
     password: '',
     dailyLimit: String(a.dailyLimit),
+    readInbox: a.readInbox,
+    imapHost: a.imapHost ?? '',
+    imapPort: String(a.imapPort),
   };
 }
 
@@ -145,6 +159,9 @@ export function SmtpSettings({ brandId }: { brandId: string }) {
       username: form.username,
       password: form.password || undefined,
       dailyLimit: Number(form.dailyLimit),
+      readInbox: form.readInbox,
+      imapHost: form.imapHost,
+      imapPort: Number(form.imapPort) || 993,
     };
     setSaving(true);
     try {
@@ -321,6 +338,12 @@ export function SmtpSettings({ brandId }: { brandId: string }) {
                       <div className="flex flex-col items-start gap-1">
                         <Badge variant={badge.variant}>{badge.label}</Badge>
                         {a.pausedUntil && <span className="text-[11px] text-muted-foreground">until {new Date(a.pausedUntil).toLocaleString()}</span>}
+                        {a.readInbox && (
+                          <span className={cn('inline-flex max-w-[220px] items-center gap-1 truncate text-[11px]', a.imapError ? 'text-red-700' : 'text-muted-foreground')} title={a.imapError ?? undefined}>
+                            <Mail className="h-3 w-3 shrink-0" />
+                            <span className="truncate">{a.imapError ? a.imapError : a.imapCheckedAt ? `Inbox read ${relative(a.imapCheckedAt)}` : 'Inbox: first check soon'}</span>
+                          </span>
+                        )}
                         {a.lastError && (
                           <Tooltip>
                             <TooltipTrigger asChild>
@@ -458,6 +481,31 @@ export function SmtpSettings({ brandId }: { brandId: string }) {
               <Label htmlFor="smtp-limit">Daily sending limit</Label>
               <Input id="smtp-limit" inputMode="numeric" required value={form.dailyLimit} onChange={(e) => set('dailyLimit', e.target.value.replace(/\D/g, ''))} className="sm:w-40" />
               <p className="text-xs text-muted-foreground">Emails this account may send in any 24 hours. Set it a little below your provider&apos;s limit.</p>
+            </div>
+            <div className="grid gap-3 rounded-lg bg-muted/50 p-3 ring-1 ring-inset ring-border sm:col-span-2">
+              <div className="flex items-start gap-3">
+                <Switch id="smtp-read-inbox" checked={form.readInbox} onCheckedChange={(readInbox) => set('readInbox', readInbox)} />
+                <div className="grid gap-0.5">
+                  <Label htmlFor="smtp-read-inbox">Read this inbox</Label>
+                  <p className="text-xs text-muted-foreground">
+                    New emails show up in Marketing → Inbox with a reply the agent drafted; nothing is sent until you approve it. Bounces and unsubscribe requests go on the do-not-email list.
+                    Uses the same login over IMAP; emails stay unread in the mailbox.
+                  </p>
+                </div>
+              </div>
+              {form.readInbox && (
+                <div className="grid grid-cols-[1fr_7rem] gap-3">
+                  <div className="grid gap-1.5">
+                    <Label htmlFor="smtp-imap-host">IMAP host</Label>
+                    <Input id="smtp-imap-host" value={form.imapHost} onChange={(e) => set('imapHost', e.target.value)} placeholder={guessImapHost(form.host)} />
+                  </div>
+                  <div className="grid gap-1.5">
+                    <Label htmlFor="smtp-imap-port">IMAP port</Label>
+                    <Input id="smtp-imap-port" inputMode="numeric" value={form.imapPort} onChange={(e) => set('imapPort', e.target.value.replace(/\D/g, ''))} />
+                  </div>
+                  {/gmail/i.test(form.host) && <p className="col-span-2 text-xs text-amber-700">Gmail: turn IMAP on in Gmail settings and use an app password.</p>}
+                </div>
+              )}
             </div>
             <DialogFooter className="sm:col-span-2">
               <Button variant="outline" onClick={() => setEditing(null)}>

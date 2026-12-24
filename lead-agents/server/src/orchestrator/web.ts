@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { analyzeProspect } from '../agents/analyst.js';
 import { attachPost, type JudgedPost } from '../agents/social-posts.js';
 import { alignSearches, guardRules } from '../agents/search-guard.js';
-import { freshYears } from '../agents/strategist.js';
+import { freshYears, planMoreWebSearches } from '../agents/strategist.js';
 import { prisma } from '../lib/db.js';
 import { writeDraft } from '../agents/outreach.js';
 import { findDuplicate } from '../agents/qualifier.js';
@@ -19,7 +19,7 @@ import {
 import { config } from '../config.js';
 import { updateAgent } from '../events/agents.js';
 import { normalizePhone, verifyMx } from '../lib/contact.js';
-import { anyCountryName } from '../lib/regions.js';
+import { anyCountryName, isoCountry } from '../lib/regions.js';
 import { searchWeb } from '../lib/search.js';
 import { errorMessage, normalizeName, truncate } from '../lib/util.js';
 import { StopSignal } from './control.js';
@@ -28,10 +28,17 @@ import { huntSourceLinks } from './source-links.js';
 import { LeadTarget } from './target.js';
 import { isFatalError, type Prospect, type RunContext } from './types.js';
 import { WorkerPool } from './workers.js';
+import { huntBusinessContact } from './contact-hunt.js';
 
 /** Result pages per search (Serper / SearXNG) a run may read while looking for its target. */
 const MAX_SEARCH_PAGES = 3;
 const RESULTS_PER_SEARCH = 10;
+/**
+ * A run short of its target asks the AI for new searches, again and again. It ends early only when
+ * this many new batches in a row found no new business with an email or phone, or after the cap.
+ */
+export const MAX_EMPTY_BATCHES = 5;
+export const MAX_SEARCH_BATCHES = 40;
 
 export interface WebParams {
   /** The web searches the Source strategist planned (and the operator applied). */
@@ -42,6 +49,10 @@ export interface WebParams {
   onlyCountries?: string[];
   maxLeads: number;
   researchers?: number;
+  /** Lead scout sub-agents for this run (default SCOUT_CONCURRENCY). */
+  scouts?: number;
+  /** Phone & email hunter sub-agents (default PHONE_CONCURRENCY). */
+  phoneHunters?: number;
 }
 
 export function prospectFromCandidate(c: WebCandidate): Prospect {
@@ -130,7 +141,9 @@ export async function researchBusiness(p: Prospect, ctx: RunContext, worker: str
 /** The country's name when a lead is known to be outside the allowed countries; undefined when it may be kept. */
 export function outsideCountries(country: string | undefined | null, only: readonly string[]): string | undefined {
   if (!only.length || !country) return undefined;
-  const code = country.trim().toUpperCase();
+  const code = isoCountry(country);
+  // Not a country we can place: never a reason to skip a lead.
+  if (!code) return undefined;
   return only.includes(code) ? undefined : (anyCountryName(code) ?? code);
 }
 
@@ -173,6 +186,7 @@ export function businessPursuer(
     const elsewhere = outsideCountries(candidate.country, onlyCountries);
     if (elsewhere) {
       ctx.stats.discovered += 1;
+      ctx.stats.rejected += 1;
       await ctx.emit('qualifier', 'country_skipped', `Skipped ${candidate.company}: it is in ${elsewhere}, outside ${ctx.brand.name}'s countries`, {
         level: 'warn',
         data: { company: candidate.company, country: candidate.country, stage: 'spotted' },
@@ -207,6 +221,7 @@ export function businessPursuer(
       // The phone numbers tell where the business really is: one that only has numbers abroad is skipped.
       const phoneElsewhere = phonesOutside(p, onlyCountries);
       if (phoneElsewhere) {
+        ctx.stats.rejected += 1;
         await ctx.emit('qualifier', 'country_skipped', `Skipped ${candidate.company}: its phone is in ${phoneElsewhere}, outside ${ctx.brand.name}'s countries`, {
           level: 'warn',
           data: { company: candidate.company, phone: p.phone?.value, stage: 'researched', worker },
@@ -215,10 +230,14 @@ export function businessPursuer(
       }
       if (!p.email && !p.phone && candidate.keepWithoutContact) {
         await ctx.emit('researcher', 'post_lead_kept', `${candidate.company}: no email or phone, kept as a lead to answer on the post`, { data: { company: candidate.company, url: candidate.sourceUrl, worker } });
-      } else if (!p.email && !p.phone) {
+      } else if (!p.email && !p.phone && socialOnly) {
         ctx.stats.noContact += 1;
         await ctx.emit('researcher', 'no_contact_skipped', `Skipped ${candidate.company}: no published email or phone`, { level: 'warn', data: { worker } });
         return;
+      } else if (!p.email && !p.phone) {
+        // Not skipped yet: the Phone & email hunter searches the web for them.
+        p.huntContact = true;
+        await ctx.emit('researcher', 'contact_hunt_queued', `${candidate.company}: its site prints no email or phone, handed to the phone & email hunter`, { data: { company: candidate.company, worker } });
       }
       target.start(p.key);
       handOff(p);
@@ -236,7 +255,11 @@ export function businessPursuer(
  */
 export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHandlers {
   return {
-    phoneWorkers: 0,
+    // Phone & email hunter sub-agents: every business whose own site lacks a phone or an email.
+    phoneWorkers: Math.max(1, Math.min(10, params.phoneHunters ?? (config.PHONE_CONCURRENCY || 3))),
+    async findPhone(p, ctx, worker) {
+      await huntBusinessContact(p, ctx, worker);
+    },
     async research(ctx, handOff) {
       const researchers = new WorkerPool('researcher', Math.max(1, Math.min(10, params.researchers ?? config.RESEARCH_CONCURRENCY)));
       if (seeds) {
@@ -251,12 +274,14 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
       }
 
       const target = ctx.target ?? new LeadTarget(params.maxLeads);
-      const scouts = new WorkerPool('scout', Math.max(1, config.SCOUT_CONCURRENCY));
+      const scouts = new WorkerPool('scout', Math.max(1, Math.min(10, params.scouts ?? config.SCOUT_CONCURRENCY)));
       const ownHost = hostname(ctx.brand.websiteUrl);
       const seenPages = new Set<string>();
       const strict = Boolean(params.onlyCountries?.length);
+      // Leads only from the team's links ("only on this link"): no AI-planned search runs at all.
+      const linksOnly = ctx.brand.linksOnly;
       // The search guard: every planned search must follow the team's instructions before it runs.
-      const planned = await guardSearches(ctx, params.queries, params.onlyCountries?.length ? params.onlyCountries : params.countries);
+      const planned = linksOnly ? [] : await guardSearches(ctx, params.queries, params.onlyCountries?.length ? params.onlyCountries : params.countries);
       const searches = planned.flatMap((q) => localizedQueries(q, params.countries, strict));
 
       // The links the team gave come first: the scouts look on those sites before the planned searches.
@@ -274,8 +299,22 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
       );
       const pursue = pursuer.pursue;
       const fromLinks = ctx.brand.sourceLinks.length;
+      if (linksOnly) {
+        updateAgent('phone', { status: 'waiting', currentTask: 'Waiting for leads from your links that lack a phone or email' });
+        await ctx.emit('scout', 'links_only', `Only your ${fromLinks} link(s) are searched, as ${ctx.brand.name}'s instructions say: no other web searches. Each link is read page after page.`, {
+          data: { links: ctx.brand.sourceLinks },
+        });
+      }
       if (fromLinks) {
-        await huntSourceLinks(ctx, { scouts, target, pursue, posts: linkPosts });
+        const result = await huntSourceLinks(ctx, { scouts, target, pursue, posts: linkPosts, only: linksOnly });
+        if (linksOnly) {
+          await researchers.drain();
+          await target.settled(ctx.control);
+          if (!result.usable) {
+            throw new Error(`None of ${ctx.brand.name}'s links could be used (${result.broken.join('; ')}). The instructions say to search only these links, so nothing else was searched: fix the links under Edit brand.`);
+          }
+          return;
+        }
         if (target.reached) {
           await researchers.drain();
           return;
@@ -299,7 +338,7 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
         `Team for ${ctx.brand.name}: ${scouts.size} scouts on ${searches.length} web searches, ${researchers.size} researchers, ${config.ANALYST_CONCURRENCY} analysts, ${config.OUTREACH_CONCURRENCY} writers`,
         { data: { scouts: scouts.size, researchers: researchers.size, searches: searches.length } },
       );
-      updateAgent('phone', { status: 'idle', currentTask: 'Off for web leads: researchers read each business’s contact page' });
+      updateAgent('phone', { status: 'waiting', currentTask: 'Waiting for businesses whose own site lacks a phone or email' });
 
 
       /** One search: read every result page and hand each business spotted on it to the researchers. */
@@ -354,22 +393,71 @@ export function webHandlers(params: WebParams, seeds?: Prospect[]): PipelineHand
         return spotted;
       };
 
-      for (let page = 1; page <= MAX_SEARCH_PAGES && !target.reached; page++) {
-        let spottedThisPage = 0;
-        updateAgent('scout', {
-          status: 'running',
-          currentTask: `Round ${page}: ${searches.length} searches, ${scouts.size} at a time · ${target.accepted}/${target.goal} leads`,
-          queued: searches.slice(0, 12).map((s, i) => ({ id: `${page}-${i}`, label: truncate(s.query, 80) })),
-        });
-        for (const search of searches) {
-          if (!(await target.waitForRoom(ctx.control))) break;
-          await scouts.run(search.query, `Searching “${truncate(search.query, 60)}”`, async (worker) => {
-            spottedThisPage += await runSearch(search, page, worker);
+      /** One batch of searches, page after page, until they have nothing new or the target is met. */
+      const runBatch = async (batch: typeof searches, batchNo: number) => {
+        for (let page = 1; page <= MAX_SEARCH_PAGES && !target.reached; page++) {
+          let spottedThisPage = 0;
+          updateAgent('scout', {
+            status: 'running',
+            currentTask: `${batchNo > 1 ? `New searches ${batchNo}, ` : ''}round ${page}: ${batch.length} searches, ${scouts.size} at a time · ${target.accepted}/${target.goal} leads`,
+            queued: batch.slice(0, 12).map((s, i) => ({ id: `${batchNo}-${page}-${i}`, label: truncate(s.query, 80) })),
           });
+          for (const search of batch) {
+            if (!(await target.waitForRoom(ctx.control))) break;
+            await scouts.run(search.query, `Searching “${truncate(search.query, 60)}”`, async (worker) => {
+              spottedThisPage += await runSearch(search, page, worker);
+            });
+          }
+          await scouts.drain();
+          if (spottedThisPage > 0) quiet = false;
+          // Page 1 may only repeat pages read earlier in the run: page 2 still gets a look.
+          if (spottedThisPage === 0 && page >= 2) break;
         }
-        await scouts.drain();
-        if (spottedThisPage > 0) quiet = false;
-        if (spottedThisPage === 0) break; // the searches have nothing new
+      };
+
+      // The run keeps going until the target is met: when the searches run dry, the AI plans new ones.
+      const used = [...planned];
+      const marketCountries = params.onlyCountries?.length ? params.onlyCountries : params.countries;
+      let batch = searches;
+      let emptyBatches = 0;
+      for (let batchNo = 1; ; batchNo++) {
+        const handedBefore = pursuer.handed();
+        await runBatch(batch, batchNo);
+        // Wait for the researchers and the later agents, so the count is final before deciding.
+        updateAgent('scout', { status: 'waiting', currentTask: `Waiting for the team to finish checking the leads found · ${target.accepted}/${target.goal}`, active: null, queued: [] });
+        await researchers.drain();
+        await target.settled(ctx.control);
+        if (target.reached || ctx.control.stopped) break;
+        emptyBatches = pursuer.handed() > handedBefore ? 0 : emptyBatches + 1;
+        if (emptyBatches >= MAX_EMPTY_BATCHES || batchNo >= MAX_SEARCH_BATCHES) break;
+
+        updateAgent('scout', { status: 'running', currentTask: `${target.accepted}/${target.goal} leads: planning new searches`, active: null, queued: [] });
+        await ctx.emit(
+          'scout',
+          'more_searches',
+          `${target.accepted} of ${target.goal} qualified leads so far: the searches ran dry, so the AI is planning new ones to reach the target`,
+          { data: { accepted: target.accepted, target: target.goal, batch: batchNo + 1 } },
+        );
+        let more: string[];
+        try {
+          more = await planMoreWebSearches(ctx.brand, used, marketCountries);
+          more = await guardSearches(ctx, more, marketCountries);
+        } catch (error) {
+          if (isFatalError(error)) throw error;
+          ctx.stats.errors += 1;
+          await ctx.emit('scout', 'plan_failed', `Could not plan new searches: ${errorMessage(error)}`, { level: 'warn' });
+          break;
+        }
+        const done = new Set(used.map((q) => q.toLowerCase()));
+        more = more.filter((q) => !done.has(q.toLowerCase()));
+        if (!more.length) break;
+        used.push(...more);
+        batch = more.flatMap((q) => localizedQueries(q, params.countries, strict));
+        if (!batch.length) break;
+        await ctx.emit('scout', 'plan_ready', `${more.length} new searches: “${more.slice(0, 4).join('”, “')}”${more.length > 4 ? ` and ${more.length - 4} more` : ''}`, {
+          level: 'success',
+          data: { queries: more },
+        });
       }
       updateAgent('scout', { status: 'waiting', currentTask: 'Done for this run', active: null, queued: [] });
       await researchers.drain();

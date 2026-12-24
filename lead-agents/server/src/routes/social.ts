@@ -65,8 +65,12 @@ export function serializeInteraction(i: SocialInteraction) {
     id: i.id,
     platform: i.platform,
     accountId: i.accountId,
+    mailboxId: i.mailboxId,
     kind: i.kind,
     authorName: i.authorName,
+    /** Email: the sender's address and the subject. */
+    fromEmail: i.platform === 'email' ? i.authorId : null,
+    subject: i.subject,
     text: i.text,
     context: i.context,
     receivedAt: i.receivedAt.toISOString(),
@@ -87,14 +91,14 @@ export function serializeInteraction(i: SocialInteraction) {
 
 const inboxQuery = z.object({ status: z.enum(['open', 'SENT', 'IGNORED', 'all']).default('open') });
 const pagePick = z.object({ organizationUrn: z.string().trim().min(5).max(200) });
-const itemPatch = z.object({ replyText: z.string().max(2000).optional(), status: z.enum(['IGNORED', 'DRAFTED']).optional() });
+const itemPatch = z.object({ replyText: z.string().max(4000).optional(), status: z.enum(['IGNORED', 'DRAFTED']).optional() });
 const actionBody = z.object({ action: z.enum(['like', 'hide', 'unhide', 'delete']) });
 const accountPatch = z.object({
   enabled: z.boolean().optional(),
   dailyLimit: z.number().int().min(1).max(100).optional(),
   minGapMinutes: z.number().int().min(0).max(24 * 60).optional(),
 });
-const sendBody = z.object({ replyText: z.string().trim().min(1, 'Write a reply first').max(2000) });
+const sendBody = z.object({ replyText: z.string().trim().min(1, 'Write a reply first').max(4000) });
 
 async function loadItem(id: string, brandId: string) {
   const item = await prisma.socialInteraction.findFirst({ where: { id, brandId } });
@@ -178,12 +182,13 @@ export async function socialRoutes(app: FastifyInstance) {
       const { status } = inboxQuery.parse(request.query ?? {});
       const where =
         status === 'open' ? { brandId, status: { in: ['NEW', 'DRAFTED', 'FAILED'] } } : status === 'all' ? { brandId } : { brandId, status };
-      const [items, open, leads] = await Promise.all([
+      const [items, open, leads, mailboxes] = await Promise.all([
         prisma.socialInteraction.findMany({ where, orderBy: { receivedAt: 'desc' }, take: 200 }),
         prisma.socialInteraction.count({ where: { brandId, status: { in: ['NEW', 'DRAFTED', 'FAILED'] } } }),
         prisma.socialInteraction.count({ where: { brandId, isLead: true, status: { in: ['NEW', 'DRAFTED', 'FAILED'] } } }),
+        prisma.smtpAccount.findMany({ where: { brandId, readInbox: true }, select: { id: true, label: true, fromEmail: true } }),
       ]);
-      return { items: items.map(serializeInteraction), open, leads, syncMinutes: config.INBOX_SYNC_MINUTES };
+      return { items: items.map(serializeInteraction), open, leads, mailboxes, syncMinutes: config.INBOX_SYNC_MINUTES };
     } catch (error) {
       return fail(reply, error);
     }

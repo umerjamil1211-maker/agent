@@ -35,6 +35,9 @@ const schema = z.object({
   // Model calls in flight at once across every brand's run (more wait in a fair queue).
   // Empty: 3 for a local model, 8 for OpenAI.
   LLM_CONCURRENCY: z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().int().min(1).max(32).optional()),
+  // Seconds one model call may take before it is cut and retried once. Empty: 120 for a local model, 90 for OpenAI.
+  // Raise it for a slow local model (experts on the CPU read long prompts at ~20 tokens/s).
+  LLM_TIMEOUT_SECONDS: z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().int().min(10).max(1800).optional()),
 
   // openai = OpenAI's built-in web search (uses OPENAI_API_KEY / OPENAI_MODEL, no extra key; not with OPENAI_BASE_URL).
   // searxng = your own free SearXNG instance at SEARXNG_URL (no key, no cost).

@@ -56,7 +56,7 @@ const DEFINITIONS: Record<AgentKey, { name: string; role: string; worker: string
   linkedin: { name: 'LinkedIn agent', role: 'Finds authors in your niche on LinkedIn and matches every lead to a public LinkedIn profile', worker: 'LinkedIn' },
   scout: { name: 'Lead scout', role: 'Searches every lead source in parallel and turns contacts printed in the records into instant leads', worker: 'Scout' },
   researcher: { name: 'Lead researcher', role: 'Finds the published email and phone of every lead the scout could not contact', worker: 'Researcher' },
-  phone: { name: 'Phone hunter', role: 'Searches trial registries, faculty profiles and the open web for every author’s phone number', worker: 'Phone hunter' },
+  phone: { name: 'Phone & email hunter', role: 'Searches the web, registries and directory pages for the phone (and a business’s email) of every lead that lacks one', worker: 'Phone & email hunter' },
   analyst: { name: 'Research analyst', role: 'Checks the evidence and matches the brand’s services to each lead', worker: 'Analyst' },
   qualifier: { name: 'CRM qualification', role: 'Removes duplicates and applies the qualification rules', worker: 'Qualifier' },
   outreach: { name: 'Outreach agent', role: 'Writes a personalised draft for human review', worker: 'Writer' },

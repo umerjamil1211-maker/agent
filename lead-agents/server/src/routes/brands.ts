@@ -1,5 +1,5 @@
 import { normalizeNetworks } from '../lib/socials.js';
-import { MAX_SOURCE_LINKS, normalizeSourceLinks } from '../lib/source-links.js';
+import { invalidSourceLinks, MAX_SOURCE_LINKS, normalizeSourceLinks, wantsLinksOnly } from '../lib/source-links.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { bus } from '../events/bus.js';
@@ -43,6 +43,8 @@ const brandCreate = z.object({
   webSearch: z.boolean().optional(),
   /** Sites to look for leads on first (a directory, a Facebook group ...); optional. */
   sourceLinks: z.array(z.string().trim().max(500)).max(MAX_SOURCE_LINKS).optional(),
+  /** On: leads only from sourceLinks, no AI-planned web searches. */
+  linksOnly: z.boolean().optional(),
   /** What every agent of this brand should follow (stored as the "All agents" instructions). */
   instructions: instructionsSchema.optional(),
   /** Read the website with the Source strategist right away (default on). */
@@ -61,6 +63,8 @@ const brandUpdate = z.object({
   socials: z.array(z.string().trim().max(20)).max(10).optional(),
   webSearch: z.boolean().optional(),
   sourceLinks: z.array(z.string().trim().max(500)).max(MAX_SOURCE_LINKS).optional(),
+  /** On: leads only from sourceLinks, no AI-planned web searches. */
+  linksOnly: z.boolean().optional(),
   senderName: z.string().trim().max(80).nullable().optional(),
   address: z.string().trim().max(200).nullable().optional(),
   logoUrl: z
@@ -140,6 +144,9 @@ export async function workspaces() {
           countries: normalizeCountryCodes(b.countries).map((code) => ({ code, name: anyCountryName(code) ?? code })),
           socials: normalizeNetworks(b.socials),
           webSearch: b.webSearch,
+          linksOnly: b.linksOnly,
+          /** In force for runs: the switch, or the instructions say "only on this link". */
+          linksOnlyActive: wantsLinksOnly(normalizeSourceLinks(b.sourceLinks), b.linksOnly, [parseInstructions(b.instructions)]),
           sourceLinks: normalizeSourceLinks(b.sourceLinks),
           instructions: parseInstructions(b.instructions),
           channels: {
@@ -232,13 +239,15 @@ export async function brandRoutes(app: FastifyInstance) {
   app.post('/api/brands', async (request, reply) => {
     try {
       const body = brandCreate.parse(request.body ?? {});
+      const badLinks = invalidSourceLinks(body.sourceLinks ?? []);
+      if (badLinks.length) return reply.code(400).send({ error: `Not a valid link: ${badLinks.join(', ')}. Paste the full address, e.g. https://www.example.com/page` });
       const websiteUrl = normalizeWebsite(body.websiteUrl);
       const category = await prisma.category.findUnique({ where: { id: body.categoryId } });
       if (!category) return reply.code(404).send({ error: 'Category not found' });
       const slug = await uniqueSlug(body.name, async (s) => (await prisma.brand.count({ where: { slug: s } })) > 0);
       const position = await prisma.brand.count({ where: { categoryId: category.id } });
       const brand = await prisma.brand.create({
-        data: { categoryId: category.id, name: body.name, slug, websiteUrl, color: body.color ?? category.color, position, senderName: `The ${body.name} team`, countries: normalizeCountryCodes(body.countries), socials: normalizeNetworks(body.socials), webSearch: body.webSearch ?? true, sourceLinks: normalizeSourceLinks(body.sourceLinks), instructions: mergeInstructions({}, body.instructions ?? {}) },
+        data: { categoryId: category.id, name: body.name, slug, websiteUrl, color: body.color ?? category.color, position, senderName: `The ${body.name} team`, countries: normalizeCountryCodes(body.countries), socials: normalizeNetworks(body.socials), webSearch: body.webSearch ?? true, sourceLinks: normalizeSourceLinks(body.sourceLinks), linksOnly: body.linksOnly ?? false, instructions: mergeInstructions({}, body.instructions ?? {}) },
       });
       await bus.event({ brandId: brand.id, agent: 'system', type: 'brand_created', level: 'success', message: `${brand.name} added to ${category.name}` });
       if (body.analyze) await startStrategy(brand.id, websiteUrl);
@@ -252,6 +261,8 @@ export async function brandRoutes(app: FastifyInstance) {
   app.patch<{ Params: { id: string } }>('/api/brands/:id', async (request, reply) => {
     try {
       const body = brandUpdate.parse(request.body ?? {});
+      const badLinks = invalidSourceLinks(body.sourceLinks ?? []);
+      if (badLinks.length) return reply.code(400).send({ error: `Not a valid link: ${badLinks.join(', ')}. Paste the full address, e.g. https://www.example.com/page` });
       const existing = await prisma.brand.findUnique({ where: { id: request.params.id } });
       if (!existing) return reply.code(404).send({ error: 'Brand not found' });
       if (body.categoryId && !(await prisma.category.count({ where: { id: body.categoryId } }))) return reply.code(404).send({ error: 'Category not found' });

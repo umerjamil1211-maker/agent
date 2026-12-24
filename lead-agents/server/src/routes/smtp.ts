@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { BrandNotFound, getBrand, resolveBrandId } from '../lib/brands.js';
 import { prisma } from '../lib/db.js';
+import { imapHostFor, verifyImap } from '../lib/email-inbox.js';
 import { MAX_SMTP_ACCOUNTS, usageByAccount, verifyAccount } from '../lib/mailer.js';
 import { encryptSecret } from '../lib/secret.js';
 import { errorMessage } from '../lib/util.js';
@@ -19,6 +20,10 @@ const accountBody = z.object({
   fromName: z.string().trim().max(120).optional().nullable(),
   dailyLimit: z.number().int().min(1).max(100_000),
   enabled: z.boolean().optional(),
+  /** Read this mailbox's inbox over IMAP with the same login. */
+  readInbox: z.boolean().optional(),
+  imapHost: z.string().trim().max(255).optional().nullable(),
+  imapPort: z.number().int().min(1).max(65535).optional(),
 });
 
 
@@ -64,6 +69,12 @@ function serialize(account: SmtpAccount, sentLast24h: number) {
     lastUsedAt: account.lastUsedAt?.toISOString() ?? null,
     sentLast24h,
     remaining: Math.max(0, account.dailyLimit - sentLast24h),
+    readInbox: account.readInbox,
+    imapHost: account.imapHost,
+    imapHostUsed: imapHostFor(account),
+    imapPort: account.imapPort,
+    imapCheckedAt: account.imapCheckedAt?.toISOString() ?? null,
+    imapError: account.imapError,
     state: !account.enabled ? 'disabled' : paused ? 'paused' : limitReached ? 'limit' : 'ready',
   };
 }
@@ -126,6 +137,9 @@ export async function smtpRoutes(app: FastifyInstance) {
           fromName: blankToNull(body.fromName),
           dailyLimit: body.dailyLimit,
           enabled: body.enabled ?? true,
+          readInbox: body.readInbox ?? false,
+          imapHost: blankToNull(body.imapHost),
+          imapPort: body.imapPort ?? 993,
           position: (last?.position ?? -1) + 1,
         },
       });
@@ -139,14 +153,20 @@ export async function smtpRoutes(app: FastifyInstance) {
   app.patch<{ Params: { id: string } }>('/api/smtp/:id', async (request, reply) => {
     try {
       const body = updateBody.parse(request.body ?? {});
-      const { password, username, fromName, ...rest } = body;
+      const { password, username, fromName, imapHost, readInbox, ...rest } = body;
       const brandId = await accountBrand(request.params.id);
+      const before = await prisma.smtpAccount.findUnique({ where: { id: request.params.id }, select: { readInbox: true } });
       await prisma.smtpAccount.update({
         where: { id: request.params.id },
         data: {
           ...rest,
           ...(username !== undefined ? { username: blankToNull(username) } : {}),
           ...(fromName !== undefined ? { fromName: blankToNull(fromName) } : {}),
+          ...(imapHost !== undefined ? { imapHost: blankToNull(imapHost) } : {}),
+          ...(readInbox !== undefined ? { readInbox } : {}),
+          // Switched on (again): start from what arrives now, not from where it stopped long ago.
+          ...(readInbox && !before?.readInbox ? { imapLastUid: null, imapUidValidity: null, imapError: null } : {}),
+          ...(imapHost !== undefined || rest.imapPort || password || username !== undefined ? { imapError: null } : {}),
           // An empty password field keeps the saved one.
           ...(password ? { passwordEnc: encryptSecret(password) } : {}),
           // Changing the connection settings gives the account a fresh start.
@@ -199,6 +219,17 @@ export async function smtpRoutes(app: FastifyInstance) {
     try {
       await verifyAccount(account);
       await prisma.smtpAccount.update({ where: { id: account.id }, data: { lastError: null, lastErrorAt: null } });
+      if (account.readInbox) {
+        try {
+          await verifyImap(account);
+          await prisma.smtpAccount.update({ where: { id: account.id }, data: { imapError: null } });
+        } catch (error) {
+          const message = errorMessage(error).slice(0, 500);
+          await prisma.smtpAccount.update({ where: { id: account.id }, data: { imapError: message } });
+          return { ok: false, message: `Sending works, but reading the inbox failed: ${message}` };
+        }
+        return { ok: true, message: `Connected to ${account.host} (sending) and ${imapHostFor(account)} (inbox) and logged in` };
+      }
       return { ok: true, message: `Connected to ${account.host} and logged in` };
     } catch (error) {
       const message = errorMessage(error).slice(0, 500);

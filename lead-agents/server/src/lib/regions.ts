@@ -28,6 +28,16 @@ export function countryName(code: string): string {
 
 const displayNames = new Intl.DisplayNames(['en'], { type: 'region' });
 
+/** Codes people (and the model) write that are not the ISO2 code: UK is GB, EL is GR. */
+const COUNTRY_ALIASES: Record<string, string> = { UK: 'GB', EL: 'GR' };
+
+/** The ISO2 code of a country code as written ("uk" -> "GB"), or undefined when it is not a country. */
+export function isoCountry(code: string | null | undefined): string | undefined {
+  const upper = (code ?? '').trim().toUpperCase();
+  const iso = COUNTRY_ALIASES[upper] ?? upper;
+  return anyCountryName(iso) ? iso : undefined;
+}
+
 /** English name of any ISO2 country code, or undefined when it is not a country. */
 export function anyCountryName(code: string): string | undefined {
   const upper = code.trim().toUpperCase();
@@ -46,7 +56,7 @@ export function anyCountryName(code: string): string | undefined {
  * Unlike the paper search, an empty list stays empty: the searches then run without a country.
  */
 export function normalizeCountryCodes(input: readonly string[] | null | undefined): string[] {
-  return [...new Set((input ?? []).map((c) => c.trim().toUpperCase()))].filter((c) => anyCountryName(c)).slice(0, 12);
+  return [...new Set((input ?? []).map((c) => isoCountry(c)).filter((c): c is string => Boolean(c)))].slice(0, 12);
 }
 
 /**

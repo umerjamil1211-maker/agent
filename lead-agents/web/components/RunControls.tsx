@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Compass, Minus, Plus, Search } from 'lucide-react';
+import { Compass, Link2, Minus, Plus, ScrollText, Search } from 'lucide-react';
 import { post } from '@/lib/api';
 import type { Connection } from '@/lib/useLive';
 import type { RunInfo, ServerState, SocialNetwork } from '@/lib/types';
@@ -20,6 +20,23 @@ interface Props {
 }
 
 const SINCE_OPTIONS = [30, 60, 90, 180];
+
+type WebSource = 'web' | 'linkedin' | 'social';
+/** The order a web brand's sources run in when several are picked. */
+const WEB_SOURCES: WebSource[] = ['web', 'linkedin', 'social'];
+const SOURCE_LABEL: Record<WebSource, string> = { web: 'Web search', linkedin: 'LinkedIn', social: 'Social media' };
+
+/** "amazon.com/s?k=kindle+ebooks…" from a long link. */
+function shortLink(url: string): string {
+  try {
+    const u = new URL(url);
+    const k = u.searchParams.get('k') ?? u.searchParams.get('q');
+    const path = u.pathname.replace(/\/$/, '');
+    return `${u.hostname.replace(/^www\./, '')}${path}${k ? ` · “${k}”` : ''}`;
+  } catch {
+    return url;
+  }
+}
 
 // The search is limited to the Gulf states; the server enforces the same list.
 const GULF_COUNTRIES = [
@@ -40,10 +57,11 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
   const [maxLeads, setMaxLeads] = useState(10);
   const [sinceDays, setSinceDays] = useState(60);
   const [researchers, setResearchers] = useState(4);
+  const [scouts, setScouts] = useState(4);
   const [phoneHunters, setPhoneHunters] = useState(3);
   const [source, setSource] = useState<'papers' | 'linkedin'>('papers');
-  // A web brand finds customers with web searches, or decision makers on LinkedIn.
-  const [webSource, setWebSource] = useState<'web' | 'linkedin' | 'social'>('web');
+  // A web brand's sources, run one after another (web search, then LinkedIn, then social media).
+  const [picked, setPicked] = useState<WebSource[]>(['web']);
   const [networks, setNetworks] = useState<SocialNetwork[]>(DEFAULT_NETWORKS);
   // Posts asking for the brand's service, business pages, or both.
   const [find, setFind] = useState<'both' | 'posts' | 'pages'>('both');
@@ -56,6 +74,18 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
   // Web search switched off for the brand (Edit brand): every run is a social media run.
   const socialOnly = web && server?.brand?.webSearch === false;
   const queries = server?.defaults.queries ?? [];
+  // The brand's links, and whether its instructions (or the switch) say to search only them.
+  const links = server?.brand?.sourceLinks ?? [];
+  const linksOnly = web && !socialOnly && Boolean(server?.brand?.linksOnly) && links.length > 0;
+  const linkedinOk = Boolean(server?.linkedin?.search ?? linkedinReady);
+  /** Why a source cannot run for this brand, or null. */
+  const offReason = (s: WebSource): string | null => {
+    if (s === 'web') return socialOnly ? 'Web search is off for this brand: turn it on in Edit brand' : null;
+    if (linksOnly) return 'The brand’s instructions say: only its links';
+    if (s === 'linkedin') return socialOnly ? 'Web search is off for this brand' : !linkedinOk ? 'Needs web search: set SEARCH_API_KEY in server/.env' : null;
+    return null;
+  };
+  const order = WEB_SOURCES.filter((s) => picked.includes(s) && !offReason(s));
   // The brand's own countries when the team set them (a papers brand: the Gulf ones among them).
   const locked = Boolean(server?.defaults.countriesLocked);
   const marketCountries = web || locked ? (server?.defaults.countries ?? []) : GULF_COUNTRIES;
@@ -72,6 +102,7 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
     setSinceDays(server.defaults.sinceDays);
     if (server.defaults.team) {
       setResearchers(server.defaults.team.researchers);
+      if (server.defaults.team.scouts) setScouts(server.defaults.team.scouts);
       setPhoneHunters(server.defaults.team.phoneHunters);
     }
   }, [server]);
@@ -81,9 +112,11 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
   useEffect(() => {
     setNetworks(brandSocials ? (brandSocials.split(',') as SocialNetwork[]) : DEFAULT_NETWORKS);
   }, [server?.brand?.id, brandSocials]);
+  // Each brand opens with the sources its settings allow: only its links, social only, or web search.
+  const brandKey = `${server?.brand?.id ?? ''}|${socialOnly}|${linksOnly}`;
   useEffect(() => {
-    if (socialOnly) setWebSource('social');
-  }, [socialOnly]);
+    setPicked(socialOnly ? ['social'] : ['web']);
+  }, [brandKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A plan applied on the Lead sources page replaces the run's topics and sources.
   const defaultTopics = server?.defaults.topics.join(', ') ?? '';
@@ -121,35 +154,30 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
     }
   };
 
+  const needsPlan = web && order[0] === 'web' && !queries.length && !links.length;
   const start = () => {
-    if (web && webSource === 'social') {
+    if (web) {
+      if (!order.length) return onError('Pick at least one place to find customers on');
+      if (needsPlan) {
+        onPlanSources();
+        setOpen(false);
+        return;
+      }
+      // The first source runs now; the others follow, each after the leads still missing.
       return act('/api/runs/start', {
         mode: 'live',
-        source: 'social',
+        source: order[0],
+        then: order.slice(1),
         networks,
         find,
         topics: niches.split(',').map((t) => t.trim()).filter((t) => t.length >= 2).slice(0, 10),
         countries,
         maxLeads,
         researchers,
+        scouts,
+        phoneHunters,
       });
     }
-    if (web && webSource === 'linkedin') {
-      return act('/api/runs/start', {
-        mode: 'live',
-        source: 'linkedin',
-        topics: niches.split(',').map((t) => t.trim()).filter((t) => t.length >= 2).slice(0, 10),
-        countries,
-        maxLeads,
-        researchers,
-      });
-    }
-    if (web && !queries.length) {
-      onPlanSources();
-      setOpen(false);
-      return;
-    }
-    if (web) return act('/api/runs/start', { mode: 'live', source: 'web', countries, maxLeads, researchers });
     return act('/api/runs/start', {
       mode,
       topics: topics.split(',').map((t) => t.trim()).filter((t) => t.length >= 2).slice(0, 10),
@@ -180,18 +208,21 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
         <div className="hidden text-right text-xs leading-tight text-ink-muted sm:block">
           <div className="font-medium text-ink">
             {paused ? 'Paused' : 'Running'} · {run.mode === 'DEMO' ? 'demo' : run.params?.source === 'linkedin' ? 'LinkedIn' : run.params?.source === 'social' ? 'social media' : run.params?.source === 'web' ? 'web search' : 'live'}
+            {Array.isArray(run.params?.then) && (run.params.then as WebSource[]).length > 0 && (
+              <span className="font-normal text-ink-muted"> → then {(run.params.then as WebSource[]).map((x) => SOURCE_LABEL[x] ?? x).join(' → ')}</span>
+            )}
           </div>
           <div className="tabular-nums">
             {run.stats?.target ? (
               <>
                 <span className="font-medium text-brand-700">
-                  {Math.min(run.stats.qualified ?? 0, run.stats.target)} / {run.stats.target} leads
+                  {Math.min((run.stats.qualified ?? 0) + (run.stats.needsContact ?? 0), run.stats.target)} / {run.stats.target} leads
                 </span>{' '}
-                · {run.stats.enriched ?? 0} {run.params?.source === 'web' || web ? 'businesses' : 'authors'} checked
+                · {run.stats.rejected ?? 0} rejected · {run.stats.enriched ?? 0} {run.params?.source === 'web' || web ? 'businesses' : 'authors'} checked
               </>
             ) : (
               <>
-                {run.stats?.qualified ?? 0} qualified · {run.stats?.needsContact ?? 0} need contact
+                {run.stats?.qualified ?? 0} qualified · {run.stats?.rejected ?? 0} rejected · {run.stats?.needsContact ?? 0} need contact
               </>
             )}
           </div>
@@ -231,69 +262,143 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
       </div>
 
       {open && server && (
-        <div className="absolute right-0 top-11 z-30 w-[380px] animate-fadein rounded-xl bg-card p-4 shadow-pop ring-1 ring-line">
-          <div className="text-sm font-semibold text-ink">Run settings</div>
+        <div className="absolute right-0 top-11 z-30 flex max-h-[calc(100vh-5.5rem)] w-[420px] max-w-[calc(100vw-1.5rem)] animate-fadein flex-col overflow-hidden rounded-xl bg-card shadow-pop ring-1 ring-line">
+          <div className="flex items-baseline justify-between gap-3 border-b border-line px-4 py-3">
+            <div className="text-sm font-semibold text-ink">Run settings</div>
+            {server.brand && <div className="truncate text-xs text-ink-muted">{server.brand.name}</div>}
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-3">
 
           {web && (
             <>
-              <span className="mt-3 block text-xs font-medium text-ink-soft" id="web-source-label">
-                Find customers on
+              <BrandBrief
+                name={server.brand?.name ?? 'This brand'}
+                instructions={server.brand?.instructions ?? ''}
+                links={links}
+                linksOnly={linksOnly}
+                socialOnly={socialOnly}
+                networks={networks}
+              />
+
+              <span className="mt-4 block text-xs font-medium text-ink-soft" id="web-source-label">
+                Find customers on <span className="font-normal text-ink-muted">(pick one or more)</span>
               </span>
-              <div className="mt-1 grid grid-cols-3 gap-1 rounded-lg bg-canvas p-1 ring-1 ring-inset ring-line" role="group" aria-labelledby="web-source-label">
-                {(['web', 'linkedin', 'social'] as const).map((s) => {
-                  const off = socialOnly && s !== 'social';
-                  const disabled = off || (s === 'linkedin' && !(server?.linkedin?.search ?? linkedinReady));
+              <div className="mt-1.5 space-y-1.5" role="group" aria-labelledby="web-source-label">
+                {WEB_SOURCES.map((s) => {
+                  const off = offReason(s);
+                  const on = !off && picked.includes(s);
+                  const step = order.indexOf(s);
+                  const sub =
+                    off ??
+                    (s === 'web'
+                      ? linksOnly
+                        ? `Only your ${links.length} link${links.length === 1 ? '' : 's'}, read page by page. No other searches.`
+                        : `${links.length ? `Your ${links.length} link${links.length === 1 ? '' : 's'} first, then ` : ''}${queries.length ? `${queries.length} AI-planned searches` : links.length ? 'no AI searches planned yet' : 'no searches planned yet'}`
+                      : s === 'linkedin'
+                        ? 'Public profiles of the people who buy (founders, owners, heads of teams)'
+                        : `Posts asking for the service and business pages on ${networkList(networks)}`);
                   return (
                     <button
                       key={s}
                       type="button"
-                      aria-pressed={webSource === s}
-                      disabled={disabled}
-                      onClick={() => setWebSource(s)}
-                      title={off ? 'Web search is off for this brand: turn it on in Edit brand' : disabled ? 'Needs web search: set SEARCH_API_KEY (or SEARXNG_URL / OPENAI_API_KEY) in server/.env' : undefined}
+                      role="checkbox"
+                      aria-checked={on}
+                      disabled={Boolean(off)}
+                      onClick={() => setPicked((list) => (list.includes(s) ? list.filter((x) => x !== s) : [...list, s]))}
+                      title={off ?? undefined}
                       className={cx(
-                        'inline-flex h-8 items-center justify-center gap-1.5 rounded-md text-[13px] font-medium transition-colors',
-                        webSource === s ? 'bg-card text-ink shadow-card ring-1 ring-line' : 'text-ink-muted hover:text-ink',
-                        disabled && 'cursor-not-allowed opacity-50 hover:text-ink-muted',
+                        'flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left ring-1 ring-inset transition-colors',
+                        on ? 'bg-brand-50 ring-brand-400 dark:bg-brand-500/10' : 'ring-line hover:bg-canvas',
+                        off && 'cursor-not-allowed opacity-55 hover:bg-transparent',
                       )}
                     >
-                      {s === 'linkedin' ? <IconLinkedIn size={13} className="text-[#0a66c2]" /> : s === 'social' ? <IconInstagram size={13} className="text-[#d62976]" /> : <Search className="h-3 w-3" />}
-                      {s === 'web' ? 'Web search' : s === 'linkedin' ? 'LinkedIn' : 'Social media'}
+                      <span
+                        className={cx(
+                          'mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded border text-[10px] font-bold',
+                          on ? 'border-brand-600 bg-brand-600 text-white' : 'border-line bg-card',
+                        )}
+                        aria-hidden
+                      >
+                        {on ? (order.length > 1 ? step + 1 : '✓') : ''}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
+                          {s === 'linkedin' ? <IconLinkedIn size={13} className="text-[#0a66c2]" /> : s === 'social' ? <IconInstagram size={13} className="text-[#d62976]" /> : <Search className="h-3 w-3" />}
+                          {SOURCE_LABEL[s]}
+                        </span>
+                        <span className={cx('mt-0.5 block text-[11.5px] leading-snug', off ? 'text-amber-700 dark:text-amber-400' : 'text-ink-muted')}>{sub}</span>
+                      </span>
                     </button>
                   );
                 })}
               </div>
-              {socialOnly && (
+              {order.length > 1 && (
                 <p className="mt-1.5 text-[11.5px] leading-snug text-ink-muted">
-                  Web search is off for this brand: leads come only from its social networks, with the email or phone the post or page prints.
+                  One after another: {order.map((s) => SOURCE_LABEL[s]).join(' → ')}. When one ends short of {maxLeads} leads, the next looks for the ones still missing.
                 </p>
+              )}
+
+              {order.includes('web') && (
+                <div className="mt-4">
+                  <div className="flex items-baseline justify-between">
+                    <span className="text-xs font-medium text-ink-soft">{linksOnly ? 'Your links (only these)' : 'Web search'}</span>
+                    {!linksOnly && (
+                      <button type="button" onClick={() => { setOpen(false); onPlanSources(); }} className="text-xs text-brand-600 hover:underline">
+                        {queries.length ? 'Edit searches' : 'Plan with AI'}
+                      </button>
+                    )}
+                  </div>
+                  <ul className="mt-1.5 space-y-1 rounded-lg bg-canvas px-3 py-2 ring-1 ring-inset ring-line">
+                    {links.slice(0, 3).map((l) => (
+                      <li key={l} className="flex min-w-0 items-center gap-2 text-[12.5px] text-ink-soft" title={l}>
+                        <Link2 className="h-3 w-3 shrink-0 text-brand-600" />
+                        <span className="truncate">{shortLink(l)}</span>
+                      </li>
+                    ))}
+                    {links.length > 3 && <li className="text-[11.5px] text-ink-muted">and {links.length - 3} more links</li>}
+                    {!linksOnly &&
+                      queries.slice(0, links.length ? 3 : 4).map((q) => (
+                        <li key={q} className="flex min-w-0 items-center gap-2 text-[12.5px] text-ink-soft">
+                          <Search className="h-3 w-3 shrink-0 text-ink-muted" />
+                          <span className="truncate">{q}</span>
+                        </li>
+                      ))}
+                    {!linksOnly && queries.length > (links.length ? 3 : 4) && <li className="text-[11.5px] text-ink-muted">and {queries.length - (links.length ? 3 : 4)} more searches</li>}
+                    {!links.length && !queries.length && (
+                      <li className="text-[12.5px] leading-relaxed text-ink-soft">No searches planned yet. The Source strategist reads the website and plans the Google searches that find its customers.</li>
+                    )}
+                  </ul>
+                  <p className="mt-1.5 text-[11.5px] leading-relaxed text-ink-muted">
+                    {linksOnly
+                      ? 'The brand’s instructions say to search only these links: the scouts read every page of them and nothing else. A broken or wrong link stops the run with an error. Each lead’s email and phone is then looked up on the wider web.'
+                      : 'Searches are checked against the brand’s instructions before they run; one that does not follow them is replaced.'}
+                  </p>
+                </div>
               )}
             </>
           )}
 
-          {web && webSource === 'linkedin' && (
-            <div className="mt-3">
+          {web && (order.includes('linkedin') || order.includes('social')) && (
+            <div className="mt-4">
               <label className="block text-xs font-medium text-ink-soft" htmlFor="niches">
-                Niches <span className="font-normal text-ink-muted">(optional, comma separated)</span>
+                {order.includes('social') ? 'Niches, or what buyers ask for' : 'Niches'} <span className="font-normal text-ink-muted">(optional, comma separated)</span>
               </label>
               <textarea
                 id="niches"
                 rows={2}
                 value={niches}
                 onChange={(e) => setNiches(e.target.value)}
-                placeholder="e.g. dental clinics, real estate agencies, e-commerce brands"
+                placeholder="e.g. dental clinics, logo designer, e-commerce brands"
                 className="mt-1 w-full resize-none rounded-lg border-0 bg-card px-3 py-2 text-[13px] text-ink ring-1 ring-inset ring-line placeholder:text-ink-muted focus:ring-2 focus:ring-brand-400"
               />
-              <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
-                The LinkedIn agent reads what {server.brand?.name ?? 'the brand'} sells from its website analysis, searches public LinkedIn profiles of the people who buy it (founders, owners, heads of the right team), rates each one for fit and drops competitors and job seekers. Researchers then read each company&apos;s own site for its email and phone. Leave niches empty to let the AI choose them.
-              </p>
+              <p className="mt-1 text-[11.5px] leading-relaxed text-ink-muted">Leave empty to let the AI choose from the website analysis and the brand’s instructions.</p>
             </div>
           )}
 
-          {web && webSource === 'social' && (
-            <div className="mt-3">
+          {web && order.includes('social') && (
+            <div className="mt-4">
               <span className="block text-xs font-medium text-ink-soft" id="find-label">
-                Look for
+                On social media, look for
               </span>
               <div className="mt-1 grid grid-cols-3 gap-1 rounded-lg bg-canvas p-1 ring-1 ring-inset ring-line" role="group" aria-labelledby="find-label">
                 {(
@@ -318,7 +423,7 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
                 ))}
               </div>
               <span className="mt-3 block text-xs font-medium text-ink-soft" id="networks-label">
-                Networks
+                Networks <span className="font-normal text-ink-muted">(the brand’s, from Edit brand)</span>
               </span>
               <div className="mt-1">
                 <SocialNetworkPicker labelledBy="networks-label" value={networks} onChange={setNetworks} required />
@@ -326,57 +431,7 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
               {find === 'pages' && networks.every((n) => n === 'linkedin' || n === 'reddit') && (
                 <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-400">LinkedIn and Reddit have no business pages to search: add Instagram, Facebook, X or TikTok.</p>
               )}
-              <label className="mt-3 block text-xs font-medium text-ink-soft" htmlFor="social-niches">
-                {find === 'pages' ? 'Business types' : find === 'posts' ? 'What buyers ask for' : 'What buyers ask for, or business types'}{' '}
-                <span className="font-normal text-ink-muted">(optional, comma separated)</span>
-              </label>
-              <textarea
-                id="social-niches"
-                rows={2}
-                value={niches}
-                onChange={(e) => setNiches(e.target.value)}
-                placeholder={find === 'pages' ? 'e.g. dental clinics, bakeries, boutique hotels' : find === 'posts' ? 'e.g. website, logo designer, ERP' : 'e.g. website, logo designer, dental clinics'}
-                className="mt-1 w-full resize-none rounded-lg border-0 bg-card px-3 py-2 text-[13px] text-ink ring-1 ring-inset ring-line placeholder:text-ink-muted focus:ring-2 focus:ring-brand-400"
-              />
-              <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
-                {find !== 'pages' && (
-                  <>
-                    The Lead scout finds public posts on {networkList(networks)} where someone asks for what {server?.brand?.name ?? 'the brand'} sells (“need a website”, “looking for a logo designer”), drops sellers and job seekers, and
-                    keeps the email or phone the post prints.{' '}
-                  </>
-                )}
-                {find !== 'posts' && <>It also finds public business pages that could buy, and researchers read each business&apos;s own website for its email and phone. </>}
-                Everything is read through Google: it never logs in to the networks. Leave the box empty to let the AI choose.
-              </p>
-            </div>
-          )}
-
-          {web && webSource === 'web' && (
-            <div className="mt-3">
-              <div className="flex items-baseline justify-between">
-                <span className="text-xs font-medium text-ink-soft">Web searches</span>
-                <button type="button" onClick={() => { setOpen(false); onPlanSources(); }} className="text-xs text-brand-600 hover:underline">
-                  {queries.length ? 'Edit' : 'Plan with AI'}
-                </button>
-              </div>
-              {queries.length ? (
-                <ul className="mt-1.5 space-y-1 rounded-lg bg-canvas px-3 py-2 ring-1 ring-inset ring-line">
-                  {queries.slice(0, 4).map((q) => (
-                    <li key={q} className="flex min-w-0 items-center gap-2 text-[12.5px] text-ink-soft">
-                      <Search className="h-3 w-3 shrink-0 text-ink-muted" />
-                      <span className="truncate">{q}</span>
-                    </li>
-                  ))}
-                  {queries.length > 4 && <li className="text-[11.5px] text-ink-muted">and {queries.length - 4} more</li>}
-                </ul>
-              ) : (
-                <div className="mt-1.5 rounded-lg bg-canvas px-3 py-2.5 text-[12.5px] leading-relaxed text-ink-soft ring-1 ring-inset ring-line">
-                  No searches planned yet. The Source strategist reads the brand&apos;s website and plans the Google searches that find its customers.
-                </div>
-              )}
-              <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
-                Scouts run each search, the model picks out possible customers on every result page, and researchers read each business&apos;s own site for its email and phone.
-              </p>
+              <p className="mt-1.5 text-[11.5px] leading-relaxed text-ink-muted">Everything is read through Google: it never logs in to the networks.</p>
             </div>
           )}
 
@@ -579,20 +634,21 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
           {mode === 'live' && (
             <div className="mt-3">
               <div className="text-xs font-medium text-ink-soft">Sub-agents working in parallel</div>
-              <div className={cx('mt-1.5 grid gap-3', web ? 'grid-cols-1' : 'grid-cols-2')}>
+              <div className={cx('mt-1.5 grid gap-1.5', web ? 'grid-cols-1' : 'grid-cols-2 gap-3')}>
+                {web && (order.includes('web') || order.includes('social')) && <TeamStepper label="Lead scouts" hint="run searches" value={scouts} min={1} max={10} onChange={setScouts} />}
                 <TeamStepper label="Researchers" hint={web ? 'read business sites' : 'find emails'} value={researchers} min={1} max={10} onChange={setResearchers} />
-                {!web && <TeamStepper label="Phone hunters" hint="find phones" value={phoneHunters} min={0} max={10} onChange={setPhoneHunters} />}
+                <TeamStepper label={web ? 'Phone & email hunters' : 'Phone hunters'} hint={web ? 'search the web when a site has none' : 'find phones'} value={web ? Math.max(1, phoneHunters) : phoneHunters} min={web ? 1 : 0} max={10} onChange={setPhoneHunters} />
               </div>
               <p className="mt-1.5 text-[11px] leading-relaxed text-ink-muted">
-                More sub-agents find leads faster but send more requests to the model at once.{web ? '' : ' With 0 phone hunters the researchers search phones themselves.'}
+                More sub-agents find leads faster but send more requests to the model and the search engine at once.{web ? ' When a business’s own site prints no phone or email, the phone & email hunters search the web and directory pages for them before the lead is dropped.' : ' With 0 phone hunters the researchers search phones themselves.'}
               </p>
             </div>
           )}
 
           {mode === 'live' && (
             <p className="mt-2 text-xs leading-relaxed text-ink-muted">
-              The run stops by itself after <span className="font-medium text-ink-soft">{maxLeads}</span> qualified leads. Every lead has at least a
-              published email or phone{web ? ', read from the business’s own pages.' : '. Every author is searched for a phone number; when none is published the lead goes on with its email.'}
+              The run stops by itself after <span className="font-medium text-ink-soft">{maxLeads}</span> leads that are qualified or need a contact (rejected leads still go to the CRM but do not count). Every lead has at least a
+              published email or phone{web ? ', from its own pages or, when they print none, from the wider web.' : '. Every author is searched for a phone number; when none is published the lead goes on with its email.'}
             </p>
           )}
 
@@ -604,13 +660,64 @@ export function RunControls({ brandId, server, run, connection, onError, onPlanS
             </ul>
           )}
 
-          <Button variant="primary" className="mt-4 w-full" disabled={busy} onClick={start}>
-            {web && webSource === 'web' && !queries.length ? <Compass className="h-3.5 w-3.5" /> : <IconPlay size={13} />}
-            {web && webSource === 'social' ? 'Start social media lead hunt' : web && webSource === 'linkedin' ? 'Start LinkedIn lead hunt' : web ? (queries.length ? 'Start web lead hunt' : 'Plan lead sources first') : `Start ${mode === 'demo' ? 'demo' : source === 'linkedin' ? 'LinkedIn' : 'live'} run`}
-          </Button>
+          </div>
+          <div className="border-t border-line bg-card px-4 py-3">
+            <Button variant="primary" className="w-full" disabled={busy || (web && !order.length)} onClick={start}>
+              {needsPlan ? <Compass className="h-3.5 w-3.5" /> : <IconPlay size={13} />}
+              {web
+                ? !order.length
+                  ? 'Pick where to find customers'
+                  : needsPlan
+                    ? 'Plan lead sources first'
+                    : order.length > 1
+                      ? `Start: ${order.map((s) => SOURCE_LABEL[s]).join(' → ')}`
+                      : linksOnly && order[0] === 'web'
+                        ? 'Start: only your links'
+                        : `Start ${SOURCE_LABEL[order[0]!].toLowerCase()} lead hunt`
+                : `Start ${mode === 'demo' ? 'demo' : source === 'linkedin' ? 'LinkedIn' : 'live'} run`}
+            </Button>
+          </div>
         </div>
       )}
     </div>
+  );
+}
+
+/** What the brand's own settings (Add / Edit brand) tell this run: its instructions, links and networks. */
+function BrandBrief({ name, instructions, links, linksOnly, socialOnly, networks }: { name: string; instructions: string; links: string[]; linksOnly: boolean; socialOnly: boolean; networks: SocialNetwork[] }) {
+  const text = instructions.replace(/https?:\/\/\S+/g, '(link)').replace(/\s+/g, ' ').trim();
+  return (
+    <div className="rounded-lg bg-canvas px-3 py-2.5 ring-1 ring-inset ring-line">
+      <div className="flex items-center gap-1.5 text-xs font-medium text-ink-soft">
+        <ScrollText className="h-3.5 w-3.5 text-ink-muted" />
+        Follows {name}&apos;s settings <span className="font-normal text-ink-muted">· change them in Edit brand</span>
+      </div>
+      {text ? (
+        <p className="mt-1 line-clamp-3 text-[12px] leading-snug text-ink" title={instructions}>
+          “{text}”
+        </p>
+      ) : (
+        <p className="mt-1 text-[12px] leading-snug text-ink-muted">No instructions: the agents follow the website analysis.</p>
+      )}
+      <div className="mt-2 flex flex-wrap gap-1">
+        <Chip tone={socialOnly ? 'warn' : 'on'}>{socialOnly ? 'Web search off' : 'Web search on'}</Chip>
+        {links.length > 0 && <Chip tone={linksOnly ? 'strong' : 'on'}>{linksOnly ? `Only ${links.length} link${links.length === 1 ? '' : 's'}` : `${links.length} link${links.length === 1 ? '' : 's'} first`}</Chip>}
+        <Chip tone="on">{networkList(networks)}</Chip>
+      </div>
+    </div>
+  );
+}
+
+function Chip({ tone, children }: { tone: 'on' | 'warn' | 'strong'; children: React.ReactNode }) {
+  return (
+    <span
+      className={cx(
+        'inline-flex h-5 items-center rounded-full px-2 text-[11px] font-medium ring-1 ring-inset',
+        tone === 'strong' ? 'bg-brand-600 text-white ring-brand-600' : tone === 'warn' ? 'bg-amber-50 text-amber-800 ring-amber-300 dark:bg-amber-500/10 dark:text-amber-300' : 'bg-card text-ink-soft ring-line',
+      )}
+    >
+      {children}
+    </span>
   );
 }
 

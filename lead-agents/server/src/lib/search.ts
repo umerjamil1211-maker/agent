@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import { isBlockedHost, looksLikeLogin } from './fetcher.js';
 import { llm } from './llm.js';
+import { sleep } from './util.js';
 
 export interface SearchResult {
   title: string;
@@ -119,18 +120,55 @@ const deadSerperKeys = new Set<string>();
  * One Serper search. When a key has no credits left or is refused, the next key is tried at once
  * and the dead key is skipped from then on; only when every key is used up does the run stop.
  */
+/** Serper allows 5 searches a second: every search in the process waits for its slot (4 a second). */
+const SERPER_GAP_MS = 250;
+let serperNext = 0;
+async function serperSlot(): Promise<void> {
+  const now = Date.now();
+  const at = Math.max(now, serperNext);
+  serperNext = at + SERPER_GAP_MS;
+  if (at > now) await sleep(at - now);
+}
+
+/** Quotes and "@" removed: the plain words, for a free Serper account that refuses some query patterns. */
+export function plainQuery(q: string): string {
+  return q.replace(/["“”]/g, '').replace(/(^|\s)@(?=\S)/g, '$1').replace(/\s+/g, ' ').trim();
+}
+
+const MAX_RATE_RETRIES = 4;
+
 async function serperSearch(body: Record<string, unknown>): Promise<z.infer<typeof serperResponse>> {
   const keys = serperKeys();
   let lastError: Error | undefined;
   for (const [i, key] of keys.entries()) {
     if (deadSerperKeys.has(key)) continue;
-    const response = await fetch('https://google.serper.dev/search', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': key },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (response.ok) return serperResponse.parse(await response.json());
+    let request = body;
+    let response: Awaited<ReturnType<typeof fetch>>;
+    for (let attempt = 0; ; attempt++) {
+      await serperSlot();
+      response = await fetch('https://google.serper.dev/search', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': key },
+        body: JSON.stringify(request),
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (response.ok) return serperResponse.parse(await response.json());
+      // Too many searches at once: wait and try again instead of losing the search.
+      if (response.status === 429 && attempt < MAX_RATE_RETRIES) {
+        await response.text().catch(() => '');
+        await sleep(1000 * (attempt + 1));
+        continue;
+      }
+      // "Query pattern not allowed for free accounts": the same words without quotes or "@".
+      if (response.status === 400 && typeof request.q === 'string' && plainQuery(request.q) !== request.q) {
+        const text = await response.clone().text().catch(() => '');
+        if (/pattern not allowed|not allowed for free/i.test(text)) {
+          request = { ...request, q: plainQuery(request.q) };
+          continue;
+        }
+      }
+      break;
+    }
     const error = await serperError(response);
     if (!(error instanceof SearchCreditsError)) throw error;
     deadSerperKeys.add(key);

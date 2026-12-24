@@ -8,7 +8,7 @@ import { logger } from '../lib/logger.js';
 import { instructionsBlock, type InstructionSource } from '../lib/instructions.js';
 import { parseStructured } from '../lib/llm.js';
 import { anyCountryName, TARGET_COUNTRY_CODES } from '../lib/regions.js';
-import { forgetBrand, getBrand, parseServices } from '../lib/brands.js';
+import { forgetBrand, getBrand, parseServices, type BrandInfo } from '../lib/brands.js';
 import { withBrand } from '../lib/brand-context.js';
 import { searchConfigured, searchWeb } from '../lib/search.js';
 import { errorMessage, truncate } from '../lib/util.js';
@@ -386,6 +386,37 @@ export async function planFromSite(
   }
   const web = await ask(WebPlanSchema, 'web_plan', WEB_PROMPT + extra, brief);
   return cleanPlan({ ...profile, engine, topics: [], sources: [], ideas: web.ideas, queries: web.queries, countries: only.length ? only : profile.countries }, ownHost);
+}
+
+/**
+ * More web searches for a run that is still short of its target: new searches that reach other
+ * customers than the ones this run already searched for.
+ */
+export async function planMoreWebSearches(brand: BrandInfo, used: readonly string[], only: readonly string[] = []): Promise<string[]> {
+  const today = new Date().toISOString().slice(0, 10);
+  const brief = [
+    `Today is ${today}: searches must find current news, so use this year, never an earlier one.`,
+    `Client: ${brand.name} (${brand.websiteUrl})`,
+    brand.summary ? `What it does: ${brand.summary}` : '',
+    `It sells: ${brand.services.map((s) => s.name).join(', ')}`,
+    brand.idealCustomers.length ? `Its customers: ${brand.idealCustomers.join('; ')}` : '',
+    brand.buyingSignals.length ? `Signs a customer needs it now: ${brand.buyingSignals.join('; ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const ask_ = `${brief}${onlyCountriesNote(only)}\n\nThese searches already ran in this run, and the team still needs more customers:\n- ${used.slice(-40).join('\n- ')}\n\nWrite 8 to 12 NEW searches that reach DIFFERENT customers: other buyer industries, other cities, other directories and member lists, other buying signals. Never repeat or merely reword a search above. Leave "ideas" empty.`;
+  const web = await ask(WebPlanSchema, 'web_plan_more', WEB_PROMPT + instructionsBlock(brand, 'strategist'), ask_);
+  const ownHost = (() => {
+    try {
+      return new URL(brand.websiteUrl).hostname;
+    } catch {
+      return undefined;
+    }
+  })();
+  const done = new Set(used.map((q) => q.toLowerCase()));
+  return cleanQueries(web.queries, ownHost)
+    .map((q) => q.query)
+    .filter((q) => !done.has(q.toLowerCase()));
 }
 
 /** Tells the planner the team wants leads from these countries only. */

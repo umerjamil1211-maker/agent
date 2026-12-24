@@ -5,7 +5,7 @@ import { parseStructured } from '../lib/llm.js';
 import { NETWORK_LABEL } from '../lib/socials.js';
 import type { SourceLink } from '../lib/source-links.js';
 import { truncate } from '../lib/util.js';
-import { brandBrief } from './web-hunter.js';
+import { avoidNote, brandBrief } from './web-hunter.js';
 
 /**
  * Plans the searches inside one link the team gave: what to look for on that site, following the
@@ -51,11 +51,13 @@ export function cleanLinkSearches(raw: string[]): string[] {
 }
 
 /** The searches to run on one link. Falls back to the brand's service names when the model gives none. */
-export async function planLinkSearches(brand: BrandInfo, link: SourceLink, pageTitle?: string): Promise<string[]> {
+export async function planLinkSearches(brand: BrandInfo, link: SourceLink, pageTitle?: string, avoid: readonly string[] = []): Promise<string[]> {
   const parsed = await parseStructured(PlanSchema, 'link_searches', [
     { role: 'system', content: linkPlanPrompt(brand) },
-    { role: 'user', content: linkLine(link, pageTitle) + instructionsReminder(brand, 'finder') },
+    { role: 'user', content: linkLine(link, pageTitle) + avoidNote(avoid, 'searches') + instructionsReminder(brand, 'finder') },
   ]);
-  const searches = cleanLinkSearches(parsed.searches);
-  return searches.length ? searches : cleanLinkSearches(brand.services.map((s) => s.name));
+  const done = new Set(avoid.map((a) => a.toLowerCase()));
+  const searches = cleanLinkSearches(parsed.searches).filter((s) => !done.has(s.toLowerCase()));
+  if (searches.length || avoid.length) return searches;
+  return cleanLinkSearches(brand.services.map((s) => s.name));
 }

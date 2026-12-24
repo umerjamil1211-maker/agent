@@ -1,10 +1,10 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { CircleAlert, Eye, EyeOff, Inbox as InboxIcon, Loader2, MessageSquare, RefreshCw, Send, Sparkles, ThumbsUp, Trash2, Undo2 } from 'lucide-react';
+import { CircleAlert, Eye, EyeOff, Inbox as InboxIcon, Loader2, Mail, MessageSquare, RefreshCw, Send, Sparkles, ThumbsUp, Trash2, Undo2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { relative } from '@/lib/format';
-import { errorText, marketing, type CommentAction, type InboxItem, type Intent } from '@/lib/marketing';
+import { errorText, marketing, type CommentAction, type InboxItem, type InboxMailbox, type Intent } from '@/lib/marketing';
 import { cn } from '@/lib/utils';
 import { IconFacebook, IconInstagram, IconLinkedIn } from '../icons';
 import { Badge } from '../ui/badge';
@@ -34,12 +34,16 @@ const NETWORK = {
   facebook: { label: 'Facebook', Icon: IconFacebook, tone: 'text-[#1877F2]' },
   instagram: { label: 'Instagram', Icon: IconInstagram, tone: 'text-[#C13584]' },
   linkedin: { label: 'LinkedIn', Icon: IconLinkedIn, tone: 'text-[#0A66C2]' },
+  email: { label: 'Email', Icon: ({ size, className }: { size?: number; className?: string }) => <Mail width={size} height={size} className={className} />, tone: 'text-muted-foreground' },
 } as const;
 
-/** Comments and messages from the connected accounts, each with the agent's reply draft to send. */
+/** Comments, messages and emails from the connected accounts, each with the agent's reply draft to send. */
 export function Inbox({ brandId, connected }: { brandId: string; connected: boolean }) {
   const { accounts } = useSocialAccounts(brandId);
-  const accountName = (id?: string | null) => (id ? accounts?.find((a) => a.id === id)?.name : undefined);
+  const [mailboxes, setMailboxes] = useState<InboxMailbox[]>([]);
+  const accountName = (item: InboxItem) =>
+    item.platform === 'email' ? mailboxes.find((m) => m.id === item.mailboxId)?.fromEmail : item.accountId ? accounts?.find((a) => a.id === item.accountId)?.name : undefined;
+  const ready = connected || mailboxes.length > 0;
   const [filter, setFilter] = useState<Filter>('open');
   const [items, setItems] = useState<InboxItem[] | null>(null);
   const [counts, setCounts] = useState({ open: 0, leads: 0, syncMinutes: 0 });
@@ -51,6 +55,7 @@ export function Inbox({ brandId, connected }: { brandId: string; connected: bool
       const r = await marketing.inbox(brandId, filter);
       setItems(r.items);
       setCounts({ open: r.open, leads: r.leads, syncMinutes: r.syncMinutes });
+      setMailboxes(r.mailboxes ?? []);
     } catch (error) {
       toast.error(errorText(error));
       setItems([]);
@@ -101,15 +106,15 @@ export function Inbox({ brandId, connected }: { brandId: string; connected: bool
             {counts.leads > 0 && <span className="font-medium text-brand-700">{counts.leads} possible lead(s) · </span>}
             {counts.syncMinutes > 0 ? `Checked every ${counts.syncMinutes} min` : 'Checked only when you press Check now'}
           </span>
-          <Button size="sm" variant="outline" onClick={sync} disabled={syncing || !connected}>
+          <Button size="sm" variant="outline" onClick={sync} disabled={syncing || !ready}>
             {syncing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />} Check now
           </Button>
         </div>
       </div>
 
-      {!connected && (
+      {!ready && (
         <p className="rounded-lg bg-amber-50 px-3 py-2.5 text-[13px] text-amber-800 ring-1 ring-inset ring-amber-200">
-          Connect the Facebook Page (Meta) or a LinkedIn company page under Connections: the inbox reads their comments and messages.
+          Connect the Facebook Page (Meta) or a LinkedIn company page under Connections, or turn on Read this inbox for a mailbox under SMTP accounts: the inbox reads their comments, messages and emails.
         </p>
       )}
       {problems.length > 0 && (
@@ -131,12 +136,12 @@ export function Inbox({ brandId, connected }: { brandId: string; connected: bool
         <div className="rounded-xl border border-dashed px-6 py-10 text-center">
           <InboxIcon className="mx-auto h-6 w-6 text-muted-foreground" />
           <p className="mt-2 text-sm font-medium">{filter === 'open' ? 'Nothing waiting for an answer' : 'Nothing here yet'}</p>
-          <p className="mt-1 text-[13px] text-muted-foreground">New comments and messages show up here with a reply the agent drafted.</p>
+          <p className="mt-1 text-[13px] text-muted-foreground">New comments, messages and emails show up here with a reply the agent drafted.</p>
         </div>
       ) : (
         <div className="space-y-3">
           {items.map((item) => (
-            <InboxCard key={item.id} brandId={brandId} item={item} account={accountName(item.accountId)} onChange={replace} />
+            <InboxCard key={item.id} brandId={brandId} item={item} account={accountName(item)} onChange={replace} />
           ))}
         </div>
       )}
@@ -169,8 +174,9 @@ function InboxCard({ brandId, item, account, onChange }: { brandId: string; item
       <header className="flex flex-wrap items-center gap-2 text-[13px]">
         <net.Icon size={14} className={net.tone} />
         <span className="font-medium">{item.authorName}</span>
+        {item.fromEmail && <span className="text-muted-foreground">&lt;{item.fromEmail}&gt;</span>}
         <span className="text-muted-foreground">
-          {item.kind === 'message' ? 'messaged' : 'commented'} on {account ?? net.label} · {relative(item.receivedAt)}
+          {item.kind === 'email' ? `emailed ${account ?? 'the brand mailbox'}` : `${item.kind === 'message' ? 'messaged' : 'commented'} on ${account ?? net.label}`} · {relative(item.receivedAt)}
         </span>
         {item.intent && <Badge variant={INTENT[item.intent].variant}>{INTENT[item.intent].label}</Badge>}
         {item.isLead && item.intent !== 'lead' && <Badge variant="success">Possible lead</Badge>}
@@ -180,9 +186,10 @@ function InboxCard({ brandId, item, account, onChange }: { brandId: string; item
         {item.removedAt && <Badge variant="danger">Deleted from {net.label}</Badge>}
       </header>
 
+      {item.subject && <p className="mt-2 text-[14px] font-semibold">{item.subject}</p>}
       {item.context && (
         <p className="mt-2 line-clamp-2 whitespace-pre-line border-l-2 border-border pl-2.5 text-xs text-muted-foreground">
-          {item.kind === 'message' ? item.context : `On our post: ${item.context}`}
+          {item.kind === 'comment' ? `On our post: ${item.context}` : item.context}
         </p>
       )}
       <p className="mt-2 whitespace-pre-line text-[14px] leading-relaxed">{item.text}</p>
@@ -199,7 +206,7 @@ function InboxCard({ brandId, item, account, onChange }: { brandId: string; item
         ) : (
           <>
             <Textarea
-              rows={3}
+              rows={item.kind === 'email' ? 8 : 3}
               value={reply}
               onChange={(e) => setReply(e.target.value)}
               placeholder={item.status === 'IGNORED' ? 'No reply drafted (spam or nothing to answer). Write one to answer anyway.' : 'Reply'}

@@ -10,11 +10,13 @@ import { MetaError } from '../lib/meta.js';
 import { asPage, directMessages, facebookComments, instagramComments, moderateMetaComment, sendMetaReply, type CommentAction, type InboxItem } from '../lib/meta-inbox.js';
 import { accountFor, accountPlatform, assertAllowed, linkedinAs, metaPageOf, recordAction, reportFailure, syncAccounts } from '../lib/social-accounts.js';
 import { errorMessage, truncate } from '../lib/util.js';
+import { emailBrands, sendEmailReply, syncEmail } from './email-inbox.js';
 
 /**
- * The social inbox of one brand: comments and direct messages from Facebook, Instagram and the
- * LinkedIn company page are fetched, the Social replier drafts an answer to each, and the operator
- * sends it (or ignores it). Nothing is ever sent without the operator pressing Send.
+ * The inbox of one brand: comments and direct messages from Facebook, Instagram and the LinkedIn
+ * company page, and emails to the brand mailboxes that have "Read inbox" on, are fetched; the
+ * Social replier drafts an answer to each, and the operator sends it (or ignores it). Nothing is
+ * ever sent without the operator pressing Send.
  */
 
 /** Drafts written per sync, so a flood of comments cannot tie up the model. */
@@ -131,7 +133,8 @@ export async function draftPending(brandId: string, limit = DRAFTS_PER_SYNC): Pr
         where: { id: item.id },
         data: {
           intent: draft.intent,
-          isLead: draft.isLead,
+          // An email from one of the brand's leads stays a lead whatever the draft says.
+          isLead: draft.isLead || item.isLead,
           summary: draft.summary,
           replyText: draft.reply || null,
           // Spam and "nothing to answer" are set aside, not answered; the operator can still reply.
@@ -151,7 +154,8 @@ export async function draftPending(brandId: string, limit = DRAFTS_PER_SYNC): Pr
 
 /** Fetch new comments and messages for one brand and draft their replies. */
 export async function syncInbox(brandId: string): Promise<SyncResult> {
-  const { items, problems } = await collect(brandId);
+  const [{ items, problems }, email] = await Promise.all([collect(brandId), syncEmail(brandId)]);
+  problems.push(...email.problems);
   const fresh = items.filter((i) => Date.now() - i.receivedAt.getTime() < MAX_AGE_MS);
   let added = 0;
   for (const item of fresh) {
@@ -179,12 +183,13 @@ export async function syncInbox(brandId: string): Promise<SyncResult> {
     });
     added += 1;
   }
+  added += email.added;
   const drafted = await draftPending(brandId);
   if (added) {
     const brand = await getBrand(brandId);
-    await note(brandId, 'inbox_new', `${brand.name}: ${added} new comment(s) / message(s), ${drafted} reply draft(s) waiting for you in Marketing → Inbox`, 'success');
+    await note(brandId, 'inbox_new', `${brand.name}: ${added} new comment(s), message(s) or email(s), ${drafted} reply draft(s) waiting for you in Marketing → Inbox`, 'success');
   }
-  return { fetched: items.length, added, drafted, problems };
+  return { fetched: items.length + email.fetched, added, drafted, problems };
 }
 
 /** Send the operator's approved reply. */
@@ -192,6 +197,7 @@ export async function sendReply(item: SocialInteraction, text: string): Promise<
   if (item.status === 'SENT') throw new MetaError('This one is already answered');
   const reply = text.trim();
   if (!reply) throw new MetaError('Write a reply first');
+  if (item.platform === 'email') return sendEmailReply(item, reply);
   // The reply goes out from the account the comment or message came to, within its limits.
   const account = await accountOf(item);
   await assertAllowed(account);
@@ -222,7 +228,7 @@ const DONE: Record<CommentAction, string> = { like: 'Liked', hide: 'Hid', unhide
  * LinkedIn lets the company page like and delete comments but has no hide.
  */
 export async function moderateComment(item: SocialInteraction, action: CommentAction): Promise<SocialInteraction> {
-  if (item.kind !== 'comment') throw new MetaError('Only comments can be liked, hidden or deleted');
+  if (item.kind !== 'comment' || item.platform === 'email') throw new MetaError('Only comments can be liked, hidden or deleted');
   if (item.removedAt) throw new MetaError('This comment is already deleted');
   if (item.platform === 'linkedin') {
     if (action === 'hide' || action === 'unhide') throw new LinkedInError('LinkedIn has no way to hide a comment: delete it instead');
@@ -252,14 +258,15 @@ export async function moderateComment(item: SocialInteraction, action: CommentAc
   return saved;
 }
 
-/** Brands with something to read: a Meta Page token or a LinkedIn company page. */
+/** Brands with something to read: a Meta Page token, a LinkedIn company page or a mailbox with Read inbox on. */
 async function connectedBrands(): Promise<string[]> {
-  const [meta, li, accounts] = await Promise.all([
+  const [meta, li, accounts, mailboxes] = await Promise.all([
     prisma.metaAdsSettings.findMany({ where: { pageId: { not: null }, accessTokenEnc: { not: null } }, select: { id: true } }),
     prisma.linkedInSettings.findMany({ where: { accessTokenEnc: { not: null }, organizationUrn: { not: null } }, select: { id: true } }),
     prisma.socialAccount.findMany({ where: { enabled: true, available: true }, select: { brandId: true }, distinct: ['brandId'] }),
+    emailBrands(),
   ]);
-  return [...new Set([...meta.map((r) => r.id), ...li.map((r) => r.id), ...accounts.map((r) => r.brandId)])];
+  return [...new Set([...meta.map((r) => r.id), ...li.map((r) => r.id), ...accounts.map((r) => r.brandId), ...mailboxes])];
 }
 
 /** Check every connected brand's inbox every INBOX_SYNC_MINUTES. */
